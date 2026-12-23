@@ -20,6 +20,8 @@
  SOFTWARE.
  *****************************************************************************/
 
+// NO THREAD SAFETY HERE !!! 
+
 #ifndef CUMBUFFER_HPP
 #define CUMBUFFER_HPP
 
@@ -29,10 +31,13 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
-
-// NO THREAD SAFETY HERE !!!
+#ifdef CUMBUFFER_DEBUG
+#include <iostream>
+#endif
 
 namespace cumbuffer {
 static const size_t DEFAULT_BUFFER_LEN = 1024 * 4;
@@ -53,8 +58,14 @@ public:
 
     CumBuffer(const CumBuffer&) = delete;
     CumBuffer& operator=(const CumBuffer&) = delete;
-    CumBuffer(CumBuffer&&) = default;
-    CumBuffer& operator=(CumBuffer&&) = default;
+    // A moved-from buffer becomes uninitialized (same as default constructed).
+    CumBuffer(CumBuffer&& other) noexcept { MoveFrom(other); }
+    CumBuffer& operator=(CumBuffer&& other) noexcept {
+        if (this != &other) {
+            MoveFrom(other);
+        }
+        return *this;
+    }
 
     //-------------------------------------------------------------------------
     cumbuffer::OP_RESULT Init(size_t max_buffer_len = cumbuffer::DEFAULT_BUFFER_LEN) {
@@ -63,13 +74,14 @@ public:
 
     //-------------------------------------------------------------------------
     // If the buffer space runs out, it automatically doubles in size.
+    // (repeatedly, until the appended data fits)
     cumbuffer::OP_RESULT InitAutoGrowing(size_t default_len = cumbuffer::DEFAULT_BUFFER_LEN) {
         return Initialize(default_len, true);
     }
 
     //-------------------------------------------------------------------------
     cumbuffer::OP_RESULT Append(size_t len, char* data) {
-        if (len > buffer_len_) {
+        if (len > buffer_len_ && !is_infinite_buffer_) {
             err_msg_ = "invalid length";
             return cumbuffer::OP_RSLT_INVALID_LEN;
         }
@@ -91,6 +103,9 @@ public:
             try {
                 aliased_input.assign(data, data + len);
             } catch (const std::bad_alloc&) {
+                err_msg_ = "alloc failed";
+                return cumbuffer::OP_RSLT_ALLOC_FAILED;
+            } catch (const std::length_error&) {
                 err_msg_ = "alloc failed";
                 return cumbuffer::OP_RSLT_ALLOC_FAILED;
             }
@@ -218,12 +233,22 @@ public:
 
     //-------------------------------------------------------------------------
     char* GetUnReadDataPtr() {
-        return IsInitialized() ? storage_.data() + cur_read_ : nullptr;
+        if (!IsInitialized()) {
+            return nullptr;
+        }
+        if (cur_read_ == buffer_len_ && cumulated_len_ != 0) {
+            //cur_read_ is at last position -> unread data starts at 0
+            return storage_.data();
+        }
+        return storage_.data() + cur_read_;
     }
 
     //-------------------------------------------------------------------------
     //for direct buffer write
     uint64_t GetLinearFreeSpace() const {
+        if (cumulated_len_ == buffer_len_) {
+            return 0; //full (cur_read_ == cur_write_ is possible in the middle)
+        }
         if (cur_write_ == buffer_len_) {
             //cur_write_ is at last position
             return buffer_len_ - cumulated_len_;
@@ -299,12 +324,16 @@ public:
             std::vector<char> replacement(new_capacity, '\0');
 
             const size_t read_pos = static_cast<size_t>(cur_read_);
-            const bool unread_wraps = cumulated_len_ != 0 &&
-                (read_pos == buffer_len_ ||
-                 cumulated_len_ > buffer_len_ - read_pos);
+            // cur_write_ < cur_read_ : free space (or unread data) wraps.
+            // Keeping the cursors would be wrong after the capacity changes.
+            const bool need_linearize = cur_write_ < cur_read_ ||
+                (cumulated_len_ != 0 &&
+                 (read_pos == buffer_len_ ||
+                  cumulated_len_ > buffer_len_ - read_pos));
 
-            if (unread_wraps) {
-                const size_t first = buffer_len_ - read_pos;
+            if (need_linearize) {
+                const size_t tail = buffer_len_ - read_pos;
+                const size_t first = cumulated_len_ < tail ? cumulated_len_ : tail;
                 if (first != 0) {
                     std::memcpy(replacement.data(), storage_.data() + read_pos, first);
                 }
@@ -324,6 +353,9 @@ public:
         } catch (const std::bad_alloc&) {
             err_msg_ = "alloc failed";
             return false;
+        } catch (const std::length_error&) {
+            err_msg_ = "alloc failed";
+            return false;
         }
     }
 
@@ -331,6 +363,22 @@ public:
     const char* GetErrMsg() const { return err_msg_.c_str(); }
 
 private:
+    //-------------------------------------------------------------------------
+    void MoveFrom(CumBuffer& other) noexcept {
+        err_msg_ = std::move(other.err_msg_);
+        storage_ = std::move(other.storage_);
+        buffer_len_ = other.buffer_len_;
+        cumulated_len_ = other.cumulated_len_;
+        cur_read_ = other.cur_read_;
+        cur_write_ = other.cur_write_;
+        is_infinite_buffer_ = other.is_infinite_buffer_;
+
+        other.storage_.clear();
+        other.buffer_len_ = 0;
+        other.is_infinite_buffer_ = false;
+        other.ReSet();
+    }
+
     //-------------------------------------------------------------------------
     bool IsInitialized() const { return buffer_len_ != 0 && storage_.size() == buffer_len_; }
 
@@ -353,17 +401,30 @@ private:
         } catch (const std::bad_alloc&) {
             err_msg_ = "alloc failed";
             return cumbuffer::OP_RSLT_ALLOC_FAILED;
+        } catch (const std::length_error&) {
+            err_msg_ = "alloc failed";
+            return cumbuffer::OP_RSLT_ALLOC_FAILED;
         }
     }
 
     //-------------------------------------------------------------------------
     cumbuffer::OP_RESULT GrowAndAppend(char* data, size_t len, bool normalize) {
-        if (buffer_len_ > std::numeric_limits<size_t>::max() / 2) {
+        const size_t max_size = SIZE_MAX;
+        if (len > max_size - cumulated_len_ || buffer_len_ > max_size / 2) {
             err_msg_ = "invalid length";
             return cumbuffer::OP_RSLT_INVALID_LEN;
         }
+        const size_t required = cumulated_len_ + len;
         const size_t old_capacity = buffer_len_;
-        const size_t new_capacity = old_capacity * 2;
+        size_t new_capacity = old_capacity * 2;
+        while (new_capacity < required) {
+            // len may be larger than the current capacity -> keep doubling
+            new_capacity = (new_capacity > max_size / 2) ? required : new_capacity * 2;
+        }
+        if (len > new_capacity - static_cast<size_t>(cur_write_)) {
+            // does not fit behind cur_write_ -> move unread data to the front
+            normalize = true;
+        }
         try {
             std::vector<char> replacement(new_capacity, '\0');
             size_t write_pos = static_cast<size_t>(cur_write_);
@@ -393,6 +454,9 @@ private:
             cumulated_len_ += len;
             return cumbuffer::OP_RSLT_OK;
         } catch (const std::bad_alloc&) {
+            err_msg_ = "alloc failed";
+            return cumbuffer::OP_RSLT_ALLOC_FAILED;
+        } catch (const std::length_error&) {
             err_msg_ = "alloc failed";
             return cumbuffer::OP_RSLT_ALLOC_FAILED;
         }
