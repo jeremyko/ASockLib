@@ -86,7 +86,7 @@ class Server : public asock::ASockTcpServer {
         memcpy(&packet, data_ptr,len );
         packet[len] = '\0';
         std::cout << "recved [" << packet << "]\n";
-        if(! tcp_server_.SendData(context_ptr, data_ptr, len) ) {
+        if(! SendData(context_ptr, data_ptr, len) ) {
             std::cerr << GetLastErrMsg() <<"\n"; 
             return false;
         }
@@ -136,7 +136,7 @@ class Client : public asock::ASockTcpClient {
     }
     void OnDisconnectedFromServer() override {
         std::cout << "server disconnected, terminate client\n";
-        client_.Disconnect();
+        Disconnect();
     }
 };
 

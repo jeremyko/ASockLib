@@ -29,3 +29,6 @@ target_include_directories(buffertest PRIVATE
     ${CMAKE_SOURCE_DIR}/include/asock/internal
 )
 target_link_libraries(buffertest PRIVATE GTest::gtest GTest::gtest_main )
+
+add_executable(regressiontest regression_test.cpp)
+target_link_libraries(regressiontest PRIVATE GTest::gtest GTest::gtest_main asock)

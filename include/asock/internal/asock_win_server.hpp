@@ -30,36 +30,32 @@ SOFTWARE.
 #include <queue>
 #include <functional>
 #include <chrono>
+#include <unordered_set>
+#include <vector>
 #include "asock_win_base.hpp"
 
 namespace asock {
 ////////////////////////////////////////////////////////////////////////////////
 class ASockServerBase : public ASockWinBase {
 public :
-	virtual ~ASockServerBase() {
-		ClearClientCache();
-		ClearPerIoDataCache();
-        if (sock_usage_ == SOCK_USAGE_IPC_SERVER) {
-            if (server_ipc_socket_path_.length() > 0) {
-                DBG_LOG("unlink :" << server_ipc_socket_path_);
-                DeleteFile(server_ipc_socket_path_.c_str());
-                server_ipc_socket_path_ = "";
-            }
-        }
-        WSACleanup();
-	}
+    // In case of inheritance usage, call StopServer() before your object is
+    // destroyed : your overrides are already gone when this is executed.
+    virtual ~ASockServerBase() {
+        StopServer();
+        ReleaseWinsock();
+    }
 
     virtual void SetUsage()=0;
     //-------------------------------------------------------------------------
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
         // 서버에서만 사용
-        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
-        if (ctx_ptr->socket == INVALID_SOCKET) {
-            DBG_ELOG("invalid socket, failed.");
+        if (!IsValidSendLen(data_ptr, len)) {
             return false;
         }
-        if (!ctx_ptr->is_connected) {
+        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+        if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected) {
             DBG_ELOG("diconnected socket, failed.");
+            err_msg_ = "send error [not connected]";
             return false;
         }
         //ex)multi thread 가 동일한 소켓에 대해 각각 보내는 경우...
@@ -67,119 +63,94 @@ public :
         PER_IO_DATA* per_send_io_data = PopPerIoDataFromCache();
         if (per_send_io_data == nullptr) {
             ELOG("mem alloc failed");
-            shutdown(ctx_ptr->socket, SD_BOTH);
-            if (0 != closesocket(ctx_ptr->socket)) {
-                DBG_ELOG("sock="<<ctx_ptr->socket<<",close socket error! : " 
-                         << WSAGetLastError());
-            }
-            ctx_ptr->socket = INVALID_SOCKET; //XXX
-            exit(EXIT_FAILURE);
+            return false;
         }
 
         ST_HEADER header;
-        snprintf(header.msg_len, sizeof(header.msg_len), "%d", (int)len);
-        DWORD dw_flags = 0;
-        DWORD dw_send_bytes = 0;
+        memset(&header, 0x00, sizeof(header)); // do not send uninitialized bytes
+        snprintf(header.msg_len, sizeof(header.msg_len), "%u", (unsigned int)len);
         size_t total_len = len + HEADER_SIZE;
-        char* send_buffer = new char[len+HEADER_SIZE]; //XXX alloc
+        char* send_buffer = new char[total_len]; //XXX alloc
         memcpy(send_buffer,(char*)&header, HEADER_SIZE);
-        memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
+        if (len > 0) {
+            memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
+        }
+        per_send_io_data->send_buffer = send_buffer;
         per_send_io_data->wsabuf.buf = send_buffer ;
         per_send_io_data->wsabuf.len = (ULONG)total_len;
-        per_send_io_data->io_type = EnumIOType::IO_SEND;
         per_send_io_data->total_send_len = total_len;
         per_send_io_data->sent_len = 0;
-        int result = 0;
-
-        if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
-            result = WSASendTo(ctx_ptr->socket, 
-                               &(per_send_io_data->wsabuf), 
-                               1, 
-                               &dw_send_bytes, 
-                               dw_flags,
-                               (SOCKADDR*)&ctx_ptr->udp_remote_addr, 
-                               sizeof(SOCKADDR_IN), 
-                               &(per_send_io_data->overlapped), 
-                               NULL);
-        } else {
-            result = WSASend(ctx_ptr->socket, 
-                             &(per_send_io_data->wsabuf), 
-                             1, 
-                             &dw_send_bytes, 
-                             dw_flags, 
-                             &(per_send_io_data->overlapped), 
-                             NULL);
-        }
-        if (result == 0) {
-            //no error occurs and the send operation has completed immediately
-            DBG_LOG("WSASend returns 0 : no error");
-        } else if (result == SOCKET_ERROR) {
-            if (WSA_IO_PENDING == WSAGetLastError()) {
-                //DBG_LOG("!!! WSASend returns --> WSA_IO_PENDING");
-            } else {
-                int last_err = WSAGetLastError();
-                BuildErrMsgString(last_err);
-                PushPerIoDataToCache(per_send_io_data);
-                shutdown(ctx_ptr->socket, SD_BOTH);
-                if (0 != closesocket(ctx_ptr->socket)) {
-                    DBG_ELOG("sock="<<ctx_ptr->socket<<",close socket error! : " << last_err);
-                }
-                ctx_ptr->socket = INVALID_SOCKET; 
-                return false;
-            }
-        }
-        ctx_ptr->send_ref_cnt++;
-        DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send_ref_cnt=" 
-                << ctx_ptr->send_ref_cnt);
-        return true;
+        return IssueSend(ctx_ptr, per_send_io_data);
     }
     //-------------------------------------------------------------------------
     bool IsServerRunning(){
         return is_server_running_;
     }
     //-------------------------------------------------------------------------
+    // Closes all connections and waits for all threads to terminate.
+    // If this is called within a callback, only the stop request is made :
+    // IsServerRunning() returns false, and the rest is released by the next
+    // StopServer() call or by the destructor.
     void StopServer() {
         DBG_LOG("stop server invoked");
-        //terminate worker threads
-        for (size_t i = 0; i < max_worker_cnt_; i++) {
-            DWORD       bytes_transferred = 0;
-            Context* ctx_ptr = PopClientContextFromCache();
-            if (nullptr == ctx_ptr->per_recv_io_ctx) {
-                ELOG("memory alloc failed");
-                return;
-            }
-            SecureZeroMemory((PVOID)&ctx_ptr->per_recv_io_ctx->overlapped, 
-                             sizeof(WSAOVERLAPPED));
-            ctx_ptr->per_recv_io_ctx->io_type = EnumIOType::IO_QUIT;
-            if (!PostQueuedCompletionStatus(handle_completion_port_, 
-                    bytes_transferred, (ULONG_PTR)ctx_ptr,
-                    (LPOVERLAPPED) & (ctx_ptr->per_recv_io_ctx->overlapped))) {
-                BuildErrMsgString(WSAGetLastError());
-            }
-        }
-
-        if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+        if (IsServerThread()) {
             is_need_accept_ = false;
-            //udp 는 accept thread 기동 안했기때문
-            if (accept_thread_.joinable()) {
-                accept_thread_.join();
+            is_server_running_ = false;
+            return;
+        }
+        std::lock_guard<std::mutex> stop_guard(stop_lock_);
+        is_stopping_ = true;
+        is_need_accept_ = false;
+        if (accept_thread_.joinable()) {
+            accept_thread_.join();
+        }
+        if (listen_socket_ != INVALID_SOCKET) {
+            closesocket(listen_socket_);
+            listen_socket_ = INVALID_SOCKET;
+        }
+        // Closing a socket cancels its outstanding overlapped operations.
+        // The memory they refer to can be released only after all of them completed.
+        std::vector<Context*> active_ctxs;
+        { //lock scope
+            std::lock_guard<std::mutex> lock(ctx_cache_lock_);
+            active_ctxs.assign(active_ctxs_.begin(), active_ctxs_.end());
+        }
+        for (size_t i = 0; i < active_ctxs.size(); i++) {
+            CloseCtxSocket(active_ctxs[i]);
+        }
+        while (GetCountOfActiveCtx() > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        //terminate worker threads
+        for (size_t i = 0; i < worker_threads_.size(); i++) {
+            // lpOverlapped NULL means quit
+            if (!PostQueuedCompletionStatus(handle_completion_port_, 0, 0, NULL)) {
+                BuildErrMsgString((int)GetLastError());
+                CloseHandle(handle_completion_port_); // wakes up all workers
+                handle_completion_port_ = NULL;
+                break;
             }
         }
-
-		closesocket(listen_socket_);     // --> 호출 순서 중요!!
-        listen_socket_ = INVALID_SOCKET; // --> 호출 순서 중요!!
-
-        while(is_server_running_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        for (size_t i = 0; i < worker_threads_.size(); i++) {
+            worker_threads_[i].join();
         }
-        if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
-			PushClientContextToCache(udp_server_ctx_ptr);
+        worker_threads_.clear();
+        if (handle_completion_port_ != NULL) {
+            CloseHandle(handle_completion_port_);
+            handle_completion_port_ = NULL;
         }
-        if (sock_usage_ == SOCK_USAGE_IPC_SERVER) {
-            DBG_LOG("unlink :" << server_ipc_socket_path_);
-            DeleteFile(server_ipc_socket_path_.c_str());
-            server_ipc_socket_path_ = "";
+        // Remove only the file created by this server.
+        if (!bound_ipc_path_.empty()) {
+            DBG_LOG("unlink :" << bound_ipc_path_);
+            DeleteFileA(bound_ipc_path_.c_str());
+            bound_ipc_path_.clear();
         }
+        ClearClientCache();
+        ClearPerIoDataCache();
+        udp_server_ctx_ptr = nullptr;
+        client_cnt_ = 0;
+        is_server_running_ = false;
+        is_stopping_ = false;
     }
     //-------------------------------------------------------------------------
     size_t GetMaxEventCount(){
@@ -219,26 +190,26 @@ public :
 protected :
     //-------------------------------------------------------------------------
     bool RunServer() {
-        if(is_server_running_ ) { 
+        if(is_server_running_ || IsServerThread()) {
             err_msg_ = "error [server is already running]";
             return false;
         }
+        StopServer(); // release the resources of a former run
         if(!InitWinsock()) {
             return false;
         }
         handle_completion_port_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
-        if(max_data_len_ <0) {
-            err_msg_ = "init error [packet length is negative]";
-            return  false;
+        if (handle_completion_port_ == NULL) {
+            BuildErrMsgString((int)GetLastError());
+            return false;
         }
         //--------------------------
         StartWorkerThreads();
         //--------------------------
-
-        if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
-            is_need_accept_ = true;
-        }
         if (!StartServer()) {
+            std::string start_err = err_msg_;
+            StopServer();
+            err_msg_ = start_err;
             return false;
         }
         return true;
@@ -249,10 +220,13 @@ protected :
     int               server_port_ {-1};
     std::atomic<int>  client_cnt_ {0}; 
     std::atomic<bool> is_server_running_  {false};
-    SOCKET_T          listen_socket_;
+    SOCKET_T          listen_socket_ {INVALID_SOCKET};
     size_t            max_event_  {0};
-    int               max_worker_cnt_{0};
-    std::atomic<int>  cur_quit_cnt_{0};
+    std::vector<std::thread> worker_threads_;
+    std::unordered_set<Context*> active_ctxs_; // in use = not in queue_ctx_cache_
+    std::string       bound_ipc_path_ ; // the socket file that this server created
+    std::mutex        stop_lock_ ;
+    std::atomic<bool> is_stopping_{false};
     std::queue<Context*> queue_ctx_cache_;
     std::queue<PER_IO_DATA*> queue_per_io_data_cache_;
     std::mutex per_io_data_cache_lock_ ; 
@@ -277,7 +251,6 @@ private :
         if(!SetSocketNonBlocking (listen_socket_)) {
             return  false;
         }
-        int opt_zero = 0;
         if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
             if(!SetSockoptSndRcvBufUdp(listen_socket_)) {
                 return false;
@@ -285,12 +258,8 @@ private :
         }
         int opt_on = 1;
         if (sock_usage_ != SOCK_USAGE_IPC_SERVER) {
-            //XXX windows는 domain socket 인 경우 다음을 호출하면 에러 발생됨 ! why ? 
-            if (setsockopt(listen_socket_, SOL_SOCKET, SO_REUSEADDR,
-                           (char*)&opt_on, sizeof(opt_on)) == SOCKET_ERROR) {
-                BuildErrMsgString(WSAGetLastError());
-                return false;
-            }
+            // SO_REUSEADDR is not used : on windows, it lets several processes bind
+            // the same port at once. It is not necessary for TIME_WAIT either.
             if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
                 if (setsockopt(listen_socket_, SOL_SOCKET, SO_KEEPALIVE, 
                                (char*)&opt_on, sizeof(opt_on)) == SOCKET_ERROR) {
@@ -302,25 +271,35 @@ private :
 
         int result = -1;
         if (sock_usage_ == SOCK_USAGE_IPC_SERVER) {
-            DBG_LOG("unlink :" << server_ipc_socket_path_);
-            DeleteFile(server_ipc_socket_path_.c_str());
             SOCKADDR_UN ipc_server_addr;
+            if (server_ipc_socket_path_.empty() ||
+                server_ipc_socket_path_.length() >= sizeof(ipc_server_addr.sun_path)) {
+                err_msg_ = "ipc socket path is empty or too long";
+                return false;
+            }
             memset((void*)&ipc_server_addr, 0x00, sizeof(ipc_server_addr));
             ipc_server_addr.sun_family = AF_UNIX;
             snprintf(ipc_server_addr.sun_path, sizeof(ipc_server_addr.sun_path),
                      "%s", server_ipc_socket_path_.c_str());
+            RemoveStaleIpcFile(ipc_server_addr);
 
             result = bind(listen_socket_, 
                           (SOCKADDR*)&ipc_server_addr, 
                           sizeof(ipc_server_addr));
+            if (result == 0) {
+                bound_ipc_path_ = server_ipc_socket_path_;
+            }
 
         } else if (sock_usage_ == SOCK_USAGE_TCP_SERVER || 
                    sock_usage_ == SOCK_USAGE_UDP_SERVER) {
             SOCKADDR_IN    server_addr  ;
             memset((void *)&server_addr,0x00,sizeof(server_addr)) ;
             server_addr.sin_family = AF_INET;
-            inet_pton(AF_INET, server_ip_.c_str(), &(server_addr.sin_addr));
-            server_addr.sin_port = htons(server_port_);
+            if (inet_pton(AF_INET, server_ip_.c_str(), &(server_addr.sin_addr)) != 1) {
+                err_msg_ = "invalid ip address [" + server_ip_ + "]";
+                return false;
+            }
+            server_addr.sin_port = htons((unsigned short)server_port_);
 
             result = bind(listen_socket_, 
                           (SOCKADDR*)&server_addr, 
@@ -338,163 +317,249 @@ private :
                 return false;
             }
         }
-        if (!BuildClientContextCache()) {
-            return false;
-        }
-        if (!BuildPerIoDataCache()) {
-            return false;
-        }
-        
+        is_server_running_ = true;
         //XXX start server thread
         if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
             //UDP is special, no thread.
-            SOCKLEN_T socklen = sizeof(SOCKADDR_IN);
+            DisableUdpConnReset(listen_socket_);
             udp_server_ctx_ptr =  PopClientContextFromCache();
             if (udp_server_ctx_ptr == nullptr) {
-                ELOG(err_msg_);
-                exit(EXIT_FAILURE);
+                return false;
             }
-            udp_server_ctx_ptr->is_connected = true;
+            // From now on the socket belongs to the context.
+            udp_server_ctx_ptr->recv_ref_cnt++; // released below
             udp_server_ctx_ptr->socket = listen_socket_;
-            handle_completion_port_ = CreateIoCompletionPort((HANDLE)listen_socket_, 
-                                         handle_completion_port_, 
-                                         (ULONG_PTR)udp_server_ctx_ptr, 0);
-            if (NULL == handle_completion_port_) {
-                BuildErrMsgString(WSAGetLastError());
-                ELOG("alloc failed! delete ctx_ptr");
-                delete udp_server_ctx_ptr;
-                exit(EXIT_FAILURE);
+            udp_server_ctx_ptr->sock_id_copy = listen_socket_;
+            udp_server_ctx_ptr->is_connected = true;
+            listen_socket_ = INVALID_SOCKET;
+            bool is_ok = AssociateWithPort(udp_server_ctx_ptr) &&
+                         IssueRecv(udp_server_ctx_ptr); // Start receiving.
+            if (!is_ok) {
+                TerminateClient(udp_server_ctx_ptr);
             }
-            // Start receiving.
-            if (!IssueRecv(99999, udp_server_ctx_ptr)) { // worker_index 99999 is for debugging.
-                int last_err = WSAGetLastError();
-                ELOG("sock=" << udp_server_ctx_ptr->socket <<  
-                     ", error! : " << last_err);
-
-                shutdown(udp_server_ctx_ptr->socket, SD_BOTH);
-                if (0 != closesocket(udp_server_ctx_ptr->socket)) {
-                    ELOG("sock=" << udp_server_ctx_ptr->socket << 
-                         ",close socket error! : " << last_err);
-                }
-                //LOG("delete ctx_ptr , sock=" << udp_server_ctx_ptr->socket);
-                udp_server_ctx_ptr->socket = INVALID_SOCKET; //XXX
-                if (last_err == WSAECONNRESET) {
-                    ELOG("invoke PuchClientContextToCache.. sock=" 
-                             << udp_server_ctx_ptr->sock_id_copy);
-                    PushClientContextToCache(udp_server_ctx_ptr);
-                }
-                exit(EXIT_FAILURE);
-            }
-        } else {
-            accept_thread_ = std::thread (&ASockServerBase::AcceptThreadRoutine, this);
+            ReleaseCtx(udp_server_ctx_ptr, udp_server_ctx_ptr->recv_ref_cnt);
+            return is_ok;
         }
-        is_server_running_ = true;
+        is_need_accept_ = true;
+        accept_thread_ = std::thread (&ASockServerBase::AcceptThreadRoutine, this);
         return true;
     }
     //-------------------------------------------------------------------------
+    // Remove a socket file left by a crashed server. A living server is not touched.
+    void RemoveStaleIpcFile(const SOCKADDR_UN& addr) {
+        SOCKET_T probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (probe == INVALID_SOCKET) {
+            return;
+        }
+        if (connect(probe, (const SOCKADDR*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+            DeleteFileA(addr.sun_path);
+        }
+        closesocket(probe);
+    }
+    //-------------------------------------------------------------------------
+    // Without this, WSARecvFrom fails with WSAECONNRESET
+    // if a former reply was sent to a closed port.
+    void DisableUdpConnReset(SOCKET_T sock) {
+        BOOL  is_report = FALSE;
+        DWORD bytes_returned = 0;
+        WSAIoctl(sock, SIO_UDP_CONNRESET, &is_report, sizeof(is_report),
+                 NULL, 0, &bytes_returned, NULL, NULL);
+    }
+    //-------------------------------------------------------------------------
+    bool AssociateWithPort(Context* ctx_ptr) {
+        if (NULL == CreateIoCompletionPort((HANDLE)ctx_ptr->socket, handle_completion_port_,
+                                           (ULONG_PTR)ctx_ptr, 0)) {
+            BuildErrMsgString((int)GetLastError());
+            return false;
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    // Is the caller one of the threads of this server? (= called within a callback)
+    bool IsServerThread() {
+        return CurrentServer() == this;
+    }
+    static ASockServerBase*& CurrentServer() {
+        static thread_local ASockServerBase* current_server = nullptr;
+        return current_server;
+    }
+    //-------------------------------------------------------------------------
+    size_t GetCountOfActiveCtx() {
+        std::lock_guard<std::mutex> lock(ctx_cache_lock_);
+        return active_ctxs_.size();
+    }
+    //-------------------------------------------------------------------------
+    // All outstanding operations complete with an error.
+    void CloseCtxSocket(Context* ctx_ptr, bool is_graceful = true) {
+        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+        ctx_ptr->is_connected = false;
+        if (ctx_ptr->socket == INVALID_SOCKET) {
+            return;
+        }
+        if (!is_graceful) {
+            // force the subsequent closesocket to be abortative.
+            LINGER  linger_struct;
+            linger_struct.l_onoff = 1;
+            linger_struct.l_linger = 0;
+            setsockopt(ctx_ptr->socket, SOL_SOCKET, SO_LINGER,
+                       (char*)&linger_struct, sizeof(linger_struct));
+        }
+        shutdown(ctx_ptr->socket, SD_BOTH);
+        if (0 != closesocket(ctx_ptr->socket)) {
+            ELOG("sock=" << ctx_ptr->socket << ",close socket error! : " << WSAGetLastError());
+        }
+        ctx_ptr->socket = INVALID_SOCKET;
+    }
+    //-------------------------------------------------------------------------
+    // Every overlapped operation (and the thread that is preparing the first one)
+    // holds a reference. The context goes back to the cache only when the connection
+    // is closed and nothing refers to it : otherwise a late completion would affect
+    // a new client using the same context.
+    void ReleaseCtx(Context* ctx_ptr, std::atomic<int>& ref_cnt) {
+        bool is_last = false;
+        { //lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            ref_cnt--;
+            // no reference is added after is_connected becomes false
+            is_last = !ctx_ptr->is_connected &&
+                      ctx_ptr->recv_ref_cnt == 0 && ctx_ptr->send_ref_cnt == 0;
+        }
+        if (is_last) {
+            PushClientContextToCache(ctx_ptr);
+        }
+    }
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    bool IssueSend(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
+        SecureZeroMemory((PVOID)&per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
+        per_io_ctx->io_type = EnumIOType::IO_SEND;
+        DWORD dw_send_bytes = 0;
+        int result = 0;
+        // Count first : another thread may handle the completion before WSASend returns.
+        ctx_ptr->send_ref_cnt++;
+        if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
+            result = WSASendTo(ctx_ptr->socket, &(per_io_ctx->wsabuf), 1,
+                               &dw_send_bytes, 0,
+                               (SOCKADDR*)&ctx_ptr->udp_remote_addr, sizeof(SOCKADDR_IN),
+                               &(per_io_ctx->overlapped), NULL);
+        } else {
+            result = WSASend(ctx_ptr->socket, &(per_io_ctx->wsabuf), 1,
+                             &dw_send_bytes, 0,
+                             &(per_io_ctx->overlapped), NULL);
+        }
+        if (result == SOCKET_ERROR) {
+            int last_err = WSAGetLastError();
+            if (WSA_IO_PENDING != last_err) {
+                ctx_ptr->send_ref_cnt--;
+                BuildErrMsgString(last_err);
+                PushPerIoDataToCache(per_io_ctx);
+                if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+                    // The outstanding recv completes -> TerminateClient is invoked there.
+                    shutdown(ctx_ptr->socket, SD_BOTH);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    // Only the first call for a connection has an effect.
     void TerminateClient(Context* ctx_ptr, bool is_graceful = true) {
-        client_cnt_--;
+        { //lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (!ctx_ptr->is_connected) {
+                return;
+            }
+            // from now on SendData() of other threads fails
+            ctx_ptr->is_connected = false;
+        }
         DBG_LOG(" sock=" << ctx_ptr->sock_id_copy
                 << ", send_ref_cnt=" << ctx_ptr->send_ref_cnt
                 << ", recv_ref_cnt=" << ctx_ptr->recv_ref_cnt
                 << ", connection closing ,graceful="
                 << (is_graceful ? "TRUE" : "FALSE"));
-        ctx_ptr->is_connected = false;
-        if (cb_on_client_disconnected_ != nullptr) {
-            cb_on_client_disconnected_(ctx_ptr);
-        } else {
-            OnClientDisconnected(ctx_ptr);
-        }
-        if(ctx_ptr->socket == INVALID_SOCKET){
-            DBG_LOG("already closed");
-            PushClientContextToCache(ctx_ptr);
-        } else {
-            if (!is_graceful) {
-                // force the subsequent closesocket to be abortative.
-                LINGER  linger_struct;
-                linger_struct.l_onoff = 1;
-                linger_struct.l_linger = 0;
-                setsockopt(ctx_ptr->socket, 
-                           SOL_SOCKET, SO_LINGER, 
-                           (char*)&linger_struct, 
-                           sizeof(linger_struct));
+        if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+            client_cnt_--;
+            if (!is_stopping_) {
+                if (cb_on_client_disconnected_ != nullptr) {
+                    cb_on_client_disconnected_(ctx_ptr);
+                } else {
+                    OnClientDisconnected(ctx_ptr);
+                }
             }
-            DBG_LOG("close socket : " << ctx_ptr->socket  
-                    << ", send_ref_cnt = " << ctx_ptr->send_ref_cnt 
-                    << ", recv_ref_cnt = " << ctx_ptr->recv_ref_cnt );
-            shutdown(ctx_ptr->socket, SD_BOTH);
-            if (0 != closesocket(ctx_ptr->socket)) {
-                ELOG("sock=" << ctx_ptr->socket << 
-                     ",close socket error! : " << WSAGetLastError());
-            }
-            ctx_ptr->socket = INVALID_SOCKET; 
-            PushClientContextToCache(ctx_ptr);
         }
+        CloseCtxSocket(ctx_ptr, is_graceful);
     }
     //-------------------------------------------------------------------------
     void StartWorkerThreads() {
         SYSTEM_INFO system_info;
         GetSystemInfo(&system_info);
-        max_worker_cnt_ = system_info.dwNumberOfProcessors ;
-        DBG_LOG("(server) worker cnt = " << max_worker_cnt_);
-        for (size_t i = 0; i < max_worker_cnt_ ; i++) {
-            std::thread worker_thread(&ASockServerBase::WorkerThreadRoutine, this, i); 
-            worker_thread.detach();
+        size_t worker_cnt = system_info.dwNumberOfProcessors ;
+        DBG_LOG("(server) worker cnt = " << worker_cnt);
+        for (size_t i = 0; i < worker_cnt ; i++) {
+            worker_threads_.push_back(
+                std::thread(&ASockServerBase::WorkerThreadRoutine, this, i));
         }
     }
     //-------------------------------------------------------------------------
-    // worker_index is for debugging.
-    bool IssueRecv(size_t worker_index, Context* ctx) {
-        size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
-        DBG_LOG("want to recv len = " << free_linear_len);
-        DWORD dw_flags = 0;
-        DWORD dw_recv_bytes = 0;
-        SecureZeroMemory((PVOID)& ctx->per_recv_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
-        //XXX cumbuffer 에 가능한 만큼만 ...
-        ctx->per_recv_io_ctx->wsabuf.buf = ctx->GetBuffer()->GetLinearAppendPtr();
-        ctx->per_recv_io_ctx->wsabuf.len = (ULONG)free_linear_len ;
-        ctx->per_recv_io_ctx->io_type = EnumIOType::IO_RECV;
-        int result = -1;
-        if (sock_usage_ == SOCK_USAGE_UDP_SERVER || sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
-            SOCKLEN_T addrlen = sizeof(ctx->udp_remote_addr);
-            result = WSARecvFrom(ctx->socket, 
-                                 &(ctx->per_recv_io_ctx->wsabuf),
-                                 1, 
-                                 (LPDWORD)&dw_recv_bytes, 
-                                 (LPDWORD)&dw_flags,
-                                 (struct sockaddr*)& ctx->udp_remote_addr, 
-                                 &addrlen, 
-                                 &(ctx->per_recv_io_ctx->overlapped), 
-                                 NULL);
-        } else {
-            result = WSARecv(ctx->socket, 
-                             &(ctx->per_recv_io_ctx->wsabuf),
-                             1, 
-                             &dw_recv_bytes, 
-                             &dw_flags,
-                             &(ctx->per_recv_io_ctx->overlapped), 
-                             NULL);
-        }
-        if (SOCKET_ERROR == result) {
-            if (WSAGetLastError() != WSA_IO_PENDING) {
-                int last_err = WSAGetLastError();
-                BuildErrMsgString(last_err);
-                shutdown(ctx->socket, SD_BOTH);
-                if (0 != closesocket(ctx->socket)) {
-                    ELOG("sock=" << ctx->socket << ",close socket error! : " << last_err);
-                }
-                ctx->socket = INVALID_SOCKET;
+    // The caller must hold a reference of ctx.
+    bool IssueRecv(Context* ctx) {
+        std::lock_guard<std::mutex> lock(ctx->ctx_lock);
+        PER_IO_DATA* per_io_ctx = ctx->per_recv_io_ctx;
+        while (true) {
+            if (!ctx->is_connected || ctx->socket == INVALID_SOCKET) {
                 return false;
             }
+            size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
+            DBG_LOG("want to recv len = " << free_linear_len);
+            if (free_linear_len == 0) {
+                err_msg_ = "no linear free space left";
+                return false;
+            }
+            DWORD dw_flags = 0;
+            DWORD dw_recv_bytes = 0;
+            SecureZeroMemory((PVOID)& per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
+            //XXX cumbuffer 에 가능한 만큼만 ...
+            per_io_ctx->wsabuf.buf = ctx->GetBuffer()->GetLinearAppendPtr();
+            per_io_ctx->wsabuf.len = (ULONG)free_linear_len ;
+            per_io_ctx->io_type = EnumIOType::IO_RECV;
+            // Count first : another thread may handle the completion before WSARecv returns.
+            ctx->recv_ref_cnt++;
+            int result = -1;
+            if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
+                ctx->udp_remote_addr_len = sizeof(ctx->udp_remote_addr);
+                result = WSARecvFrom(ctx->socket, &(per_io_ctx->wsabuf), 1,
+                                     &dw_recv_bytes, &dw_flags,
+                                     (struct sockaddr*)& ctx->udp_remote_addr,
+                                     &ctx->udp_remote_addr_len,
+                                     &(per_io_ctx->overlapped), NULL);
+            } else {
+                result = WSARecv(ctx->socket, &(per_io_ctx->wsabuf), 1,
+                                 &dw_recv_bytes, &dw_flags,
+                                 &(per_io_ctx->overlapped), NULL);
+            }
+            if (SOCKET_ERROR != result) {
+                return true;
+            }
+            int last_err = WSAGetLastError();
+            if (last_err == WSA_IO_PENDING) {
+                return true;
+            }
+            ctx->recv_ref_cnt--;
+            if (sock_usage_ == SOCK_USAGE_UDP_SERVER &&
+                (last_err == WSAECONNRESET || last_err == WSAENETRESET ||
+                 last_err == WSAEMSGSIZE)) {
+                continue; // concerns one datagram only, the socket is still usable
+            }
+            BuildErrMsgString(last_err);
+            return false;
         }
-        ctx->recv_ref_cnt++;
-        return true;
     }
 
     //-------------------------------------------------------------------------
     bool BuildClientContextCache() {
         Context* ctx_ptr = nullptr;
-        for (int i = 0; i < max_event_; i++) {
+        for (size_t i = 0; i < max_event_; i++) {
             ctx_ptr = new (std::nothrow) Context();
             if (nullptr == ctx_ptr) {
                 err_msg_ = "Context alloc failed !";
@@ -525,6 +590,7 @@ private :
     void PushClientContextToCache(Context* ctx_ptr) {
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         ReSetCtxPtr(ctx_ptr);
+        active_ctxs_.erase(ctx_ptr);
         queue_ctx_cache_.push(ctx_ptr);
         //LOG("push: queue ctx cache size = " << queue_ctx_cache_.size());
     }
@@ -548,10 +614,16 @@ private :
     }
     //-------------------------------------------------------------------------
     void ReSetCtxPtr(Context* ctx_ptr) {
+        // The user may still call SendData() with the context of a closed connection.
+        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
         SecureZeroMemory((PVOID)&ctx_ptr->per_recv_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
         ctx_ptr->per_recv_io_ctx->cum_buffer.ReSet();
+        if (ctx_ptr->per_recv_io_ctx->cum_buffer.GetCapacity() > max_data_len_) {
+            // do not keep the memory of a big packet in the cache
+            ctx_ptr->per_recv_io_ctx->cum_buffer.Init(max_data_len_);
+        }
         ctx_ptr->socket = INVALID_SOCKET;
-        ctx_ptr->sock_id_copy = -1;
+        ctx_ptr->sock_id_copy = INVALID_SOCKET;
         ctx_ptr->send_ref_cnt = 0;
         ctx_ptr->recv_ref_cnt = 0;
         ctx_ptr->per_recv_io_ctx->wsabuf.buf = NULL;
@@ -570,28 +642,15 @@ private :
     }
     //-------------------------------------------------------------------------
     Context* PopClientContextFromCache() {
-		//LOG("pop : queue_ctx_cache  -> " << queue_ctx_cache_.size());
-        Context* ctx_ptr = nullptr;
-        { //lock scope
-            std::lock_guard<std::mutex> lock(ctx_cache_lock_);
-			//LOG("pop : queue_ctx_cache -> " << queue_ctx_cache_.size());
-            if (!queue_ctx_cache_.empty()) {
-                ctx_ptr = queue_ctx_cache_.front();
-                queue_ctx_cache_.pop(); 
-                ReSetCtxPtr(ctx_ptr);
-                return ctx_ptr;
-            }
-        }
-        //alloc new !!!
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
-        if (!BuildClientContextCache()) {
+        if (queue_ctx_cache_.empty() && !BuildClientContextCache()) {
             return nullptr;
         }
-        Context* rtn_ctx_ptr = queue_ctx_cache_.front();
+        Context* ctx_ptr = queue_ctx_cache_.front();
         queue_ctx_cache_.pop();
-		//LOG("pop ctx: queue_ctx_cache  -> " << queue_ctx_cache_.size());
-        ReSetCtxPtr(rtn_ctx_ptr);
-        return rtn_ctx_ptr ;
+        ReSetCtxPtr(ctx_ptr);
+        active_ctxs_.insert(ctx_ptr);
+        return ctx_ptr;
     }
 
     //-------------------------------------------------------------------------
@@ -599,7 +658,7 @@ private :
     bool BuildPerIoDataCache() {
         DBG_LOG("queue_per_io_data_cache_ alloc ");
         PER_IO_DATA* per_io_data_ptr = nullptr;
-        for (int i = 0; i < max_event_ * 2; i++) { 
+        for (size_t i = 0; i < max_event_ * 2; i++) {
             per_io_data_ptr = new (std::nothrow) PER_IO_DATA;
             if (nullptr == per_io_data_ptr) {
                 err_msg_ = "per_io_data alloc failed !";
@@ -644,7 +703,8 @@ private :
     // SendData 에서만 사용함
     void PushPerIoDataToCache(PER_IO_DATA* per_io_data_ptr) {
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
-        delete [] per_io_data_ptr->wsabuf.buf;
+        delete [] per_io_data_ptr->send_buffer; // not wsabuf.buf : it moves if partially sent
+        per_io_data_ptr->send_buffer = NULL;
         SecureZeroMemory((PVOID)&per_io_data_ptr->overlapped, sizeof(WSAOVERLAPPED));
         per_io_data_ptr->wsabuf.buf = NULL;
         per_io_data_ptr->wsabuf.len = 0;
@@ -664,54 +724,56 @@ private :
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
         while (!queue_per_io_data_cache_.empty()) {
             PER_IO_DATA* per_io_data_ptr = queue_per_io_data_cache_.front();
-            if(per_io_data_ptr->wsabuf.buf != NULL) {
-                delete [] per_io_data_ptr->wsabuf.buf; 
-            }
+            delete [] per_io_data_ptr->send_buffer;
             delete per_io_data_ptr;
             queue_per_io_data_cache_.pop();
         }
     }
     //-------------------------------------------------------------------------
     void AcceptThreadRoutine() {
-        is_server_running_ = true;
+        CurrentServer() = this;
         while(is_need_accept_) {
             SOCKET_T client_sock = WSAAccept(listen_socket_, NULL, NULL, NULL, 0);
             if (client_sock == INVALID_SOCKET) {
                 int last_err = WSAGetLastError();
                 if (WSAEWOULDBLOCK == last_err) {
-					if (!is_need_accept_) {
-                        break;
-					}
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     continue;
                 }
                 BuildErrMsgString(last_err);
-                if (!is_need_accept_) {
-                    ELOG("exit");
-                    exit(EXIT_FAILURE);
-                } else {
-                    break;
+                if (last_err == WSAECONNRESET || last_err == WSAECONNABORTED ||
+                    last_err == WSAEINTR || last_err == WSATRY_AGAIN ||
+                    last_err == WSAEMFILE || last_err == WSAENOBUFS) {
+                    // Only this connection is affected, or temporarily out of resources.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
                 }
+                is_server_running_ = false; // no more accept is possible
+                break;
             }
-            client_cnt_++;
-            SetSocketNonBlocking(client_sock);
+            if (!SetSocketNonBlocking(client_sock)) {
+                closesocket(client_sock);
+                continue;
+            }
             Context* ctx_ptr = PopClientContextFromCache();
             if (ctx_ptr == nullptr) {
-                ELOG("exit");
-                exit(EXIT_FAILURE);
+                ELOG(err_msg_);
+                closesocket(client_sock);
+                continue;
             }
+            ctx_ptr->recv_ref_cnt++; // released below
+            { //lock scope
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                ctx_ptr->socket = client_sock;
+                ctx_ptr->sock_id_copy = client_sock; //for debuggin
+            }
+            if (!AssociateWithPort(ctx_ptr)) {
+                CloseCtxSocket(ctx_ptr);
+                ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+                continue;
+            }
+            client_cnt_++;
             ctx_ptr->is_connected = true;
-            ctx_ptr->socket = client_sock; 
-            ctx_ptr->sock_id_copy = client_sock; //for debuggin
-            handle_completion_port_ = CreateIoCompletionPort((HANDLE)client_sock, 
-                                                             handle_completion_port_, 
-                                                             (ULONG_PTR)ctx_ptr, 0);
-            if (NULL == handle_completion_port_) {
-                BuildErrMsgString(WSAGetLastError());
-                ELOG("exit" );
-                delete ctx_ptr;
-                exit(EXIT_FAILURE);
-            }
             // XXX iocp 초기화 완료후 사용자의 콜백을 호출해야 함. 
             // 사용자가 콜백에서 send를 시도할수 있기 때문.
             DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
@@ -721,12 +783,10 @@ private :
                 OnClientConnected(ctx_ptr);
             }
             // Start receiving.
-            if (!IssueRecv(0, ctx_ptr)) {  // worker_index is not in use
-                client_cnt_--;
-                ELOG("sock=" << ctx_ptr->socket <<  ", error! ");
-                PushClientContextToCache(ctx_ptr);
-                continue;
+            if (!IssueRecv(ctx_ptr)) {
+                TerminateClient(ctx_ptr);
             }
+            ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
         } //while
         //LOG("accept thread exiting");
     }
@@ -734,212 +794,102 @@ private :
     //-------------------------------------------------------------------------
     //io 작업 결과에 대해 처리한다. --> multi thread 에 의해 수행된다 !!!
     void WorkerThreadRoutine(size_t worker_index) {
-
-        DWORD       bytes_transferred = 0;
-        Context*    ctx_ptr = NULL ;
-        LPWSAOVERLAPPED lp_overlapped = NULL;
-        PER_IO_DATA*    per_io_ctx = NULL;
+        CurrentServer() = this;
         while (true) {
-            bytes_transferred = 0;
-            ctx_ptr = NULL ;
-            lp_overlapped = NULL;
-            per_io_ctx = NULL;
+            DWORD        bytes_transferred = 0;
+            Context*     ctx_ptr = NULL ;
+            LPOVERLAPPED lp_overlapped = NULL;
             // wsarecv 를 호출한 경우,
             // client 가 보내거나 연결을 종료할때만 GetQueuedCompletionStatus 로 통지된다.
-            if (FALSE == GetQueuedCompletionStatus(handle_completion_port_, 
+            BOOL is_ok = GetQueuedCompletionStatus(handle_completion_port_,
                                                    &bytes_transferred, 
                                                    (PULONG_PTR) & ctx_ptr, 
-                                                   (LPOVERLAPPED*) &lp_overlapped, INFINITE )) {
-                int err = WSAGetLastError();
-                if (err == ERROR_ABANDONED_WAIT_0 || err== ERROR_INVALID_HANDLE) {
-                    ELOG("ERROR_ABANDONED_WAIT_0");
-                    return;
-                }
-                BuildErrMsgString(err);
-                if (lp_overlapped != NULL) {
-                    //===================== lock
-                    ELOG("worker=" << worker_index << ", sock=" 
-                             << ctx_ptr->sock_id_copy 
-                             << ", GetQueuedCompletionStatus failed.."
-                             << ", bytes = " << bytes_transferred << ", err=" << err );
-                    per_io_ctx = (PER_IO_DATA*)lp_overlapped;
-                    if (per_io_ctx->io_type == EnumIOType::IO_SEND) {
-                        ctx_ptr->send_ref_cnt--;
-                        PushPerIoDataToCache(per_io_ctx); //XXX per_io_ctx => 동적 할당된 메모리
-                    } else if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
-                        ctx_ptr->recv_ref_cnt--;
-                    }
-                    if (bytes_transferred == 0) {
-                        //graceful disconnect.
-                        DBG_LOG("sock="<<ctx_ptr->sock_id_copy 
-                                << ", 0 recved --> gracefully disconnected : " 
-                                << ctx_ptr->recv_ref_cnt);
-                        if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
-                            if (ctx_ptr->recv_ref_cnt == 0) { // 중첩된 wsarecv 등을 고려한다
-                                TerminateClient(ctx_ptr);
-                            }
-                        } else if (per_io_ctx->io_type == EnumIOType::IO_SEND) {
-                            TerminateClient(ctx_ptr);
-                        }
-                    } else {
-                        if (err == ERROR_NETNAME_DELETED) { // --> 64
-                            //client hard close --> not an error
-                            DBG_LOG("worker=" << worker_index << ",sock=" 
-                                    << ctx_ptr->sock_id_copy 
-                                    << " : client hard close. ERROR_NETNAME_DELETED ");
-                        } else {
-                            //error 
-                            DBG_ELOG(" GetQueuedCompletionStatus failed  :" << err_msg_);
-                        }
-                        if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
-                            if (ctx_ptr->recv_ref_cnt == 0) { // 중첩된 wsarecv 등을 고려한다
-                                TerminateClient(ctx_ptr, false); //force close
-                            }
-                        } else if (per_io_ctx->io_type == EnumIOType::IO_SEND) {
-                            TerminateClient(ctx_ptr, false); //force close
-                        }
-                    }
-                } else {
-                    ELOG("GetQueuedCompletionStatus failed..err="<< err);
-                    if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
-                        if (ctx_ptr->recv_ref_cnt == 0) { // 중첩된 wsarecv 등을 고려한다
-                            TerminateClient(ctx_ptr, false); //force close
-                        }
-                    } else if (per_io_ctx->io_type == EnumIOType::IO_SEND) {
-                        TerminateClient(ctx_ptr, false); //force close
-                    }
-                }
-                continue;
-            }
-            //-----------------------------------------
-            per_io_ctx = (PER_IO_DATA*)lp_overlapped; 
-            //-----------------------------------------
-
-            switch (per_io_ctx->io_type) {
-            //======================================================= IO_RECV
-            case EnumIOType::IO_RECV:
-            {
-                ctx_ptr->recv_ref_cnt--;
-                //LOG("worker=" << worker_index << ",IO_RECV: sock=" 
-                //        << ctx_ptr->sock_id_copy << ", recv_ref_cnt =" 
-                //        << ctx_ptr->recv_ref_cnt << ", recved bytes =" 
-                //        << bytes_transferred);
-                //# recv #---------- 
-                if (bytes_transferred == 0) {
-                    //graceful disconnect.
-                    DBG_LOG("0 recved --> gracefully disconnected : " << ctx_ptr->recv_ref_cnt);
-                    if (ctx_ptr->recv_ref_cnt == 0) { // 중첩된 wsarecv 등을 고려한다
-                        TerminateClient(ctx_ptr);
-                    }
-                    break;
-                }
-                bool result = false;
-                if (sock_usage_ == SOCK_USAGE_UDP_SERVER || 
-                    sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
-                    RecvfromData(worker_index, ctx_ptr, bytes_transferred);
-                } else {
-                    RecvData(worker_index, ctx_ptr, bytes_transferred);
-                }
-                // Continue to receive messages.
-                if (!IssueRecv(worker_index, ctx_ptr)) {  
-                    if (ctx_ptr->recv_ref_cnt == 0) { // 중첩된 wsarecv 등을 고려한다
-                        client_cnt_--;
-                        PushClientContextToCache(ctx_ptr);
-                    } else {
-                        ELOG("issue recv error : recv ref count =" << ctx_ptr->recv_ref_cnt);
-                    }
-                    break;
-                }
-            }
-            break;
-            //======================================================= IO_SEND
-            case EnumIOType::IO_SEND:
-            {
-                ctx_ptr->send_ref_cnt--;
-                if (ctx_ptr->socket == INVALID_SOCKET) {
-                    DBG_LOG("INVALID_SOCKET : delete.sock=" << ctx_ptr->sock_id_copy 
-                            << ", send_ref_cnt= " << ctx_ptr->send_ref_cnt);
-                    PushPerIoDataToCache(per_io_ctx);
-                    break;
-                }
-                //LOG("worker=" << worker_index << ",IO_SEND: sock=" 
-                //        << ctx_ptr->socket << ", send_ref_cnt =" << ctx_ptr->send_ref_cnt);
-                //XXX per_io_ctx ==> dynamically allocated memory 
-                per_io_ctx->sent_len += bytes_transferred;
-                DBG_LOG("IO_SEND(sock=" << ctx_ptr->socket << ") : sent this time =" 
-                        << bytes_transferred << ",total sent =" << per_io_ctx->sent_len );
-
-                if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
-                    // udp , no partial send
-                    DBG_LOG("socket (" << ctx_ptr->socket 
-                            << ") send all completed (" << per_io_ctx->sent_len 
-                            << ") ==> delete per io ctx!!");
-                    PushPerIoDataToCache(per_io_ctx);
-                } else {
-                    // non udp
-                    if (per_io_ctx->sent_len < per_io_ctx->total_send_len) {
-                        //남은 부분 전송
-                        DBG_LOG("socket (" << ctx_ptr->socket 
-                                << ") send partially completed, total=" 
-                                << per_io_ctx->total_send_len
-                                << ",partial= " << per_io_ctx->sent_len << ", send again");
-                        SecureZeroMemory((PVOID)&per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
-                        DWORD dw_flags = 0;
-                        DWORD dw_send_bytes = 0;
-                        per_io_ctx->wsabuf.buf += bytes_transferred;
-                        per_io_ctx->wsabuf.len -= bytes_transferred;
-                        per_io_ctx->io_type = EnumIOType::IO_SEND;
-                        //----------------------------------------
-                         
-                        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock); 
-
-                        int result = WSASend(ctx_ptr->socket, 
-                                             &per_io_ctx->wsabuf, 
-                                             1, 
-                                             &dw_send_bytes, 
-                                             dw_flags, 
-                                             &(per_io_ctx->overlapped), NULL);
-                        if (result == SOCKET_ERROR && (ERROR_IO_PENDING != WSAGetLastError())) {
-                            client_cnt_--;
-                            PushPerIoDataToCache(per_io_ctx);
-                            int last_err = WSAGetLastError();
-                            BuildErrMsgString(last_err);
-                            ELOG("WSASend() failed" );
-                            shutdown(ctx_ptr->socket, SD_BOTH);
-                            if (0 != closesocket(ctx_ptr->socket)) {
-                                DBG_ELOG("sock=" << ctx_ptr->socket 
-                                         << ",close socket error! : " << last_err);
-                            }
-                            ctx_ptr->socket = INVALID_SOCKET;
-                            break;
-                        }
-                        ctx_ptr->send_ref_cnt++;
-                    } else {
-                        DBG_LOG("socket (" << ctx_ptr->socket 
-                                << ") send all completed (" << per_io_ctx->sent_len 
-                                << ") ==> delete per io ctx!!");
-                        PushPerIoDataToCache(per_io_ctx);
-                    }
-                }
-            }
-            break;
-            //======================================================= IO_QUIT
-            case EnumIOType::IO_QUIT :
-            {
-                //XXX StopServer에서 다음처럼 사용했으므로, 메모리 정리 해야함
-				//--> Context* ctx_ptr = PopClientContextFromCache();
-				PushClientContextToCache(ctx_ptr);
-                //LOG( "IO_QUIT :" << cur_quit_cnt_ << " : " << max_worker_cnt_);
-                cur_quit_cnt_++;
-                if (max_worker_cnt_ == cur_quit_cnt_) {
-                    is_server_running_ = false;
-                    //LOG("set is_server_running_ false.");
+                                                   &lp_overlapped, INFINITE );
+            int err = is_ok ? 0 : (int)GetLastError();
+            if (lp_overlapped == NULL) {
+                // posted by StopServer, or the completion port is not usable any more
+                if (!is_ok && err != ERROR_ABANDONED_WAIT_0) {
+                    BuildErrMsgString(err);
                 }
                 return;
             }
-            break;
-            }//switch
+            // The completed operation holds a reference until it is handled.
+            PER_IO_DATA* per_io_ctx = (PER_IO_DATA*)lp_overlapped;
+            if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
+                OnRecvCompleted(worker_index, ctx_ptr, bytes_transferred, err);
+                ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+            } else {
+                OnSendCompleted(ctx_ptr, per_io_ctx, bytes_transferred, err);
+                ReleaseCtx(ctx_ptr, ctx_ptr->send_ref_cnt);
+            }
         } //while
+    }
+
+    //-------------------------------------------------------------------------
+    void OnRecvCompleted(size_t worker_index, Context* ctx_ptr,
+                         DWORD bytes_transferred, int err) {
+        if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
+            // An error or an empty datagram concerns one datagram only.
+            if (err == 0) {
+                RecvfromData(worker_index, ctx_ptr, bytes_transferred);
+            }
+            if (ctx_ptr->is_connected && !IssueRecv(ctx_ptr)) {
+                ELOG("udp server can not receive any more : " << err_msg_);
+                TerminateClient(ctx_ptr);
+                is_server_running_ = false;
+            }
+            return;
+        }
+        if (err != 0) {
+            // client hard close(ERROR_NETNAME_DELETED), or closed by this server
+            DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", recv failed, err=" << err);
+            TerminateClient(ctx_ptr, false); //force close
+            return;
+        }
+        if (bytes_transferred == 0) {
+            //graceful disconnect.
+            TerminateClient(ctx_ptr);
+            return;
+        }
+        // Continue to receive messages.
+        if (!RecvData(worker_index, ctx_ptr, bytes_transferred) || !IssueRecv(ctx_ptr)) {
+            TerminateClient(ctx_ptr);
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    void OnSendCompleted(Context* ctx_ptr, PER_IO_DATA* per_io_ctx,
+                         DWORD bytes_transferred, int err) {
+        if (err != 0) {
+            DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
+            PushPerIoDataToCache(per_io_ctx);
+            if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+                TerminateClient(ctx_ptr, false); //force close
+            }
+            return;
+        }
+        per_io_ctx->sent_len += bytes_transferred;
+        // udp , no partial send
+        if (sock_usage_ != SOCK_USAGE_UDP_SERVER &&
+            per_io_ctx->sent_len < per_io_ctx->total_send_len) {
+            //남은 부분 전송
+            bool is_ok = false;
+            { //lock scope
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                if (ctx_ptr->is_connected && ctx_ptr->socket != INVALID_SOCKET) {
+                    per_io_ctx->wsabuf.buf += bytes_transferred;
+                    per_io_ctx->wsabuf.len -= bytes_transferred;
+                    is_ok = IssueSend(ctx_ptr, per_io_ctx);
+                } else {
+                    PushPerIoDataToCache(per_io_ctx);
+                }
+            }
+            if (!is_ok) {
+                TerminateClient(ctx_ptr, false);
+            }
+            return;
+        }
+        PushPerIoDataToCache(per_io_ctx);
     }
 
 private :
@@ -947,8 +897,8 @@ private :
     std::function<void(Context*)> cb_on_client_disconnected_ {nullptr};
 
     //for inheritance : Implement these virtual functions.
-    virtual void    OnClientConnected(Context* ctx_ptr) {}; 
-    virtual void    OnClientDisconnected(Context* ctx_ptr) {} ;  
+    virtual void    OnClientConnected(Context* /*ctx_ptr*/) {}
+    virtual void    OnClientDisconnected(Context* /*ctx_ptr*/) {}
 };
 } //namaspace
 

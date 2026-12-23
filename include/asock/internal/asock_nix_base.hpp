@@ -35,11 +35,45 @@ SOFTWARE.
 #include <unistd.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <poll.h>
+#include <cstdio>
 #include <unordered_map>
 #include "asock_comm.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
+
+// macOS has no MSG_NOSIGNAL : SO_NOSIGPIPE is set on the socket instead.
+#ifdef MSG_NOSIGNAL
+const int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+const int SEND_FLAGS = 0;
+#endif
+// The header holds at most 9 digits.
+const size_t MAX_PROTOCOL_DATA_LEN  = 999999999;
+// Packets larger than this are refused, see SetMaxPacketLen().
+const size_t DEFAULT_MAX_PACKET_LEN = 64 * 1024 * 1024;
+const size_t INVALID_PACKET_LEN     = static_cast<size_t>(-1);
+
+// The last error message is written by several threads.
+class LastErrMsg {
+public :
+    LastErrMsg& operator=(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(lock_);
+        msg_ = msg;
+        return *this;
+    }
+    operator std::string() const {
+        std::lock_guard<std::mutex> lock(lock_);
+        return msg_;
+    }
+private :
+    mutable std::mutex lock_;
+    std::string msg_;
+};
+inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
+    return os << static_cast<std::string>(msg);
+}
 
 class ASockNixBase {
 public :
@@ -63,12 +97,21 @@ public :
 
     //-------------------------------------------------------------------------
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
+        if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
+            err_msg_ = "send error [invalid data or length : " + std::to_string(len) + "]";
+            return false;
+        }
         std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+        if(!ctx_ptr->is_connected || ctx_ptr->socket < 0) {
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
         size_t total_sent = 0;
         size_t total_len = len + HEADER_SIZE;
 
         ST_HEADER header;
-        snprintf(header.msg_len, sizeof(header.msg_len),"%d", (int)len );
+        memset(&header, 0x00, sizeof(header)); // do not send uninitialized bytes
+        snprintf(header.msg_len, sizeof(header.msg_len),"%u", (unsigned int)len );
 
         //if sent is pending, just push to queue. 
         if(ctx_ptr->is_sent_pending){  
@@ -103,20 +146,19 @@ public :
         memcpy(data_position_ptr+HEADER_SIZE, data_ptr, len);
 
         while( total_sent < total_len) {
-            int sent_len =0;
+            ssize_t sent_len =0;
             size_t remained_len = total_len-total_sent;
             if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
                 //UDP : all or nothing. no partial sent, send with header.
-                sent_len = sendto(ctx_ptr->socket,  data_position_ptr, remained_len , 0,
+                sent_len = sendto(ctx_ptr->socket,  data_position_ptr, remained_len , SEND_FLAGS,
                                 (struct sockaddr*)& ctx_ptr->udp_remote_addr,
                                 sizeof(ctx_ptr->udp_remote_addr)) ;
             } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
                 //UDP : all or nothing. no partial sent, send with header.
-                sent_len = sendto(ctx_ptr->socket,  data_position_ptr, remained_len , 0,
-                                0, //client : already set! (via connect)
-                                sizeof(ctx_ptr->udp_remote_addr)) ;
+                sent_len = sendto(ctx_ptr->socket,  data_position_ptr, remained_len , SEND_FLAGS,
+                                0, 0) ; //client : already set! (via connect)
             } else {
-                sent_len = send(ctx_ptr->socket, data_position_ptr, remained_len, 0);
+                sent_len = send(ctx_ptr->socket, data_position_ptr, remained_len, SEND_FLAGS);
             }
 
             if(sent_len > 0) {
@@ -169,7 +211,21 @@ public :
             err_msg_ = " length is invalid";
             return false;
         }
-        max_data_len_ = max_data_len;
+        // The buffer must be able to hold at least one header.
+        max_data_len_ = max_data_len < HEADER_SIZE ? HEADER_SIZE : max_data_len;
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // Upper limit of the user data length of one packet, for send and receive.
+    // A peer announcing a larger packet is disconnected.
+    // Call this before running the server / connecting the client.
+    bool SetMaxPacketLen(size_t max_packet_len) {
+        if(max_packet_len == 0 || max_packet_len > MAX_PROTOCOL_DATA_LEN) {
+            err_msg_ = "max packet length is invalid";
+            return false;
+        }
+        max_packet_len_ = max_packet_len;
         return true;
     }
 
@@ -195,7 +251,26 @@ private:
     std::queue<Context*> queue_ctx_cache_;
     std::mutex           ctx_cache_lock_ ;
     std::function<bool(Context*,const char* const,size_t)> cb_on_recved_complete_packet_{nullptr};
-    virtual void DoSendPendingFailed(Context* ctx_ptr) = 0 ;
+
+    //-------------------------------------------------------------------------
+    // Header : 1~9 decimal digits followed by '\0'. It comes from the network,
+    // never trust it.
+    // returns false if the header is malformed.
+    static bool ParseHeader(const ST_HEADER& header, size_t* data_len) {
+        size_t value = 0;
+        size_t i = 0;
+        for(; i < sizeof(header.msg_len) && header.msg_len[i] != '\0'; i++) {
+            if(header.msg_len[i] < '0' || header.msg_len[i] > '9') {
+                return false;
+            }
+            value = value * 10 + (size_t)(header.msg_len[i] - '0');
+        }
+        if(i == 0 || i == sizeof(header.msg_len)) {
+            return false;
+        }
+        *data_len = value;
+        return true;
+    }
 
     size_t  OnCalculateDataLen(Context* ctx_ptr) {
         // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
@@ -210,7 +285,12 @@ private:
         }
         ST_HEADER header ;
         ctx_ptr->recv_buffer.PeekData(HEADER_SIZE, (char*)&header);
-        size_t supposed_total_len = std::atoi(header.msg_len) + HEADER_SIZE;
+        size_t data_len = 0;
+        if(!ParseHeader(header, &data_len) || data_len > max_packet_len_) {
+            err_msg_ = "invalid packet header received";
+            return INVALID_PACKET_LEN;
+        }
+        size_t supposed_total_len = data_len + HEADER_SIZE;
         if(supposed_total_len > ctx_ptr->recv_buffer.GetCapacity()) {
             // DBG_RED_LOG( "(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
             //  " / packet length : " << supposed_total_len <<
@@ -218,12 +298,12 @@ private:
 
             // If the size of the data to be received is larger than the buffer,
             // increase the buffer capacity.
+            // This applies to this connection only.
             size_t new_buffer_len= supposed_total_len * 2;
             if(!ctx_ptr->recv_buffer.IncreaseBufferAndCopyExisting(new_buffer_len)) {
-                ELOG(ctx_ptr->recv_buffer.GetErrMsg());
-                exit(EXIT_FAILURE);
+                err_msg_ = ctx_ptr->recv_buffer.GetErrMsg();
+                return INVALID_PACKET_LEN;
             }
-            SetBufferCapacity(new_buffer_len);
 
             // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
             //  " / capacity : " << ctx_ptr->recv_buffer.GetCapacity() <<
@@ -245,9 +325,9 @@ protected :
     std::unordered_map<SOCKET_T, Context*> map_sock_ctx_;
     ENUM_SOCK_USAGE sock_usage_ {asock::SOCK_USAGE_UNKNOWN};
     size_t  max_data_len_ {0};
-    std::string  err_msg_ ;
-    int         connect_timeout_secs_    ;
-    bool        is_buffer_init_ {false};
+    size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN};
+    LastErrMsg  err_msg_ ;
+    int         connect_timeout_secs_ {10};
     std::atomic<bool> is_server_running_  {false};
 
 #ifdef __APPLE__
@@ -259,18 +339,55 @@ protected :
 #endif
 
     //-------------------------------------------------------------------------
+    // SIGPIPE must not kill the user process.
+    void DisableSigPipe(SOCKET_T sock_fd) {
+#ifdef SO_NOSIGPIPE
+        int opt_on = 1;
+        setsockopt(sock_fd, SOL_SOCKET, SO_NOSIGPIPE, &opt_on, sizeof(opt_on));
+#else
+        (void)sock_fd;
+#endif
+    }
+
+    //-------------------------------------------------------------------------
+    static bool BuildUnixAddr(const std::string& path, SOCKADDR_UN* addr) {
+        memset((void *)addr, 0x00, sizeof(*addr));
+        addr->sun_family = AF_UNIX;
+        if(path.empty() || path.length() >= sizeof(addr->sun_path)) {
+            return false; // do not use a truncated path
+        }
+        memcpy(addr->sun_path, path.c_str(), path.length() + 1);
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    static bool IsValidIp(const std::string& ip) {
+        return inet_addr(ip.c_str()) != INADDR_NONE || ip == "255.255.255.255";
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held (or no other thread is using the context)
+    static void ClearPendingSend(Context* ctx_ptr) {
+        while(!ctx_ptr->pending_send_deque.empty() ) {
+            delete [] ctx_ptr->pending_send_deque.front().pending_sent_data;
+            ctx_ptr->pending_send_deque.pop_front();
+        }
+        ctx_ptr->is_sent_pending = false;
+    }
+
+    //-------------------------------------------------------------------------
     //udp server, client
     bool SetSockoptSndRcvBufUdp(SOCKET_T socket){
-        size_t opt_cur ; 
+        int opt_cur = 0;
         int opt_val=max_data_len_ ; 
-        int opt_len = sizeof(opt_cur) ;
+        SOCKLEN_T opt_len = sizeof(opt_cur) ;
         if (getsockopt(socket,SOL_SOCKET,SO_SNDBUF,
-                   &opt_cur, (SOCKLEN_T *) &opt_len)==-1) {
+                   &opt_cur, &opt_len)==-1) {
             err_msg_ = "gsetsockopt SO_SNDBUF error ["  +
                         std::string(strerror(errno)) + "]";
             return false;
         }
-        if(max_data_len_ > opt_cur ) {
+        if(opt_val > opt_cur ) {
             if (setsockopt(socket,SOL_SOCKET,SO_SNDBUF,
                        (char*)&opt_val, sizeof(opt_val))==-1) {
                 err_msg_ = "setsockopt SO_SNDBUF error ["  +
@@ -279,12 +396,12 @@ protected :
             }
         }
         if (getsockopt(socket,SOL_SOCKET,SO_RCVBUF,
-                   &opt_cur, (SOCKLEN_T *)&opt_len)==-1) {
+                   &opt_cur, &opt_len)==-1) {
             err_msg_ = "setsockopt SO_RCVBUF error ["  + 
                         std::string(strerror(errno)) + "]";
             return false;
         }
-        if(max_data_len_ > opt_cur ) {
+        if(opt_val > opt_cur ) {
             if (setsockopt(socket,SOL_SOCKET,SO_RCVBUF,
                        (char*)&opt_val, sizeof(opt_val))==-1) {
                 err_msg_ = "setsockopt SO_RCVBUF error ["  + 
@@ -296,30 +413,31 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // returns false if this connection is broken : the caller must close it.
+    // (never invoke user callbacks here, ctx_lock is held)
     bool SendPendingData(Context* ctx_ptr) {
         std::lock_guard<std::mutex> guard(ctx_ptr->ctx_lock);
         //LOG("lock !!\n");
         while(!ctx_ptr->pending_send_deque.empty()) {
             //LOG("pending send");
             PENDING_SENT pending_sent = ctx_ptr->pending_send_deque.front();
-            int sent_len = 0;
+            ssize_t sent_len = 0;
             if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
                 sent_len = sendto(ctx_ptr->socket,  pending_sent.pending_sent_data,
                                   pending_sent.pending_sent_len, 
-                                  0, (struct sockaddr*)& pending_sent.udp_remote_addr,
+                                  SEND_FLAGS, (struct sockaddr*)& pending_sent.udp_remote_addr,
                                   sizeof(pending_sent.udp_remote_addr)) ;
             } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
                 // UDP : all or nothing . no partial sent!
                 sent_len = sendto(ctx_ptr->socket,  pending_sent.pending_sent_data,
                                   pending_sent.pending_sent_len, 
-                                  0, 0, // client : already set! (via connect)
-                                  sizeof(pending_sent.udp_remote_addr)) ;
+                                  SEND_FLAGS, 0, 0); // client : already set! (via connect)
             } else {
                 sent_len = send(ctx_ptr->socket, pending_sent.pending_sent_data,
-                                pending_sent.pending_sent_len, 0) ;
+                                pending_sent.pending_sent_len, SEND_FLAGS) ;
             }
             if( sent_len > 0 ) {
-                if(sent_len == (int)pending_sent.pending_sent_len) {
+                if((size_t)sent_len == pending_sent.pending_sent_len) {
                     //LOG("all pending sent :" + std::to_string(pending_sent.pending_sent_len));
                     delete [] pending_sent.pending_sent_data;
                     ctx_ptr->pending_send_deque.pop_front();
@@ -333,12 +451,6 @@ protected :
                         // SendPendingData
                         if(!ControlEpoll (ctx_ptr,EPOLLIN,EPOLL_CTL_MOD)){
 #endif
-                            //error : server, client 모두 종료됨
-                            DoSendPendingFailed(ctx_ptr); //virtual
-                            if ( sock_usage_ == SOCK_USAGE_TCP_SERVER ||
-                                 sock_usage_ == SOCK_USAGE_IPC_SERVER  ) {
-                                is_server_running_ = false; //서버가 종료됨
-                            }
                             return false;
                         }
                         break;
@@ -346,7 +458,7 @@ protected :
                 } else {
                     //TCP : partial sent ---> 남은 부분을 다시 제일 처음으로
                     PENDING_SENT partial_pending_sent;
-                    int alloc_len = pending_sent.pending_sent_len - sent_len;
+                    size_t alloc_len = pending_sent.pending_sent_len - sent_len;
                     partial_pending_sent.pending_sent_data = new char [alloc_len]; 
                     partial_pending_sent.pending_sent_len  = alloc_len;
                     memcpy(partial_pending_sent.pending_sent_data, 
@@ -362,10 +474,21 @@ protected :
                 if ( errno == EWOULDBLOCK || errno == EAGAIN ) {
                     break; //next time
                 } else if ( errno != EINTR ) {
-                    //error : client 만 종료
                     err_msg_ = "send error ["  + std::string(strerror(errno)) + "]";
-                    DoSendPendingFailed(ctx_ptr); //virtual
-                    return false;
+                    if ( sock_usage_ != SOCK_USAGE_UDP_SERVER ) {
+                        return false; //error : 해당 연결만 종료
+                    }
+                    // udp server : 전송 불가한 datagram 하나만 버리고 계속 동작한다
+                    delete [] pending_sent.pending_sent_data;
+                    ctx_ptr->pending_send_deque.pop_front();
+                    if(ctx_ptr->pending_send_deque.empty()) {
+                        ctx_ptr->is_sent_pending = false;
+#ifdef __APPLE__
+                        return ControlKq(ctx_ptr, EVFILT_WRITE, EV_DELETE);
+#elif __linux__
+                        return ControlEpoll(ctx_ptr, EPOLLIN, EPOLL_CTL_MOD);
+#endif
+                    }
                 }
             }
         } //while
@@ -382,8 +505,11 @@ protected :
         //     " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
 
         size_t free_linear_len = ctx_ptr->recv_buffer.GetLinearFreeSpace();
-        assert(free_linear_len != 0);
-        int recved_len = recv( ctx_ptr->socket,
+        if(free_linear_len == 0) {
+            err_msg_ = "no linear free space left";
+            return false;
+        }
+        ssize_t recved_len = recv( ctx_ptr->socket,
                               ctx_ptr->recv_buffer.GetLinearAppendPtr(),
                                 free_linear_len, 0);
         if( recved_len > 0) {
@@ -397,6 +523,9 @@ protected :
                 if(!ctx_ptr->is_packet_len_calculated ) {
                     //only when calculation is necessary
                     ctx_ptr->complete_packet_len = OnCalculateDataLen( ctx_ptr );
+                    if(ctx_ptr->complete_packet_len == INVALID_PACKET_LEN) {
+                        return false; // protocol error : close this connection
+                    }
                     ctx_ptr->is_packet_len_calculated = true;
                 }
                 if(ctx_ptr->complete_packet_len == asock::MORE_TO_COME) {
@@ -444,12 +573,18 @@ protected :
 
                     ctx_ptr->is_packet_len_calculated = false;
                     delete[] complete_packet_data;
+                    if(!ctx_ptr->is_connected) {
+                        return true; // Disconnect() was called in the callback
+                    }
                 }
             } //while
         } else if( recved_len == 0 ) {
             err_msg_ = "recv 0, client disconnected , fd:"
                     + std::to_string(ctx_ptr->socket);
             DBG_LOG(err_msg_);
+            return false ;
+        } else if( errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR ) {
+            err_msg_ = "recv error [" + std::string(strerror(errno)) + "]";
             return false ;
         }
         return true ;
@@ -462,23 +597,28 @@ protected :
         // In case of UDP, you need to know the maximum receivable size in advance and allocate a buffer.
 
         SOCKLEN_T addrlen = sizeof(ctx_ptr->udp_remote_addr);
-        int recved_len = recvfrom(ctx_ptr->socket, //--> is listen_socket_
+        ssize_t recved_len = recvfrom(ctx_ptr->socket, //--> is listen_socket_
                                 ctx_ptr->recv_buffer.GetLinearAppendPtr(),
                                 max_data_len_ ,
                                 0,
                                 (struct sockaddr *)&ctx_ptr->udp_remote_addr,
                                 &addrlen ); 
+        if( recved_len >= 0 && recved_len < (ssize_t)HEADER_SIZE ) {
+            err_msg_ = "invalid datagram received (too short)";
+            return true; // drop it
+        }
         if( recved_len > 0) {
             // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
             //     << " / actual recved :" << recved_len );
 
             ctx_ptr->recv_buffer.IncreaseData(recved_len);
             //udp got complete packet
-            char* complete_packet_data = new (std::nothrow) char [max_data_len_] ; // TODO no..not good
+            char* complete_packet_data = new (std::nothrow) char [recved_len] ;
             if(complete_packet_data == NULL) {
                 err_msg_ = "memory alloc failed!";
                 ELOG(err_msg_);
-                exit(EXIT_FAILURE);
+                ctx_ptr->recv_buffer.ReSet();
+                return true; // drop it
             }
             if(cumbuffer::OP_RSLT_OK!= 
             ctx_ptr->recv_buffer.GetData(recved_len, complete_packet_data )) {
@@ -491,6 +631,16 @@ protected :
             }
             // UDP 이므로 받는 버퍼를 초기화해서, linear free space를 초기화 상태로 
             ctx_ptr->recv_buffer.ReSet(); //this is udp. all data has arrived!
+
+            // malformed, or truncated because the buffer is smaller than the datagram
+            size_t data_len = 0;
+            if(!ParseHeader(*(const ST_HEADER*)complete_packet_data, &data_len) ||
+               data_len != (size_t)recved_len - HEADER_SIZE) {
+                err_msg_ = "invalid datagram received (malformed or truncated)";
+                ELOG(err_msg_);
+                delete[] complete_packet_data;
+                return true; // drop it
+            }
 
             if(cb_on_recved_complete_packet_!=nullptr) {
                 //invoke user specific callback
@@ -563,25 +713,26 @@ protected :
         if ( cumbuffer::OP_RSLT_OK != ctx_ptr->recv_buffer.Init(max_data_len_) ) {
             err_msg_  = std::string("cumBuffer Init error : ") + 
                 std::string(ctx_ptr->recv_buffer.GetErrMsg());
+            delete ctx_ptr;
             return nullptr;
         }
         return ctx_ptr ;
     }
     //-------------------------------------------------------------------------
     void PushClientContextToCache(Context* ctx_ptr) {
-        map_sock_ctx_.erase(ctx_ptr->socket);
-
         //reset
-        ctx_ptr->recv_buffer.ReSet();
-        ctx_ptr->socket = -1;
-        ctx_ptr->is_packet_len_calculated = false;
-        ctx_ptr->is_sent_pending = false;
-        ctx_ptr->is_connected = false;
-        ctx_ptr->complete_packet_len = 0;
-        while(!ctx_ptr->pending_send_deque.empty() ) {
-            PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
-            delete [] pending_sent.pending_sent_data;
-            ctx_ptr->pending_send_deque.pop_front();
+        {//lock scope
+            std::lock_guard<std::mutex> ctx_guard(ctx_ptr->ctx_lock);
+            ctx_ptr->recv_buffer.ReSet();
+            if(ctx_ptr->recv_buffer.GetCapacity() > max_data_len_) {
+                // do not keep the memory of a big packet in the cache
+                ctx_ptr->recv_buffer.Init(max_data_len_);
+            }
+            ctx_ptr->socket = -1;
+            ctx_ptr->is_packet_len_calculated = false;
+            ctx_ptr->is_connected = false;
+            ctx_ptr->complete_packet_len = 0;
+            ClearPendingSend(ctx_ptr);
         }
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         queue_ctx_cache_.push(ctx_ptr);
@@ -592,24 +743,18 @@ protected :
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         while(!queue_ctx_cache_.empty() ) {
             Context* ctx_ptr = queue_ctx_cache_.front();
-            while(!ctx_ptr->pending_send_deque.empty() ) {
-                PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
-                delete [] pending_sent.pending_sent_data;
-                ctx_ptr->pending_send_deque.pop_front();
-            }
+            ClearPendingSend(ctx_ptr);
             delete ctx_ptr;
             queue_ctx_cache_.pop();
         }
         // server 가 먼저 종료하는 경우, queue_ctx_cache_ 에 없을수 있다
         for (auto& p : map_sock_ctx_){
             Context* ctx_ptr = p.second;
-            while(!ctx_ptr->pending_send_deque.empty() ) {
-                PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
-                delete [] pending_sent.pending_sent_data;
-                ctx_ptr->pending_send_deque.pop_front();
-            }
+            close(p.first); // 연결된 client 가 서버 종료를 알수 있도록
+            ClearPendingSend(ctx_ptr);
             delete ctx_ptr;
         }
+        map_sock_ctx_.clear(); // 소멸자에서 다시 호출된다
     }
 };
 } //namespace

@@ -1,0 +1,1079 @@
+// Regression tests for all platforms (windows, linux, macOS).
+//
+// asocktest.cpp checks the normal send/receive only. The tests here check abnormal
+// situations : malformed packets, disconnection by the peer, functions called within
+// a callback, stop/restart, reconnect and resource leaks.
+// Tests for one platform only are at the end of this file.
+//
+// Some defects crash or hang the process instead of failing an assertion. To run
+// a single test : regressiontest --gtest_filter=*.RestartServer
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <gtest/gtest.h>
+#include "asock/asock_tcp_client.hpp"
+#include "asock/asock_tcp_server.hpp"
+#include "asock/asock_udp_client.hpp"
+#include "asock/asock_udp_server.hpp"
+#include "asock/asock_ipc_client.hpp"
+#include "asock/asock_ipc_server.hpp"
+
+#ifndef _WIN32
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using asock::Context;
+using asock::ASockTcpClient;
+using asock::ASockTcpServer;
+using asock::ASockUdpClient;
+using asock::ASockUdpServer;
+using asock::ASockIpcClient;
+using asock::ASockIpcServer;
+
+const char* const LOCAL_IP = "127.0.0.1";
+
+////////////////////////////////////////////////////////////////////////////////
+// platform differences
+////////////////////////////////////////////////////////////////////////////////
+#ifdef _WIN32
+typedef SOCKET Socket;
+const Socket NO_SOCKET = INVALID_SOCKET;
+
+void CloseSocket(Socket sock) { closesocket(sock); }
+bool IsRecvTimeout() { return WSAGetLastError() == WSAETIMEDOUT; }
+void SetRecvTimeout(Socket sock, int timeout_ms) {
+    const DWORD timeout = static_cast<DWORD>(timeout_ms);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+}
+void DisableSigPipe(Socket) {}
+bool FileExists(const std::string& path) {
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+void RemoveFile(const std::string& path) { DeleteFileA(path.c_str()); }
+int ProcessId() { return static_cast<int>(GetCurrentProcessId()); }
+int CountOpenHandles() {
+    DWORD cnt = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &cnt);
+    return static_cast<int>(cnt);
+}
+bool StartNetwork() {
+    WSADATA wsa_data;
+    return WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0;
+}
+void StopNetwork() { WSACleanup(); }
+#else
+typedef int Socket;
+const Socket NO_SOCKET = -1;
+
+void CloseSocket(Socket sock) { close(sock); }
+bool IsRecvTimeout() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+void SetRecvTimeout(Socket sock, int timeout_ms) {
+    struct timeval timeout;
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+}
+// For the sockets of this file only : the library must handle SIGPIPE by itself.
+void DisableSigPipe(Socket sock) {
+#ifdef SO_NOSIGPIPE
+    int opt_on = 1;
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &opt_on, sizeof(opt_on));
+#else
+    (void)sock;
+#endif
+}
+bool FileExists(const std::string& path) {
+    struct stat file_stat;
+    return stat(path.c_str(), &file_stat) == 0;
+}
+void RemoveFile(const std::string& path) { unlink(path.c_str()); }
+int ProcessId() { return static_cast<int>(getpid()); }
+int CountOpenHandles() {
+    int cnt = 0;
+    for (int fd = 0; fd < 1024; fd++) {
+        if (fcntl(fd, F_GETFD) != -1) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+bool StartNetwork() { return true; }
+void StopNetwork() {}
+#endif
+
+#ifdef MSG_NOSIGNAL
+const int RAW_SEND_FLAGS = MSG_NOSIGNAL;
+#else
+const int RAW_SEND_FLAGS = 0;
+#endif
+
+////////////////////////////////////////////////////////////////////////////////
+// helpers
+////////////////////////////////////////////////////////////////////////////////
+void SleepMs(int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+bool WaitFor(const std::function<bool()>& condition, int timeout_ms = 5000) {
+    for (int waited = 0; waited < timeout_ms; waited += 10) {
+        if (condition()) {
+            return true;
+        }
+        SleepMs(10);
+    }
+    return condition();
+}
+
+long long ElapsedMs(const std::function<void()>& func) {
+    const auto start = std::chrono::steady_clock::now();
+    func();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+sockaddr_in LocalAddr(int port) {
+    sockaddr_in addr;
+    memset(&addr, 0x00, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<unsigned short>(port));
+    inet_pton(AF_INET, LOCAL_IP, &addr.sin_addr);
+    return addr;
+}
+
+// A port that nobody uses now. It is below the range that the system uses for
+// outgoing connections : otherwise a client might take it before the server does.
+unsigned short FreePort(int type = SOCK_STREAM) {
+    static int offset = (ProcessId() % 10000 * 137) % 10000;
+    for (int i = 0; i < 10000; i++) {
+        offset = (offset + 1) % 10000;
+        const int port = 20000 + offset;
+        const sockaddr_in addr = LocalAddr(port);
+        Socket sock = socket(AF_INET, type, 0);
+        const bool is_free = bind(sock, (const sockaddr*)&addr, sizeof(addr)) == 0;
+        CloseSocket(sock);
+        if (is_free) {
+            return static_cast<unsigned short>(port);
+        }
+    }
+    ADD_FAILURE() << "no free port";
+    return 0;
+}
+
+// A packet as the library sends it : 10 bytes header + user data
+std::string MakeHeader(const std::string& length_field) {
+    std::string header = length_field;
+    header.resize(10, '\0');
+    return header;
+}
+std::string MakePacket(const std::string& data) {
+    return MakeHeader(std::to_string(data.length())) + data;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// A plain socket : the peer that does not behave as the library does.
+////////////////////////////////////////////////////////////////////////////////
+class RawSocket {
+  public:
+    explicit RawSocket(Socket sock = NO_SOCKET) : sock_(sock) {}
+    ~RawSocket() { Close(); }
+    RawSocket(const RawSocket&) = delete;
+    RawSocket& operator=(const RawSocket&) = delete;
+
+    bool Connect(int port, int type = SOCK_STREAM) {
+        Close();
+        sock_ = socket(AF_INET, type, 0);
+        DisableSigPipe(sock_);
+        const sockaddr_in addr = LocalAddr(port);
+        return connect(sock_, (const sockaddr*)&addr, sizeof(addr)) == 0;
+    }
+    bool Listen(int port) {
+        Close();
+        sock_ = socket(AF_INET, SOCK_STREAM, 0);
+        const sockaddr_in addr = LocalAddr(port);
+        return bind(sock_, (const sockaddr*)&addr, sizeof(addr)) == 0 &&
+               listen(sock_, 5) == 0;
+    }
+    Socket Accept() { return accept(sock_, NULL, NULL); }
+    void Send(const std::string& data) {
+        const auto result = send(sock_, data.data(), static_cast<int>(data.length()),
+                                 RAW_SEND_FLAGS);
+        (void)result;
+    }
+    int Recv(char* buffer, int len, int timeout_ms) {
+        SetRecvTimeout(sock_, timeout_ms);
+        return static_cast<int>(recv(sock_, buffer, len, 0));
+    }
+    // Did the peer close this connection? (data is not expected)
+    bool IsClosedByPeer(int timeout_ms) {
+        char ch;
+        const int result = Recv(&ch, 1, timeout_ms);
+        return result == 0 ||
+               (result < 0 && !IsRecvTimeout());
+    }
+    void Close() {
+        if (sock_ != NO_SOCKET) {
+            CloseSocket(sock_);
+            sock_ = NO_SOCKET;
+        }
+    }
+    // The peer gets a connection reset error
+    void CloseHard() {
+        struct linger option;
+        option.l_onoff = 1;
+        option.l_linger = 0;
+        setsockopt(sock_, SOL_SOCKET, SO_LINGER, (const char*)&option, sizeof(option));
+        Close();
+    }
+  private:
+    Socket sock_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+struct TcpEchoServer {
+    // The server must be the last member : it is destroyed first.
+    std::atomic<size_t> recv_cnt{0};
+    ASockTcpServer server;
+
+    TcpEchoServer() {
+        server.SetCbOnRecvedCompletePacket(
+            [this](Context* ctx_ptr, const char* data, size_t len) {
+                recv_cnt++;
+                return server.SendData(ctx_ptr, data, len);
+            });
+    }
+    bool Run(int port) { return server.RunTcpServer(LOCAL_IP, port); }
+};
+
+// Does the echo server on this port still serve a new client?
+bool IsServing(int port) {
+    std::atomic<int> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        recv_cnt++;
+        return true;
+    });
+    if (!client.InitTcpClient(LOCAL_IP, static_cast<unsigned short>(port), 2)) {
+        return false;
+    }
+    client.SendToServer("hi", 2);
+    const bool is_ok = WaitFor([&] { return recv_cnt == 1; });
+    client.Disconnect();
+    return is_ok;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+class RegressionTest : public ::testing::Test {
+  protected:
+    void SetUp() override {
+        ASSERT_TRUE(StartNetwork());
+        ipc_path_ = "asock.regression." + std::to_string(ProcessId()) + ".ipc";
+        RemoveFile(ipc_path_);
+    }
+    void TearDown() override {
+        RemoveFile(ipc_path_);
+        StopNetwork();
+    }
+    bool IpcFileExists() const { return FileExists(ipc_path_); }
+    // A TCP server must survive this header, and disconnect the sender.
+    static void CheckBadHeader(const std::string& length_field) {
+        const int port = FreePort();
+        TcpEchoServer echo;
+        ASSERT_TRUE(echo.Run(port));
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send(MakeHeader(length_field));
+        EXPECT_TRUE(peer.IsClosedByPeer(2000));
+        EXPECT_EQ(echo.recv_cnt, 0u);
+        EXPECT_TRUE(IsServing(port));
+        echo.server.StopServer();
+    }
+    std::string ipc_path_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+// normal send / receive
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(RegressionTest, TcpEcho) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+}
+
+TEST_F(RegressionTest, UdpEcho) {
+    const unsigned short port = FreePort(SOCK_DGRAM);
+    std::atomic<int> recv_cnt{0};
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        return server.SendData(ctx_ptr, data, len);
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 2048));
+    ASockUdpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        if (std::string(data, len) == "hello") {
+            recv_cnt++;
+        }
+        return true;
+    });
+    ASSERT_TRUE(client.InitUdpClient(LOCAL_IP, port, 2048));
+    for (int i = 0; i < 100; i++) {
+        EXPECT_TRUE(client.SendToServer("hello", 5));
+        SleepMs(1);
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 100; }));
+    client.Disconnect();
+    server.StopServer();
+}
+
+TEST_F(RegressionTest, IpcEcho) {
+    std::atomic<int> recv_cnt{0};
+    ASockIpcServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        return server.SendData(ctx_ptr, data, len);
+    });
+    ASSERT_TRUE(server.RunIpcServer(ipc_path_.c_str()));
+    ASockIpcClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        if (std::string(data, len) == "hello") {
+            recv_cnt++;
+        }
+        return true;
+    });
+    ASSERT_TRUE(client.InitIpcClient(ipc_path_.c_str()));
+    for (int i = 0; i < 300; i++) {
+        EXPECT_TRUE(client.SendToServer("hello", 5));
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 300; }));
+    client.Disconnect();
+    server.StopServer();
+    EXPECT_FALSE(IpcFileExists());
+}
+
+// Packets larger than the initial buffer : the order and the contents are kept.
+TEST_F(RegressionTest, PacketsLargerThanBuffer) {
+    const unsigned short port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    std::mutex lock;
+    std::vector<std::string> received;
+    std::vector<std::string> sent;
+    ASockTcpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        std::lock_guard<std::mutex> guard(lock);
+        received.emplace_back(data, len);
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    for (int i = 0; i < 200; i++) {
+        sent.emplace_back((i * 7919) % 200000 + 1, static_cast<char>('a' + i % 26));
+        EXPECT_TRUE(client.SendToServer(sent.back().data(), sent.back().length()));
+    }
+    EXPECT_TRUE(WaitFor([&] {
+        std::lock_guard<std::mutex> guard(lock);
+        return received.size() == sent.size();
+    }, 25000));
+    client.Disconnect();
+    echo.server.StopServer();
+    EXPECT_TRUE(received == sent);
+}
+
+// The peer reads late : the client queues the data and sends it later.
+// All bytes are compared, including the unused bytes of the header (must be 0).
+TEST_F(RegressionTest, ClientPendingSend) {
+    const unsigned short port = FreePort();
+    const int packet_cnt = 100;
+    const std::string data(100000, 'k');
+    const std::string packet = MakePacket(data);
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    ASockTcpClient client;
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    for (int i = 0; i < packet_cnt; i++) {
+        EXPECT_TRUE(client.SendToServer(data.data(), data.length()));
+    }
+    SleepMs(100);
+    std::string received;
+    std::vector<char> buffer(65536);
+    while (received.length() < packet.length() * packet_cnt) {
+        const int len = peer.Recv(buffer.data(), static_cast<int>(buffer.size()), 3000);
+        ASSERT_GT(len, 0);
+        received.append(buffer.data(), len);
+    }
+    int mismatch_cnt = 0;
+    for (int i = 0; i < packet_cnt; i++) {
+        if (received.compare(i * packet.length(), packet.length(), packet) != 0) {
+            mismatch_cnt++;
+        }
+    }
+    EXPECT_EQ(mismatch_cnt, 0);
+    client.Disconnect();
+}
+
+// The clients close the connection right after sending.
+TEST_F(RegressionTest, LastPacketBeforeClose) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    for (int i = 0; i < 50; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send(MakePacket("hello"));
+    }
+    EXPECT_TRUE(WaitFor([&] { return echo.recv_cnt == 50; }));
+    echo.server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// malformed data
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(RegressionTest, HeaderNegativeLength) { CheckBadHeader("-100"); }
+
+// -5 + header size(10) is positive
+TEST_F(RegressionTest, HeaderSmallNegativeLength) { CheckBadHeader("-5"); }
+
+// 10 digits : no null terminator in the header
+TEST_F(RegressionTest, HeaderNotTerminated) { CheckBadHeader("9999999999"); }
+
+// Must be refused before the memory is allocated (see SetMaxPacketLen)
+TEST_F(RegressionTest, HeaderTooLargeLength) { CheckBadHeader("900000000"); }
+
+TEST_F(RegressionTest, UdpMalformedDatagrams) {
+    const int port = FreePort(SOCK_DGRAM);
+    std::atomic<size_t> recv_cnt{0};
+    std::atomic<size_t> recv_len{0};
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t len) {
+        recv_len = len;
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 64));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port, SOCK_DGRAM));
+    peer.Send("x");                               // shorter than the header
+    peer.Send("");                                // empty
+    peer.Send(MakePacket(std::string(490, 'z'))); // larger than the buffer
+    peer.Send(MakeHeader("-5"));
+    SleepMs(300);
+    EXPECT_EQ(recv_cnt, 0u);
+    peer.Send(MakePacket("ok"));                  // the server is still working
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 1; }));
+    EXPECT_EQ(recv_len, 2u);
+    server.StopServer();
+}
+
+// Replying to a closed port must not stop the udp server (windows : WSAECONNRESET)
+TEST_F(RegressionTest, UdpPeerDisappears) {
+    const int port = FreePort(SOCK_DGRAM);
+    std::atomic<int> recv_cnt{0};
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        recv_cnt++;
+        SleepMs(20); // the peer is closed meanwhile
+        return server.SendData(ctx_ptr, data, len);
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    for (int i = 0; i < 10; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port, SOCK_DGRAM));
+        peer.Send(MakePacket("a"));
+        peer.Close();
+        SleepMs(40);
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 10; }));
+    EXPECT_TRUE(server.IsServerRunning());
+    server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// server start / stop
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(RegressionTest, StopServerClosesClients) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return echo.server.GetCountOfClients() == 1; }));
+    SleepMs(50);
+    EXPECT_LT(ElapsedMs([&] { echo.server.StopServer(); }), 3000);
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+}
+
+// 20MB is being sent to a client that does not read
+TEST_F(RegressionTest, StopServerWhileSending) {
+    const int port = FreePort();
+    const std::string data(100000, 'p');
+    std::atomic<int> sent_cnt{0};
+    ASockTcpServer server;
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        for (int i = 0; i < 200; i++) {
+            if (server.SendData(ctx_ptr, data.data(), data.length())) {
+                sent_cnt++;
+            }
+        }
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    EXPECT_TRUE(WaitFor([&] { return sent_cnt == 200; }));
+    EXPECT_LT(ElapsedMs([&] { server.StopServer(); }), 3000);
+}
+
+TEST_F(RegressionTest, StopServerNeverRun) {
+    const int before = CountOpenHandles();
+    {
+        ASockTcpServer server;
+        server.StopServer();
+    }
+    EXPECT_EQ(CountOpenHandles(), before);
+}
+
+TEST_F(RegressionTest, DestroyServerWithoutStop) {
+    const int port = FreePort();
+    RawSocket peer;
+    {
+        TcpEchoServer echo;
+        ASSERT_TRUE(echo.Run(port));
+        ASSERT_TRUE(peer.Connect(port));
+        SleepMs(50);
+    }
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+}
+
+TEST_F(RegressionTest, RestartServer) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    for (int i = 0; i < 5; i++) {
+        ASSERT_TRUE(echo.Run(port));
+        EXPECT_TRUE(IsServing(port));
+        echo.server.StopServer();
+        EXPECT_FALSE(echo.server.IsServerRunning());
+    }
+}
+
+TEST_F(RegressionTest, StopServerInCallback) {
+    const int port = FreePort();
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        server.StopServer();
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("h"));
+    EXPECT_TRUE(WaitFor([&] { return !server.IsServerRunning(); }));
+    server.StopServer();
+}
+
+// The server object can be used again after a failure
+TEST_F(RegressionTest, RunServerAfterBindFailure) {
+    const int used_port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(used_port));
+    const int port = FreePort();
+    TcpEchoServer echo;
+    EXPECT_FALSE(echo.Run(used_port));
+    ASSERT_TRUE(echo.Run(port));
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+}
+
+TEST_F(RegressionTest, TwoServersOnSamePort) {
+    const int port = FreePort();
+    TcpEchoServer first;
+    TcpEchoServer second;
+    ASSERT_TRUE(first.Run(port));
+    EXPECT_FALSE(second.Run(port));
+    EXPECT_TRUE(IsServing(port));
+    first.server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// client connect / disconnect
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(RegressionTest, DisconnectInDisconnectedCallback) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::atomic<int> disconnected_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnDisconnectedFromServer([&] {
+        client.Disconnect();
+        disconnected_cnt++;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Close();
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
+}
+
+// The packets received after Disconnect() are not delivered
+TEST_F(RegressionTest, DisconnectInReceiveCallback) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::atomic<int> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        recv_cnt++;
+        client.Disconnect();
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Send(MakePacket("a") + MakePacket("b"));
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt >= 1; }));
+    SleepMs(100);
+    EXPECT_EQ(recv_cnt, 1);
+    EXPECT_FALSE(client.IsConnected());
+}
+
+TEST_F(RegressionTest, DisconnectByTwoThreads) {
+    const unsigned short port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    for (int i = 0; i < 50; i++) {
+        ASockTcpClient client;
+        ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+        std::thread first([&] { client.Disconnect(); });
+        std::thread second([&] { client.Disconnect(); });
+        first.join();
+        second.join();
+    }
+    echo.server.StopServer();
+}
+
+// The first server closes the connection in the middle of a packet.
+TEST_F(RegressionTest, Reconnect) {
+    const unsigned short first_port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(first_port));
+    const unsigned short second_port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(second_port));
+
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<int> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnDisconnectedFromServer([&] { disconnected_cnt++; });
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        EXPECT_EQ(std::string(data, len), "hello");
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, first_port));
+    RawSocket peer(listener.Accept());
+    peer.Send(MakeHeader("50") + "abc");
+    SleepMs(50);
+    peer.Close();
+    ASSERT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
+    EXPECT_FALSE(client.IsConnected());
+
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, second_port));
+    EXPECT_TRUE(client.SendToServer("hello", 5));
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 1; }));
+    client.Disconnect();
+    echo.server.StopServer();
+}
+
+TEST_F(RegressionTest, ConnectionReset) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::atomic<int> disconnected_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnDisconnectedFromServer([&] { disconnected_cnt++; });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.CloseHard();
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
+    EXPECT_FALSE(client.IsConnected());
+    client.Disconnect();
+}
+
+// SendToServer() fails before the client thread knows about the disconnection :
+// the disconnected callback must be invoked exactly once.
+TEST_F(RegressionTest, CallbackAfterSendFailure) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<int> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnDisconnectedFromServer([&] { disconnected_cnt++; });
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        recv_cnt++;
+        SleepMs(600); // keeps the client thread busy
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Send(MakePacket("a"));
+    ASSERT_TRUE(WaitFor([&] { return recv_cnt == 1; }));
+    peer.CloseHard();
+    SleepMs(100);
+    bool is_failed = false;
+    for (int i = 0; i < 5 && !is_failed; i++) {
+        is_failed = !client.SendToServer("x", 1);
+        SleepMs(10);
+    }
+    EXPECT_TRUE(is_failed);
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }, 2000));
+    EXPECT_FALSE(client.IsConnected());
+    client.Disconnect();
+    EXPECT_EQ(disconnected_cnt, 1);
+}
+
+// 192.0.2.1 (TEST-NET-1) is reserved for documentation : nobody answers.
+TEST_F(RegressionTest, ConnectTimeout) {
+    ASockTcpClient client;
+    EXPECT_FALSE(client.InitTcpClient("192.0.2.1", 81, 1));
+    EXPECT_FALSE(client.IsConnected());
+}
+
+TEST_F(RegressionTest, ConnectRefused) {
+    ASockTcpClient client;
+    EXPECT_FALSE(client.InitTcpClient(LOCAL_IP, FreePort(), 5));
+#ifndef _WIN32
+    EXPECT_NE(client.GetLastErrMsg().find(strerror(ECONNREFUSED)), std::string::npos)
+        << client.GetLastErrMsg();
+#endif
+    EXPECT_FALSE(client.IsConnected());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// ipc socket file
+////////////////////////////////////////////////////////////////////////////////
+// The second server must fail, and must not remove the file of the first one.
+TEST_F(RegressionTest, TwoIpcServersOnSamePath) {
+    ASockIpcServer first;
+    ASSERT_TRUE(first.RunIpcServer(ipc_path_.c_str()));
+    {
+        ASockIpcServer second;
+        EXPECT_FALSE(second.RunIpcServer(ipc_path_.c_str()));
+    }
+    EXPECT_TRUE(IpcFileExists());
+    ASockIpcClient client;
+    EXPECT_TRUE(client.InitIpcClient(ipc_path_.c_str()));
+    client.Disconnect();
+    first.StopServer();
+}
+
+// The file was left by a crashed server
+TEST_F(RegressionTest, StaleIpcFile) {
+    Socket sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un addr;
+    memset(&addr, 0x00, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ipc_path_.c_str());
+    ASSERT_EQ(bind(sock, (const sockaddr*)&addr, sizeof(addr)), 0);
+    CloseSocket(sock);
+    ASSERT_TRUE(IpcFileExists());
+
+    ASockIpcServer server;
+    EXPECT_TRUE(server.RunIpcServer(ipc_path_.c_str()));
+    server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// load / resources
+////////////////////////////////////////////////////////////////////////////////
+// Clients connect and disconnect while other threads send with their contexts.
+TEST_F(RegressionTest, ConnectDisconnectWhileSending) {
+    const int port = FreePort();
+    const int connector_cnt = 3;
+    const int connect_per_thread = 100;
+    std::atomic<int> connected_cnt{0};
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<int> connect_ok_cnt{0};
+    std::atomic<bool> is_stop{false};
+    std::mutex lock;
+    std::vector<Context*> contexts;
+    TcpEchoServer echo;
+    echo.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        connected_cnt++;
+        std::lock_guard<std::mutex> guard(lock);
+        contexts.push_back(ctx_ptr);
+    });
+    echo.server.SetCbOnClientDisconnected([&](Context*) { disconnected_cnt++; });
+    ASSERT_TRUE(echo.server.RunTcpServer(LOCAL_IP, port, 1024, 5));
+
+    std::vector<std::thread> senders;
+    for (int i = 0; i < 2; i++) {
+        senders.emplace_back([&] {
+            const std::string data(20000, 'z');
+            while (!is_stop) {
+                Context* ctx_ptr = nullptr;
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    if (!contexts.empty()) {
+                        ctx_ptr = contexts[rand() % contexts.size()];
+                    }
+                }
+                if (ctx_ptr != nullptr) {
+                    echo.server.SendData(ctx_ptr, data.data(), data.length());
+                }
+                SleepMs(1);
+            }
+        });
+    }
+    std::vector<std::thread> connectors;
+    for (int i = 0; i < connector_cnt; i++) {
+        connectors.emplace_back([&] {
+            for (int j = 0; j < connect_per_thread; j++) {
+                RawSocket peer;
+                if (peer.Connect(port)) {
+                    connect_ok_cnt++;
+                }
+                peer.Send(MakePacket("hello"));
+                SleepMs(2);
+                if (j % 2) {
+                    peer.CloseHard();
+                }
+            }
+        });
+    }
+    for (auto& connector : connectors) {
+        connector.join();
+    }
+    SleepMs(300);
+    // The contexts must not be used any more when the server stops.
+    is_stop = true;
+    for (auto& sender : senders) {
+        sender.join();
+    }
+    EXPECT_EQ(connect_ok_cnt, connector_cnt * connect_per_thread);
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == connected_cnt; }));
+    EXPECT_GT(connected_cnt, 0);
+    EXPECT_EQ(echo.server.GetCountOfClients(), 0);
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+}
+
+TEST_F(RegressionTest, NoHandleLeak) {
+    const int port = FreePort();
+    auto run_once = [&] {
+        TcpEchoServer echo;
+        ASSERT_TRUE(echo.Run(port));
+        EXPECT_TRUE(IsServing(port));
+        RawSocket peer;
+        EXPECT_TRUE(peer.Connect(port));
+        SleepMs(20);
+        echo.server.StopServer();
+    };
+    for (int i = 0; i < 3; i++) {
+        run_once(); // the system allocates some handles at first
+    }
+    const int before = CountOpenHandles();
+    for (int i = 0; i < 20; i++) {
+        run_once();
+    }
+    EXPECT_LE(CountOpenHandles(), before + 5);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// one platform only
+////////////////////////////////////////////////////////////////////////////////
+#ifdef _WIN32
+
+// No fixture : nobody but the library may call WSAStartup here.
+TEST(RegressionWindowsTest, StartupAndCleanupArePaired) {
+    ASSERT_TRUE(StartNetwork()); // FreePort() needs winsock
+    const int port = FreePort();
+    StopNetwork();
+    {
+        TcpEchoServer echo;
+        ASSERT_TRUE(echo.Run(port));
+        ASockTcpClient never_connected;
+        ASockTcpClient client;
+        for (int i = 0; i < 3; i++) {
+            EXPECT_TRUE(client.InitTcpClient(LOCAL_IP, static_cast<unsigned short>(port)));
+            client.Disconnect();
+        }
+        echo.server.StopServer();
+    }
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_EQ(sock, INVALID_SOCKET);
+    EXPECT_EQ(WSAGetLastError(), WSANOTINITIALISED);
+    if (sock != INVALID_SOCKET) {
+        closesocket(sock);
+    }
+}
+
+#else
+
+// A signal interrupts the event waiting of the server thread (EINTR).
+TEST_F(RegressionTest, SignalWhileRunning) {
+    struct sigaction action;
+    struct sigaction old_action;
+    memset(&action, 0x00, sizeof(action));
+    action.sa_handler = [](int) {};
+    sigaction(SIGUSR1, &action, &old_action);
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    // Blocked in this thread only : the server thread gets the signal.
+    sigset_t signals;
+    sigset_t old_signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &signals, &old_signals);
+    for (int i = 0; i < 3; i++) {
+        SleepMs(50);
+        kill(getpid(), SIGUSR1);
+    }
+    SleepMs(100);
+    EXPECT_TRUE(echo.server.IsServerRunning());
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+    pthread_sigmask(SIG_SETMASK, &old_signals, NULL);
+    sigaction(SIGUSR1, &old_action, NULL);
+}
+
+// accept() fails with EMFILE : the server must survive and serve again later.
+TEST_F(RegressionTest, OutOfFileDescriptors) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    // Created before the limit is lowered
+    std::vector<Socket> peers;
+    int max_fd = 0;
+    for (int i = 0; i < 30; i++) {
+        peers.push_back(socket(AF_INET, SOCK_STREAM, 0));
+        max_fd = std::max(max_fd, peers.back());
+    }
+    struct rlimit old_limit;
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &old_limit), 0);
+    struct rlimit limit = old_limit;
+    limit.rlim_cur = static_cast<rlim_t>(max_fd) + 5;
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+    const sockaddr_in addr = LocalAddr(port);
+    for (Socket peer : peers) {
+        EXPECT_EQ(connect(peer, (const sockaddr*)&addr, sizeof(addr)), 0);
+    }
+    SleepMs(300);
+    EXPECT_LT(echo.server.GetCountOfClients(), 30); // the limit was really reached
+    EXPECT_TRUE(echo.server.IsServerRunning());
+    for (Socket peer : peers) {
+        CloseSocket(peer);
+    }
+    setrlimit(RLIMIT_NOFILE, &old_limit);
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+}
+
+// Sending to a closed connection must return an error, not kill the process.
+class SigPipeTest : public RegressionTest {
+  protected:
+    void SetUp() override {
+        RegressionTest::SetUp();
+        old_handler_ = signal(SIGPIPE, SIG_DFL);
+    }
+    void TearDown() override {
+        signal(SIGPIPE, old_handler_);
+        RegressionTest::TearDown();
+    }
+  private:
+    void (*old_handler_)(int) = SIG_DFL;
+};
+
+TEST_F(SigPipeTest, ClientSendsToClosedConnection) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::atomic<int> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        recv_cnt++;
+        SleepMs(400); // the client thread does not notice the disconnection meanwhile
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Send(MakePacket("a"));
+    ASSERT_TRUE(WaitFor([&] { return recv_cnt == 1; }));
+    peer.Close();
+    bool is_failed = false;
+    for (int i = 0; i < 10; i++) {
+        is_failed = !client.SendToServer("x", 1) || is_failed;
+        SleepMs(10);
+    }
+    EXPECT_TRUE(is_failed);
+    client.Disconnect();
+}
+
+TEST_F(SigPipeTest, ServerSendsToClosedConnection) {
+    const int port = FreePort();
+    std::atomic<bool> is_failed{false};
+    std::atomic<bool> is_done{false};
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        for (int i = 0; i < 10; i++) {
+            SleepMs(10); // the peer is closed meanwhile
+            if (!server.SendData(ctx_ptr, data, len)) {
+                is_failed = true;
+            }
+        }
+        is_done = true;
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("a"));
+    peer.Close();
+    EXPECT_TRUE(WaitFor([&] { return is_done.load(); }));
+    EXPECT_TRUE(is_failed);
+    EXPECT_TRUE(server.IsServerRunning());
+    server.StopServer();
+}
+
+// The number of a closed socket is reused by the next file. Disconnect() must not
+// close it again.
+TEST_F(RegressionTest, DisconnectKeepsOtherFiles) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    ASockTcpClient client;
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Close();
+    ASSERT_TRUE(WaitFor([&] { return !client.IsConnected(); }));
+    SleepMs(50);
+    std::vector<int> files;
+    for (int i = 0; i < 8; i++) {
+        files.push_back(open("/dev/null", O_RDWR));
+    }
+    client.Disconnect();
+    for (int file : files) {
+        EXPECT_NE(fcntl(file, F_GETFD), -1);
+        close(file);
+    }
+}
+
+#endif
+
+} // namespace

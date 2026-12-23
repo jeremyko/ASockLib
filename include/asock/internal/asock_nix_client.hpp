@@ -36,6 +36,7 @@ SOFTWARE.
 #include <unistd.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <chrono>
 #include "asock_nix_base.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -43,16 +44,9 @@ namespace asock {
 
 class ASockClientBase : public ASockNixBase{
 public :
+    // In case of inheritance usage, call Disconnect() before your object is
+    // destroyed : your overrides are already gone when this is executed.
     virtual ~ASockClientBase() {
-#ifdef __APPLE__
-        if(kq_events_ptr_) {
-            delete kq_events_ptr_;
-        }
-#elif __linux__
-        if(ep_events_) {
-            delete ep_events_;
-        }
-#endif
         Disconnect();
     }
 
@@ -93,145 +87,173 @@ public :
 
     //-------------------------------------------------------------------------
     // Disconnects from the server and waits for the client thread to terminate.
+    // If this is called within a callback (= client thread), the thread exits
+    // after the callback returns.
     void Disconnect() {
-        if(client_ctx_.socket > 0 ) {
-            close(client_ctx_.socket);
-        }
-        client_ctx_.socket = -1;
         is_connected_ = false;
-
-        // TODO: fix this. 아래 로직 개선할것.
-        // server 연결종료시 호출된 콜백내부에서 Disconnect 를 호출하는 경우 고려,
-        // 구분처리한다.(무한loop방지)
-        // --> is_client_thread_running_ :
-        // 콜백이 호출된 이후, client thread loop 가 종료되어야 false로 설정되므로
-        if(!is_server_disconnted_cb_invoked_){
-            //wait thread exit
-            while (is_client_thread_running_) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
+        client_ctx_.is_connected = false;
+        if(client_thread_id_ == std::this_thread::get_id()) {
+            return; // the thread closes the socket when it exits
         }
-        // 콜백내에서 Disconnect 를 호출한 경우에만, main 종료시 대기(sleep)하는것이 필요함.
-        // --> thread 완전히 종료하는것을 대기하는것임.
+        std::lock_guard<std::mutex> lock(disconnect_lock_);
+        if(client_thread_.joinable()) {
+            client_thread_.join();
+        }
+        CloseClient();
     }
 
 private :
     std::function<void()> cb_on_disconnected_from_server_ {nullptr} ;
     //for inheritance : Implement these virtual functions.
     virtual void  OnDisconnectedFromServer() {}
+
+    //-------------------------------------------------------------------------
+    void CloseSocket() {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        client_ctx_.is_connected = false;
+        if(client_ctx_.socket >= 0 ) {
+            close(client_ctx_.socket);
+        }
+        // Must be reset, otherwise a reused fd of someone else is closed later.
+        client_ctx_.socket = -1;
+        ClearPendingSend(&client_ctx_);
+    }
+
+    //-------------------------------------------------------------------------
+    // The client thread must not be running.
+    void CloseClient() {
+        CloseSocket();
+#ifdef __APPLE__
+        delete kq_events_ptr_;
+        kq_events_ptr_ = nullptr;
+        if(kq_fd_ != -1) {
+            close(kq_fd_);
+            kq_fd_ = -1;
+        }
+#elif __linux__
+        delete ep_events_;
+        ep_events_ = nullptr;
+        if(ep_fd_ != -1) {
+            close(ep_fd_);
+            ep_fd_ = -1;
+        }
+#endif
+        client_ctx_.is_packet_len_calculated = false;
+        client_ctx_.complete_packet_len = 0;
+    }
+
     //-------------------------------------------------------------------------
     bool RunClientThread(){
-        if(!is_client_thread_running_ ) {
 #ifdef __APPLE__
-            kq_events_ptr_ = new struct kevent;
-            memset(kq_events_ptr_, 0x00, sizeof(struct kevent) );
-            kq_fd_ = kqueue();
-            if (kq_fd_ == -1) {
-                err_msg_ = "kqueue error ["  + std::string(strerror(errno)) + "]";
-                close(client_ctx_.socket);
-                return false;
-            }
-#elif __linux__
-            ep_events_ = new struct epoll_event;
-            memset(ep_events_, 0x00, sizeof(struct epoll_event) );
-            ep_fd_ = epoll_create1(0);
-            if ( ep_fd_== -1) {
-                err_msg_ = "epoll create error ["  + std::string(strerror(errno)) + "]";
-                close(client_ctx_.socket);
-                return false;
-            }
-#endif
-
-#ifdef __APPLE__
-            if(!ControlKq(&client_ctx_, EVFILT_READ, EV_ADD )) {
-                close(client_ctx_.socket);
-                return false;
-            }
-#elif __linux__
-            // RunClientThread
-            if(!ControlEpoll( &client_ctx_, EPOLLIN  , EPOLL_CTL_ADD )) {
-                close(client_ctx_.socket);
-                return false;
-            }
-#endif
-            std::thread client_thread(&ASockClientBase::ClientThreadRoutine, this);
-            client_thread.detach();
-            is_client_thread_running_ = true;
+        kq_events_ptr_ = new struct kevent;
+        memset(kq_events_ptr_, 0x00, sizeof(struct kevent) );
+        kq_fd_ = kqueue();
+        if (kq_fd_ == -1) {
+            err_msg_ = "kqueue error ["  + std::string(strerror(errno)) + "]";
+            return false;
         }
+        if(!ControlKq(&client_ctx_, EVFILT_READ, EV_ADD )) {
+            return false;
+        }
+#elif __linux__
+        ep_events_ = new struct epoll_event;
+        memset(ep_events_, 0x00, sizeof(struct epoll_event) );
+        ep_fd_ = epoll_create1(0);
+        if ( ep_fd_== -1) {
+            err_msg_ = "epoll create error ["  + std::string(strerror(errno)) + "]";
+            return false;
+        }
+        // RunClientThread
+        if(!ControlEpoll( &client_ctx_, EPOLLIN  , EPOLL_CTL_ADD )) {
+            return false;
+        }
+#endif
+        // Set these before the thread starts : it may finish immediately.
+        client_ctx_.is_connected = true;
+        is_connected_ = true;
+        is_client_thread_running_ = true;
+        client_thread_ = std::thread(&ASockClientBase::ClientThreadRoutine, this);
         return true;
     }
 
     //-------------------------------------------------------------------------
     void ClientThreadRoutine(){
-        while(is_connected_) {
-#ifdef __APPLE__
-            struct timespec ts;
-            ts.tv_sec  =0;
-            ts.tv_nsec =10000000;
-            int event_cnt = kevent(kq_fd_, NULL, 0, 
-                                   kq_events_ptr_, 1, &ts); 
-#elif __linux__
-            int event_cnt = epoll_wait(ep_fd_, ep_events_, 1, 10 );
-#endif
-            if (event_cnt < 0) {
-#ifdef __APPLE__
-                err_msg_ = "kevent error ["  + std::string(strerror(errno)) + "]";
-#elif __linux__
-                err_msg_ = "epoll wait error [" + std::string(strerror(errno)) + "]";
-#endif
-                ELOG(err_msg_);
-                is_client_thread_running_ = false;
-                return;
-            }
-            //############## close ###########################
-#ifdef __APPLE__
-            if (kq_events_ptr_->flags & EV_EOF){
-#elif __linux__
-            if (ep_events_->events & EPOLLRDHUP || ep_events_->events & EPOLLERR) {
-#endif
-                close( client_ctx_.socket);
-                InvokeServerDisconnectedHandler();
-                break;
-            }
-            //############## recv ############################
-#ifdef __APPLE__
-            else if (EVFILT_READ == kq_events_ptr_->filter ){
-#elif __linux__
-            else if (ep_events_->events & EPOLLIN) {
-#endif
-                if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
-                    if(! RecvfromData(&client_ctx_) ) {
-                        close( client_ctx_.socket);
-                        InvokeServerDisconnectedHandler();
-                        break;
-                    }
-                } else {
-                    // ClientThreadRoutine
-                    if(! RecvData(&client_ctx_) ) {
-                        close( client_ctx_.socket);
-                        InvokeServerDisconnectedHandler();
-                        break;
-                    }
-                }
-            }
-            //############## send ############################
-#ifdef __APPLE__
-            else if ( EVFILT_WRITE == kq_events_ptr_->filter ){
-#elif __linux__
-            else if (ep_events_->events & EPOLLOUT) {
-#endif
-                if(!SendPendingData(&client_ctx_)) {
-                    return; //error!
-                }
-            }//send
+        client_thread_id_ = std::this_thread::get_id();
+        bool is_ok = true;
+        while(is_connected_ && is_ok) {
+            is_ok = ProcessEvent();
         } //while
+        // is_connected_ is false here if Disconnect() was called by the user.
+        bool is_closed_by_user = !is_connected_.exchange(false);
+        CloseSocket();
+        if(!is_closed_by_user) {
+            InvokeServerDisconnectedHandler();
+        }
         is_client_thread_running_ = false;
+        client_thread_id_ = std::thread::id();
         DBG_LOG("client thread exited");
     }
 
     //-------------------------------------------------------------------------
+    // returns false if the connection is closed or broken
+    bool ProcessEvent() {
+#ifdef __APPLE__
+        struct timespec ts;
+        ts.tv_sec  =0;
+        ts.tv_nsec =10000000;
+        int event_cnt = kevent(kq_fd_, NULL, 0, kq_events_ptr_, 1, &ts);
+#elif __linux__
+        int event_cnt = epoll_wait(ep_fd_, ep_events_, 1, 10 );
+#endif
+        if (event_cnt < 0) {
+            if (errno == EINTR) {
+                return true; // interrupted by a signal
+            }
+#ifdef __APPLE__
+            err_msg_ = "kevent error ["  + std::string(strerror(errno)) + "]";
+#elif __linux__
+            err_msg_ = "epoll wait error [" + std::string(strerror(errno)) + "]";
+#endif
+            ELOG(err_msg_);
+            return false;
+        }
+        if (event_cnt == 0) {
+            return true; // timeout : the event struct holds an old event
+        }
+#ifdef __APPLE__
+        // EV_EOF : unread data may still remain.
+        // -> RecvData returns false after all data has been read.
+        bool is_readable = (EVFILT_READ == kq_events_ptr_->filter);
+        bool is_writable = (EVFILT_WRITE == kq_events_ptr_->filter);
+        bool is_error    = (kq_events_ptr_->flags & EV_ERROR) ||
+                           ((is_writable || sock_usage_ == SOCK_USAGE_UDP_CLIENT) &&
+                            (kq_events_ptr_->flags & EV_EOF));
+#elif __linux__
+        bool is_readable = ep_events_->events & EPOLLIN;
+        bool is_writable = ep_events_->events & EPOLLOUT;
+        bool is_error    = !is_readable && (ep_events_->events & (EPOLLERR | EPOLLHUP));
+#endif
+        if (is_error) {
+            return false;
+        }
+        if (is_readable) {
+            bool is_recved = (sock_usage_ == SOCK_USAGE_UDP_CLIENT) ?
+                             RecvfromData(&client_ctx_) : RecvData(&client_ctx_);
+            if (!is_recved) {
+                return false;
+            }
+            if (!is_connected_) {
+                return true; // Disconnect() was called in the callback
+            }
+        }
+        if (is_writable) {
+            return SendPendingData(&client_ctx_);
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     void InvokeServerDisconnectedHandler() {
-        is_server_disconnted_cb_invoked_=true;
         if(cb_on_disconnected_from_server_!=nullptr) {
             cb_on_disconnected_from_server_();
         } else {
@@ -242,48 +264,54 @@ private :
 protected :
     std::string server_ipc_socket_path_ ="";
 
-    void DoSendPendingFailed(Context* ctx_ptr) override {
-        // client 종료
-        close( ctx_ptr->socket);
-        InvokeServerDisconnectedHandler();
-        is_client_thread_running_ = false;
-    }
     std::atomic<bool> is_connected_ {false};
     Context     client_ctx_;
     SOCKADDR_IN tcp_server_addr_ ;
     SOCKADDR_IN udp_server_addr_ ;
     SOCKADDR_UN ipc_conn_addr_   ;
     std::atomic<bool> is_client_thread_running_ {false};
-    bool is_server_disconnted_cb_invoked_ {false};
+    std::thread client_thread_ ;
+    std::atomic<std::thread::id> client_thread_id_ {std::thread::id()};
+    std::mutex  disconnect_lock_ ;
+
+    //-------------------------------------------------------------------------
+    // Must be called before a new socket is created : release the former connection.
+    bool PrepareConnect() {
+        if(client_thread_id_ == std::this_thread::get_id()) {
+            err_msg_ = "error : can not reconnect within a callback" ;
+            return false;
+        }
+        Disconnect();
+        return true;
+    }
 
     //-------------------------------------------------------------------------
     bool ConnectToServer() {
-        if(is_connected_ ){
-            return true;
+        if(!TryConnect()) {
+            CloseClient();
+            is_connected_ = false;
+            return false;
         }
+        return true;
+    }
+
+private :
+    //-------------------------------------------------------------------------
+    bool TryConnect() {
         if( client_ctx_.socket < 0 ) {
             err_msg_ = "error : server socket is invalid" ;
             return false;
         }   
+        DisableSigPipe(client_ctx_.socket);
         if(!SetSocketNonBlocking (client_ctx_.socket)) {
-            close(client_ctx_.socket);
             return  false;
         }
-        if(!is_buffer_init_ ) {
-            if(cumbuffer::OP_RSLT_OK != client_ctx_.recv_buffer.Init(max_data_len_) ) {
-                err_msg_ = std::string("cumBuffer Init error :") + 
-                           std::string(client_ctx_.recv_buffer.GetErrMsg());
-                close(client_ctx_.socket);
-                return false;
-            }
-            is_buffer_init_ = true;
-        } else {
-            //in case of reconnect
-            client_ctx_.recv_buffer.ReSet();
+        // max_data_len_ may differ from the former connection
+        if(cumbuffer::OP_RSLT_OK != client_ctx_.recv_buffer.Init(max_data_len_) ) {
+            err_msg_ = std::string("cumBuffer Init error :") +
+                       std::string(client_ctx_.recv_buffer.GetErrMsg());
+            return false;
         }
-        struct timeval timeoutVal;
-        timeoutVal.tv_sec  = connect_timeout_secs_ ;
-        timeoutVal.tv_usec = 0;
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
             result = connect(client_ctx_.socket,(SOCKADDR*)&ipc_conn_addr_,
@@ -293,61 +321,52 @@ protected :
                              (SOCKLEN_T)sizeof(SOCKADDR_IN)) ;
         } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
             if(!SetSockoptSndRcvBufUdp(client_ctx_.socket)) {
-                close(client_ctx_.socket);
                 return false;
             }
             result = connect(client_ctx_.socket,(SOCKADDR*)&udp_server_addr_,
                              (SOCKLEN_T)sizeof(SOCKADDR_IN)) ;
         } else {
             err_msg_ = "invalid socket usage" ;
-            close(client_ctx_.socket);
             return false;
         }
         if ( result < 0) {
             if (errno != EINPROGRESS) {
                 err_msg_ = "connect error [" + std::string(strerror(errno))+ "]";
-                close(client_ctx_.socket);
                 return false;
             }
         }
         if (result == 0) {
-            is_connected_ = true;
             return RunClientThread();
         }
-        fd_set   rset, wset;
-        FD_ZERO(&rset);
-        FD_SET(client_ctx_.socket, &rset);
-        wset = rset;
-        result = select(client_ctx_.socket+1, &rset, &wset, NULL, &timeoutVal ) ;
+        // poll : unlike select there is no FD_SETSIZE limit
+        struct pollfd poll_fd;
+        poll_fd.fd = client_ctx_.socket;
+        poll_fd.events = POLLOUT;
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
+        do {
+            long long remained_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now()).count();
+            poll_fd.revents = 0;
+            result = poll(&poll_fd, 1, remained_ms > 0 ? (int)remained_ms : 0);
+        } while (result < 0 && errno == EINTR);
         if (result == 0 ) {
             err_msg_ = "connect timeout";
-            close(client_ctx_.socket);
             return false;
         } else if (result< 0) {
             err_msg_ = "connect error [" + std::string(strerror(errno)) + "]";
-            close(client_ctx_.socket);
             return false;
         }
-        if (FD_ISSET(client_ctx_.socket, &rset) || FD_ISSET(client_ctx_.socket, &wset)) {
-            int  socketerror = 0;
-            SOCKLEN_T  len = sizeof(socketerror);
-            if (getsockopt(client_ctx_.socket, SOL_SOCKET, SO_ERROR, &socketerror, &len) < 0) {
-                err_msg_ = "connect error [" + std::string(strerror(errno)) + "]";
-                close(client_ctx_.socket);
-                return false;
-            }
-            if (socketerror) {
-                err_msg_ = "connect error [" + std::string(strerror(errno)) + "]";
-                close(client_ctx_.socket);
-                return false;
-            }
-        } else {
-            err_msg_ = "connect error : fd not set ";
-            ELOG(err_msg_);
-            close(client_ctx_.socket);
+        int  socketerror = 0;
+        SOCKLEN_T  len = sizeof(socketerror);
+        if (getsockopt(client_ctx_.socket, SOL_SOCKET, SO_ERROR, &socketerror, &len) < 0) {
+            err_msg_ = "connect error [" + std::string(strerror(errno)) + "]";
             return false;
         }
-        is_connected_ = true;
+        if (socketerror) {
+            err_msg_ = "connect error [" + std::string(strerror(socketerror)) + "]";
+            return false;
+        }
         return RunClientThread();
     }
 };

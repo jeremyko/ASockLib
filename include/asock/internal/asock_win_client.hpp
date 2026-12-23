@@ -35,91 +35,65 @@ namespace asock {
 ////////////////////////////////////////////////////////////////////////////////
 class ASockClientBase : public ASockWinBase {
 public :
+    // In case of inheritance usage, call Disconnect() before your object is
+    // destroyed : your overrides are already gone when this is executed.
     virtual ~ASockClientBase() {
-		Disconnect();
-        WSACleanup();
+        Disconnect();
+        ReleaseWinsock();
     }
 
     //-------------------------------------------------------------------------
     bool SendToServer(const char* data, size_t len) {
+        if (!IsValidSendLen(data, len)) {
+            return false;
+        }
         std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock); // XXX lock
-        size_t total_sent = 0;           
+        if ( !is_connected_ || client_ctx_.socket == INVALID_SOCKET) {
+            err_msg_ = "not connected";
+            return false;
+        }
         size_t total_len = len + HEADER_SIZE;
-        if ( !is_connected_ ) {
-            err_msg_ = "not connected";
-            return false;
-        }
-        if (client_ctx_.socket == INVALID_SOCKET) {
-            err_msg_ = "not connected";
-            return false;
-        }
-
         ST_HEADER header;
-        snprintf(header.msg_len, sizeof(header.msg_len), "%d", (int)len);
+        memset(&header, 0x00, sizeof(header)); // do not send uninitialized bytes
+        snprintf(header.msg_len, sizeof(header.msg_len), "%u", (unsigned int)len);
 
+        char* data_buffer = new char[total_len];
+        memcpy(data_buffer, (char*)&header, HEADER_SIZE);
+        if (len > 0) {
+            memcpy(data_buffer + HEADER_SIZE, data, len);
+        }
+        size_t total_sent = 0;
         //if sent is pending, just push to queue. 
-        if(client_ctx_.is_sent_pending){
-            DBG_LOG("pending. just queue.");
-            PENDING_SENT pending_sent;
-            pending_sent.pending_sent_data = new char [len+HEADER_SIZE]; //xxx C6386 warning
-            pending_sent.pending_sent_len  = len+HEADER_SIZE;
-            memcpy(pending_sent.pending_sent_data, (char*)&header, HEADER_SIZE);
-            memcpy(pending_sent.pending_sent_data+HEADER_SIZE, data, len);
-            client_ctx_.pending_send_deque.push_back(pending_sent);
-            return true;
-        }
-
-		char* data_buffer = new char[len+HEADER_SIZE];
-		char* data_position_ptr = data_buffer;
-		memcpy(data_position_ptr, (char*)&header, HEADER_SIZE);
-		memcpy(data_position_ptr + HEADER_SIZE, data, len);
-
-        if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
-			int sent_len=sendto(client_ctx_.socket, data_position_ptr, (int)total_len, 0,
-							  (SOCKADDR*)&udp_server_addr_, sizeof(udp_server_addr_)); 
-            if (sent_len != total_len) {
-				ELOG("udp partial sent error :" << sent_len << "/" << total_len);
-				shutdown(client_ctx_.socket, SD_BOTH);
-				if (0 != closesocket(client_ctx_.socket)) {
-					ELOG("close socket error! : " << WSAGetLastError());
-				}
-				client_ctx_.socket = INVALID_SOCKET;
-				delete[] data_buffer;
-				return false;
+        while( !client_ctx_.is_sent_pending && total_sent < total_len ) {
+            //UDP : all or nothing. no partial sent
+            int sent_len = SendRaw(data_buffer + total_sent, total_len - total_sent);
+            if(sent_len != SOCKET_ERROR) {
+                total_sent += sent_len ;
+                continue;
             }
-        } else {
-            while( total_sent < total_len ) {
-                int sent_len =0;
-                size_t remained_len = total_len - total_sent;
-                sent_len = send(client_ctx_.socket, data_position_ptr, (int)(remained_len), 0);
-                if(sent_len > 0) {
-               	    total_sent += sent_len ;  
-               	    data_position_ptr += sent_len ;      
-                } else if( sent_len == SOCKET_ERROR ) {
-                	if (WSAEWOULDBLOCK == WSAGetLastError()) {
-                		//send later
-                		PENDING_SENT pending_sent;
-                		pending_sent.pending_sent_data = new char [remained_len]; 
-                		pending_sent.pending_sent_len = remained_len;
-                		memcpy(pending_sent.pending_sent_data,data_position_ptr, remained_len);
-                		client_ctx_.pending_send_deque.push_back(pending_sent);
-                		client_ctx_.is_sent_pending = true;
-                		delete[] data_buffer;
-                		return true;
-                	} else {
-                		BuildErrMsgString(WSAGetLastError());
-                		shutdown(client_ctx_.socket, SD_BOTH);
-                		if (0 != closesocket(client_ctx_.socket)) {
-                			DBG_ELOG("close socket error! : " << WSAGetLastError());
-                		}
-                		client_ctx_.socket = INVALID_SOCKET;
-                		delete[] data_buffer;
-                		return false;
-                	}
-                }
-            }//while
+            int last_err = WSAGetLastError();
+            if (WSAEWOULDBLOCK == last_err) {
+                client_ctx_.is_sent_pending = true; //send later
+                break;
+            }
+            BuildErrMsgString(last_err);
+            delete[] data_buffer;
+            if (sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
+                // The client thread detects this, closes the socket
+                // and invokes the disconnected callback.
+                shutdown(client_ctx_.socket, SD_BOTH);
+            }
+            return false;
+        }//while
+        if (total_sent < total_len) {
+            PENDING_SENT pending_sent;
+            pending_sent.pending_sent_len = total_len - total_sent;
+            pending_sent.pending_sent_data = new char [pending_sent.pending_sent_len];
+            memcpy(pending_sent.pending_sent_data, data_buffer + total_sent,
+                   pending_sent.pending_sent_len);
+            client_ctx_.pending_send_deque.push_back(pending_sent);
         }
-		delete[] data_buffer;
+        delete[] data_buffer;
         return true;
     }
     //-------------------------------------------------------------------------
@@ -145,141 +119,141 @@ public :
         return false;
     }
     //-------------------------------------------------------------------------
+    // Disconnects from the server and waits for the client thread to terminate.
+    // If this is called within a callback (= client thread), the thread exits
+    // after the callback returns.
     void Disconnect() {
         is_connected_ = false;
-        if(client_ctx_.socket != INVALID_SOCKET ) {
-            shutdown(client_ctx_.socket, SD_BOTH);
-            closesocket(client_ctx_.socket);
+        client_ctx_.is_connected = false;
+        if (client_thread_id_ == std::this_thread::get_id()) {
+            return; // the thread closes the socket when it exits
         }
-        client_ctx_.socket = INVALID_SOCKET;
+        std::lock_guard<std::mutex> lock(disconnect_lock_);
         //wait thread exit
         if (client_thread_.joinable()) {
             client_thread_.join();
         }
+        CloseSocket();
         if (client_ctx_.per_recv_io_ctx) {
             delete client_ctx_.per_recv_io_ctx;
             client_ctx_.per_recv_io_ctx = NULL; // 소멸자에서도 호출되기 때문
-        }
-        while(!client_ctx_.pending_send_deque.empty() ) {
-            PENDING_SENT pending_sent= client_ctx_.pending_send_deque.front();
-            delete [] pending_sent.pending_sent_data;
-            client_ctx_.pending_send_deque.pop_front();
         }
     }
 
 protected :
     int  connect_timeout_secs_{ 10 };
-    bool is_buffer_init_ {false};
     std::atomic<bool> is_connected_ {false};
     Context     client_ctx_; 
     SOCKADDR_IN tcp_server_addr_ ;
     SOCKADDR_IN udp_server_addr_ ;
     SOCKADDR_UN ipc_conn_addr_;
     std::thread client_thread_;
+    std::atomic<std::thread::id> client_thread_id_ {std::thread::id()};
+    std::mutex  disconnect_lock_;
     std::atomic<bool> is_client_thread_running_ {false};
     std::string server_ip_ ;
     std::string server_ipc_socket_path_ = "";
     int         server_port_ {-1};
 
     //-------------------------------------------------------------------------
-	bool ClientSendPendingData() {
-		std::lock_guard<std::mutex> guard(client_ctx_.ctx_lock); 
-		while(!client_ctx_.pending_send_deque.empty()) {
-			DBG_LOG("pending exists");
-			PENDING_SENT pending_sent = client_ctx_.pending_send_deque.front();
-			int sent_len = 0;
-			 if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
-				//XXX UDP : all or nothing . no partial sent!
-				sent_len = sendto(client_ctx_.socket,  pending_sent.pending_sent_data, 
-								  (int)pending_sent.pending_sent_len,
-								  0, (SOCKADDR*)&udp_server_addr_, 
-								  sizeof(udp_server_addr_));
-			} else {
-				sent_len = send(client_ctx_.socket, pending_sent.pending_sent_data, 
-								(int)pending_sent.pending_sent_len, 0) ;
-			}
-			if( sent_len > 0 ) {
-				if(sent_len == pending_sent.pending_sent_len) {
-					delete [] pending_sent.pending_sent_data;
-					client_ctx_.pending_send_deque.pop_front();
-					if(client_ctx_.pending_send_deque.empty()) {
-						//sent all data
-						client_ctx_.is_sent_pending = false;
-						DBG_LOG("all pending is sent");
-						break;
-					}
-				} else {
-					//TCP : partial sent ---> 남은 부분을 다시 제일 처음으로
-					DBG_LOG("partial pending is sent, retry next time");
-					PENDING_SENT partial_pending_sent;
-					size_t alloc_len = pending_sent.pending_sent_len - sent_len;
-					partial_pending_sent.pending_sent_data = new char [alloc_len]; 
-					partial_pending_sent.pending_sent_len  = alloc_len;
-					memcpy( partial_pending_sent.pending_sent_data, 
-							pending_sent.pending_sent_data+sent_len, alloc_len);
-					//remove first.
-					delete [] pending_sent.pending_sent_data;
-					client_ctx_.pending_send_deque.pop_front();
-					//push_front
-					client_ctx_.pending_send_deque.push_front(partial_pending_sent);
-					break; //next time
-				}
-			} else if( sent_len == SOCKET_ERROR ) {
-				if (WSAEWOULDBLOCK == WSAGetLastError()) {
-					break; //next time
-				} else {
-					char err_buf[80];
-					strerror_s(err_buf, 80, errno);
-					err_msg_ = "send error ["  + std::string(err_buf) + "]";
-					BuildErrMsgString(WSAGetLastError());
-					InvokeServerDisconnectedHandler();
-					shutdown(client_ctx_.socket, SD_BOTH);
-					if (0 != closesocket(client_ctx_.socket)) {
-						DBG_ELOG("close socket error! : " << WSAGetLastError());
-					}
-					client_ctx_.socket = INVALID_SOCKET;
-					return false; 
-				} 
-			} 
-		} //while
-		return true;
-	}
+    // Must be called before a new socket is created : release the former connection.
+    bool PrepareConnect() {
+        if (client_thread_id_ == std::this_thread::get_id()) {
+            err_msg_ = "error : can not reconnect within a callback";
+            return false;
+        }
+        Disconnect();
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    int SendRaw(const char* data, size_t len) {
+        if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+            return sendto(client_ctx_.socket, data, (int)len, 0,
+                          (SOCKADDR*)&udp_server_addr_, sizeof(udp_server_addr_));
+        }
+        return send(client_ctx_.socket, data, (int)len, 0);
+    }
+
+    //-------------------------------------------------------------------------
+    void CloseSocket() {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        client_ctx_.is_connected = false;
+        if (client_ctx_.socket != INVALID_SOCKET) {
+            shutdown(client_ctx_.socket, SD_BOTH);
+            if (0 != closesocket(client_ctx_.socket)) {
+                DBG_ELOG("close socket error! : " << WSAGetLastError());
+            }
+            client_ctx_.socket = INVALID_SOCKET;
+        }
+        ClearPendingSend(&client_ctx_);
+    }
+
+    //-------------------------------------------------------------------------
+    // returns false if the connection is broken
+    bool ClientSendPendingData() {
+        std::lock_guard<std::mutex> guard(client_ctx_.ctx_lock);
+        while(!client_ctx_.pending_send_deque.empty()) {
+            PENDING_SENT& pending_sent = client_ctx_.pending_send_deque.front();
+            int sent_len = SendRaw(pending_sent.pending_sent_data,
+                                   pending_sent.pending_sent_len);
+            if( sent_len == SOCKET_ERROR ) {
+                int last_err = WSAGetLastError();
+                if (WSAEWOULDBLOCK == last_err) {
+                    return true; //next time
+                }
+                BuildErrMsgString(last_err);
+                if ( sock_usage_ != SOCK_USAGE_UDP_CLIENT ) {
+                    return false;
+                }
+                // udp : drop this datagram only
+            } else if((size_t)sent_len < pending_sent.pending_sent_len) {
+                //TCP : partial sent ---> 남은 부분을 앞으로 이동
+                pending_sent.pending_sent_len -= sent_len;
+                memmove(pending_sent.pending_sent_data,
+                        pending_sent.pending_sent_data + sent_len,
+                        pending_sent.pending_sent_len);
+                return true; //next time
+            }
+            delete [] pending_sent.pending_sent_data;
+            client_ctx_.pending_send_deque.pop_front();
+        } //while
+        client_ctx_.is_sent_pending = false; //sent all data
+        return true;
+    }
 
     //-------------------------------------------------------------------------
     bool ConnectToServer() {
-        if(is_connected_ ){
-            return true;
+        if (!TryConnect()) {
+            Disconnect();
+            return false;
         }
-		if (!SetSocketNonBlocking(client_ctx_.socket)) {
-			closesocket(client_ctx_.socket);
-			return  false;
-		}
-        if (!is_buffer_init_) {
-            if (cumbuffer::OP_RSLT_OK != client_ctx_.per_recv_io_ctx->cum_buffer.Init(max_data_len_)) {
-                err_msg_ = std::string("cumBuffer Init error :") + 
-                            client_ctx_.per_recv_io_ctx->cum_buffer.GetErrMsg();
-                closesocket(client_ctx_.socket);
-                client_ctx_.socket = INVALID_SOCKET;
-                ELOG(err_msg_);
-                return false;
-            }
-            is_buffer_init_ = true;
-        } else {
-            //in case of reconnect
-            client_ctx_.per_recv_io_ctx->cum_buffer.ReSet();
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    bool TryConnect() {
+        if (client_ctx_.socket == INVALID_SOCKET) {
+            BuildErrMsgString(WSAGetLastError());
+            return false;
+        }
+        if (!SetSocketNonBlocking(client_ctx_.socket)) {
+            return  false;
+        }
+        // per_recv_io_ctx is newly allocated on every connect.
+        if (cumbuffer::OP_RSLT_OK != client_ctx_.per_recv_io_ctx->cum_buffer.Init(max_data_len_)) {
+            err_msg_ = std::string("cumBuffer Init error :") +
+                        client_ctx_.per_recv_io_ctx->cum_buffer.GetErrMsg();
+            ELOG(err_msg_);
+            return false;
         }
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
             if (!SetSockoptSndRcvBufUdp(client_ctx_.socket)) {
-                closesocket(client_ctx_.socket);
                 return false;
             }
-			is_connected_ = true;
-			return RunClientThread();
+            return RunClientThread();
         }
-
-        struct timeval timeout_val;
-        timeout_val.tv_sec  = connect_timeout_secs_;
-        timeout_val.tv_usec = 0;
 
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
@@ -289,189 +263,155 @@ protected :
             result = connect(client_ctx_.socket, (SOCKADDR*)&tcp_server_addr_, 
                              (SOCKLEN_T)sizeof(SOCKADDR_IN));
         }
-		if (result == SOCKET_ERROR) {
-			int last_err = WSAGetLastError();
-			if (last_err != WSAEWOULDBLOCK) {
-				BuildErrMsgString(last_err);
-				return false;
-			}
-		}
-		WSASetLastError(0);
-		//wait for connected
-		int wait_timeout_ms = connect_timeout_secs_ * 1000;
-		WSAPOLLFD fdArray = { 0 };
-		fdArray.fd = client_ctx_.socket;
-		fdArray.events = POLLWRNORM;
-		result = WSAPoll(&fdArray, 1, wait_timeout_ms);
-		//LOG("connect WSAPoll returns....: result =" << result);
-		if (SOCKET_ERROR == result) {
-			BuildErrMsgString(WSAGetLastError());
-			return false;
-		}
-		if (result) {
-			if (fdArray.revents & POLLWRNORM) {
-				//LOG("Established connection");
-			} else {
-				err_msg_ = "connect timeout";
-				LOG(err_msg_);
-				return false;
-			}
-		}
-		is_connected_ = true;
-		return RunClientThread();
+        if (result == SOCKET_ERROR) {
+            int last_err = WSAGetLastError();
+            if (last_err != WSAEWOULDBLOCK) {
+                BuildErrMsgString(last_err);
+                return false;
+            }
+        }
+        //wait for connected
+        WSAPOLLFD fdArray = {};
+        fdArray.fd = client_ctx_.socket;
+        fdArray.events = POLLWRNORM;
+        result = WSAPoll(&fdArray, 1, connect_timeout_secs_ * 1000);
+        if (SOCKET_ERROR == result) {
+            BuildErrMsgString(WSAGetLastError());
+            return false;
+        }
+        if (result == 0) {
+            // Before Windows 10 2004, WSAPoll does not report a refused connection.
+            err_msg_ = "connect timeout";
+            return false;
+        }
+        int sock_err = 0;
+        SOCKLEN_T err_len = sizeof(sock_err);
+        if (getsockopt(client_ctx_.socket, SOL_SOCKET, SO_ERROR,
+                       (char*)&sock_err, &err_len) == SOCKET_ERROR) {
+            BuildErrMsgString(WSAGetLastError());
+            return false;
+        }
+        if (sock_err != 0) {
+            BuildErrMsgString(sock_err);
+            return false;
+        }
+        if (!(fdArray.revents & POLLWRNORM) ||
+            (fdArray.revents & (POLLERR | POLLNVAL))) {
+            err_msg_ = "connect error";
+            return false;
+        }
+        return RunClientThread();
     }
     //-------------------------------------------------------------------------
     bool RunClientThread() {
-        if (!is_client_thread_running_) {
-            client_thread_ = std::thread (&ASockClientBase::ClientThreadRoutine, this);
-            is_client_thread_running_ = true;  //todo 이거 없애야함
-        }
+        // Set these before the thread starts : it may finish immediately.
+        client_ctx_.is_connected = true;
+        is_connected_ = true;
+        is_client_thread_running_ = true;
+        client_thread_ = std::thread (&ASockClientBase::ClientThreadRoutine, this);
         return true;
     }
     //-------------------------------------------------------------------------
     void ClientThreadRoutine() {
-        //is_client_thread_running_ = true; //todo 이렇게 되게 수정해야 함
-        int wait_timeout_ms =  10 ;
-        while (is_connected_) { 
-            WSAPOLLFD fdArray = { 0 };
-            if (client_ctx_.socket == INVALID_SOCKET) {
-                ELOG( "INVALID_SOCKET" ) ;
-                is_client_thread_running_ = false;
-                return;
-            }
-            fdArray.fd = client_ctx_.socket;
-            fdArray.revents = 0;
-            int result = -1;
-            //================================== 
-            //fdArray.events = POLLRDNORM | POLLWRNORM; // XXX 이런식으로 하면 안됨? 
-            fdArray.events = POLLRDNORM ;
-            result = WSAPoll(&fdArray, 1, wait_timeout_ms);
-            if (SOCKET_ERROR == result) {
-                is_client_thread_running_ = false;
-                if (!is_connected_) { 
-					//LOG("client thread exiting...");
-                    return;//no error.
-                }
-                BuildErrMsgString(WSAGetLastError());
-                return ;
-            }
-            if (result == 0) {
-                //timeout
-            }else{
-                if (!is_connected_) {
-                    is_client_thread_running_ = false;
-					//LOG("client thread exiting...");
-                    return;//no error.
-                }
-                if (fdArray.revents & POLLRDNORM) {  
-                    //============================
-                    size_t want_recv_len = max_data_len_;
-                    //-------------------------------------
-                    size_t free_linear_len = client_ctx_.GetBuffer()->GetLinearFreeSpace();
-                    if (max_data_len_ > free_linear_len) { 
-                        want_recv_len = free_linear_len;
-                    }
-                    if (want_recv_len == 0) {
-                        err_msg_ = "no linear free space left ";
-                        ELOG(err_msg_);
-                        is_client_thread_running_ = false;
-                        return ;
-                    }
-                    //============================
-                    if (client_ctx_.socket == INVALID_SOCKET) {
-                        ELOG("INVALID_SOCKET");
-                        is_client_thread_running_ = false;
-                        return;
-                    }
-                    int ret = -1;
-                    if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
-                        SOCKLEN_T addrlen = sizeof(client_ctx_.udp_remote_addr);
-                        ret = recvfrom(client_ctx_.socket, //--> is listen_socket_
-                                        client_ctx_.GetBuffer()->GetLinearAppendPtr(),
-                                        int(max_data_len_),
-                                        0,
-                                        (struct sockaddr*)&client_ctx_.udp_remote_addr,
-                                        &addrlen);
-                    } else {
-                        ret = recv(client_ctx_.socket, 
-                                   client_ctx_.GetBuffer()->GetLinearAppendPtr(), 
-                                   (int) want_recv_len, 0);
-                    }
-                    if (SOCKET_ERROR == ret) {
-                        BuildErrMsgString(WSAGetLastError());
-                        is_client_thread_running_ = false;
-                        return;
-                    } else {
-                        DBG_LOG("client recved : " << ret <<" bytes");
-                        if (ret == 0) {
-                            shutdown(client_ctx_.socket, SD_BOTH);
-                            closesocket(client_ctx_.socket);
-                            is_connected_ = false;
-							InvokeServerDisconnectedHandler();
-                            client_ctx_.socket = INVALID_SOCKET; //XXX
-							//LOG("client thread exiting...");
-                            is_client_thread_running_ = false;
-                            return;
-                        }
-                        bool isOk = false;
-                        if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
-                            isOk = RecvfromData(0, &client_ctx_, ret);
-                        } else {
-                            isOk = RecvData(0, &client_ctx_, ret);
-                        }
-                        if (!isOk) {
-                            ELOG("client exit");
-                            shutdown(client_ctx_.socket, SD_BOTH);
-                            if (0 != closesocket(client_ctx_.socket)) {
-                                DBG_ELOG("close socket error! : " << WSAGetLastError());
-                            }
-                            is_connected_ = false;
-                            client_ctx_.socket = INVALID_SOCKET;
-							InvokeServerDisconnectedHandler();
-                            is_client_thread_running_ = false;
-                            return;
-                        }
-                    }
-                } else if (fdArray.revents & POLLHUP) {
-                    DBG_LOG("POLLHUP");
-                    shutdown(client_ctx_.socket, SD_BOTH);
-                    if (0 != closesocket(client_ctx_.socket)) {
-                        DBG_ELOG("close socket error! : " << WSAGetLastError());
-                    }
-                    is_connected_ = false;
-                    client_ctx_.socket = INVALID_SOCKET;
-					InvokeServerDisconnectedHandler();
-                    is_client_thread_running_ = false;
-                    return;
-                }
-            }
-            //================================== send pending if any
-            fdArray.fd = client_ctx_.socket;
-            fdArray.revents = 0;
-            fdArray.events = POLLWRNORM;
-            result = WSAPoll(&fdArray, 1, 0);
-            if (SOCKET_ERROR == result) {
-                is_client_thread_running_ = false;
-                if (!is_connected_) { 
-                    return;//no error.
-                }
-                BuildErrMsgString(WSAGetLastError());
-                return ;
-            }
-            if (result == 0) {
-                //timeout
-            } else{
-                 if (fdArray.revents & POLLWRNORM) {
-                    if (!ClientSendPendingData()) {
-                        is_client_thread_running_ = false;
-                        return; //error!
-                    }
-                }
-            }
-            //================================== 
-        } //while(true)
+        client_thread_id_ = std::this_thread::get_id();
+        bool is_ok = true;
+        while (is_connected_ && is_ok) {
+            is_ok = ProcessEvent();
+        }
+        // is_connected_ is false here if Disconnect() was called by the user.
+        bool is_closed_by_user = !is_connected_.exchange(false);
+        CloseSocket();
+        if (!is_closed_by_user) {
+            InvokeServerDisconnectedHandler();
+        }
         is_client_thread_running_ = false;
+        client_thread_id_ = std::thread::id();
     }
+
+    //-------------------------------------------------------------------------
+    // returns false if the connection is closed or broken
+    bool ProcessEvent() {
+        WSAPOLLFD fdArray = {};
+        { //lock scope
+            std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+            fdArray.fd = client_ctx_.socket;
+            fdArray.events = POLLRDNORM;
+            if (client_ctx_.is_sent_pending) {
+                fdArray.events |= POLLWRNORM;
+            }
+        }
+        int result = WSAPoll(&fdArray, 1, 10);
+        if (SOCKET_ERROR == result) {
+            BuildErrMsgString(WSAGetLastError());
+            return false;
+        }
+        if (result == 0) {
+            return true; //timeout
+        }
+        if (fdArray.revents & POLLNVAL) {
+            err_msg_ = "invalid socket";
+            return false;
+        }
+        // POLLERR, POLLHUP : unread data may still remain. recv reports the end or the error.
+        if (fdArray.revents & (POLLRDNORM | POLLERR | POLLHUP)) {
+            if (!RecvFromServer()) {
+                return false;
+            }
+            if (!is_connected_) {
+                return true; // Disconnect() was called in the callback
+            }
+        }
+        if (fdArray.revents & POLLWRNORM) {
+            return ClientSendPendingData();
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // returns false if the connection is closed or broken
+    bool RecvFromServer() {
+        CumBuffer* buffer = client_ctx_.GetBuffer();
+        size_t want_recv_len = buffer->GetLinearFreeSpace();
+        if (want_recv_len == 0) {
+            err_msg_ = "no linear free space left ";
+            ELOG(err_msg_);
+            return false;
+        }
+        const bool is_udp = (sock_usage_ == SOCK_USAGE_UDP_CLIENT);
+        int ret = -1;
+        if (is_udp) {
+            client_ctx_.udp_remote_addr_len = sizeof(client_ctx_.udp_remote_addr);
+            ret = recvfrom(client_ctx_.socket,
+                           buffer->GetLinearAppendPtr(), (int)want_recv_len, 0,
+                           (struct sockaddr*)&client_ctx_.udp_remote_addr,
+                           &client_ctx_.udp_remote_addr_len);
+        } else {
+            ret = recv(client_ctx_.socket,
+                       buffer->GetLinearAppendPtr(), (int)want_recv_len, 0);
+        }
+        if (SOCKET_ERROR == ret) {
+            int last_err = WSAGetLastError();
+            if (last_err == WSAEWOULDBLOCK || last_err == WSAEINTR) {
+                return true;
+            }
+            if (is_udp && (last_err == WSAECONNRESET || last_err == WSAENETRESET ||
+                           last_err == WSAEMSGSIZE)) {
+                // Result of a former send, or a truncated datagram : not fatal.
+                return true;
+            }
+            BuildErrMsgString(last_err);
+            return false;
+        }
+        DBG_LOG("client recved : " << ret <<" bytes");
+        if (is_udp) {
+            return RecvfromData(0, &client_ctx_, (DWORD)ret);
+        }
+        if (ret == 0) {
+            return false; //disconnected
+        }
+        return RecvData(0, &client_ctx_, (DWORD)ret);
+    }
+
     //-------------------------------------------------------------------------
     void InvokeServerDisconnectedHandler() {
         if (cb_on_disconnected_from_server_ != nullptr) {

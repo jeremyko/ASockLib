@@ -31,6 +31,8 @@ SOFTWARE.
 
 //-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__
+#include <atomic>
+#include <iostream>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -50,8 +52,15 @@ SOFTWARE.
 #endif //__APPLE__ , __linux__
 
 //-----------------------------------------------------------------------------
+// WIN32 is defined by cmake, the compiler itself defines _WIN32 only.
+#if defined(_WIN32) && !defined(WIN32)
+#define WIN32 1
+#endif
+
 #ifdef WIN32
 #pragma comment(lib, "Ws2_32.lib")
+#include <atomic>
+#include <iostream>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -106,8 +115,8 @@ typedef struct _Context_ {
     size_t          complete_packet_len {0} ;
     std::deque<PENDING_SENT> pending_send_deque ; 
     bool            is_sent_pending {false}; 
-    bool            is_connected {false}; 
-    SOCKADDR_IN     udp_remote_addr ; //for udp
+    std::atomic<bool> is_connected {false}; // read by user threads
+    SOCKADDR_IN     udp_remote_addr {}; //for udp
 } Context ;
 #endif //__APPLE__ , __linux__
 
@@ -128,6 +137,7 @@ typedef struct _PER_IO_DATA_ {
     OVERLAPPED  overlapped ;
     WSABUF      wsabuf;
     EnumIOType  io_type;
+    char*       send_buffer {NULL}; // allocated address. wsabuf.buf moves if partially sent
     CumBuffer   cum_buffer;
     size_t      total_send_len {0} ;
     size_t      complete_recv_len {0} ;
@@ -145,8 +155,9 @@ typedef struct _Context_ {
     CumBuffer* GetBuffer() {
         return & (per_recv_io_ctx->cum_buffer);
     }
-    bool         is_connected {false}; 
-    SOCKADDR_IN  udp_remote_addr ; //for udp
+    std::atomic<bool> is_connected {false}; // read by user threads
+    SOCKADDR_IN  udp_remote_addr {}; //for udp
+    SOCKLEN_T    udp_remote_addr_len {sizeof(SOCKADDR_IN)}; //must be valid until WSARecvFrom completes
     std::deque<PENDING_SENT> pending_send_deque ; //client¸¸ »ç¿ë
     bool         is_sent_pending {false}; 
 } Context ;

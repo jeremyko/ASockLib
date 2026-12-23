@@ -3,7 +3,7 @@
 
 #if defined __APPLE__ || defined __linux__
 #include "asock/internal/asock_nix_server.hpp"
-#elif WIN32
+#elif defined(WIN32) || defined(_WIN32)
 #include "asock/internal/asock_win_server.hpp"
 #endif
 

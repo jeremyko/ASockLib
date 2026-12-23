@@ -34,8 +34,10 @@ namespace asock {
 
 class ASockServerBase : public ASockNixBase{
 public :
+    // In case of inheritance usage, call StopServer() before your object is
+    // destroyed : your overrides are already gone when this is executed.
     virtual ~ASockServerBase() {
-        ClearServer();
+        StopServer();
     }
 
     //-------------------------------------------------------------------------
@@ -66,20 +68,18 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // If this is called within a callback (= server thread), the server thread stops
+    // after the callback returns. The rest is released by the next StopServer() call
+    // or by the destructor.
     void  StopServer() {
-        close(listen_socket_);
         is_need_server_run_ = false;
-        if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
-            DBG_LOG("unlink :" << server_ipc_socket_path_);
-            unlink(server_ipc_socket_path_.c_str());
-            server_ipc_socket_path_="";
+        if(server_thread_id_ == std::this_thread::get_id()) {
+            return;
         }
-        while(is_server_running_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard<std::mutex> lock(stop_lock_);
+        if(server_thread_.joinable()) {
+            server_thread_.join();
         }
-        // 사용자가 이것호출이후 바로 exit 하는 경우, thread 깔끔하게 정리안되는
-        // 현상이 발생함. valgrind : possibly lost --> 약간 여유를 준다 
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         ClearServer();
     }
     //-------------------------------------------------------------------------
@@ -93,7 +93,11 @@ public :
 
 private:
     std::atomic<int>  client_cnt_ {0};
-    SOCKET_T          listen_socket_ ;
+    SOCKET_T          listen_socket_ {-1};
+    std::thread       server_thread_ ;
+    std::atomic<std::thread::id> server_thread_id_ {std::thread::id()};
+    std::mutex        stop_lock_ ;
+    std::string       bound_ipc_path_ ; // the socket file that this server created
     std::atomic<bool> is_need_server_run_ {true};
 #if defined __APPLE__ || defined __linux__
     Context*  listen_context_ptr_ {nullptr};
@@ -106,35 +110,61 @@ private:
 #endif
 
     //-------------------------------------------------------------------------
+    // The server thread must not be running.
     void ClearServer(){
 #ifdef __APPLE__
         if ( kq_events_ptr_ ){
             delete [] kq_events_ptr_;
             kq_events_ptr_=nullptr;
         }
+        if (kq_fd_ != -1) {
+            close(kq_fd_);
+            kq_fd_ = -1;
+        }
 #elif __linux__
         if (ep_events_){
             delete [] ep_events_;
             ep_events_=nullptr;
         }
-#endif
-        ClearClientCache();
-        if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
-            if(server_ipc_socket_path_.length()>0){
-                DBG_LOG("unlink :" << server_ipc_socket_path_);
-                unlink(server_ipc_socket_path_.c_str());
-                server_ipc_socket_path_="";
-            }
+        if (ep_fd_ != -1) {
+            close(ep_fd_);
+            ep_fd_ = -1;
         }
-        if(listen_context_ptr_){
-#ifdef __APPLE__
-            ControlKq(listen_context_ptr_, EVFILT_READ, EV_DELETE );
-#elif __linux__
-            ControlEpoll(listen_context_ptr_, EPOLLIN , EPOLL_CTL_DEL );
 #endif
+        if (listen_socket_ >= 0) {
+            close(listen_socket_);
+            listen_socket_ = -1;
+        }
+        // Remove only the file created by this server.
+        // (it may belong to another running server if the bind failed)
+        if(!bound_ipc_path_.empty()) {
+            DBG_LOG("unlink :" << bound_ipc_path_);
+            unlink(bound_ipc_path_.c_str());
+            bound_ipc_path_.clear();
+        }
+        ClearClientCache();
+        client_cnt_ = 0;
+        if(listen_context_ptr_){
+            ClearPendingSend(listen_context_ptr_);
             delete listen_context_ptr_ ;
             listen_context_ptr_=nullptr;
         }
+        is_server_running_ = false;
+    }
+
+    //-------------------------------------------------------------------------
+    // Remove a socket file left by a crashed server. A living server is not touched.
+    void RemoveStaleIpcFile(const SOCKADDR_UN& addr) {
+        SOCKET_T probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        if(probe < 0) {
+            return;
+        }
+        if(SetSocketNonBlocking(probe) &&
+           connect(probe, (const SOCKADDR*)&addr, sizeof(addr)) < 0 &&
+           errno == ECONNREFUSED) {
+            unlink(addr.sun_path);
+        }
+        close(probe);
     }
 
     //-------------------------------------------------------------------------
@@ -158,7 +188,13 @@ private:
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     //all accept done...
                     break;
-                } else if (errno == ECONNABORTED) {
+                } else if (errno == ECONNABORTED || errno == EINTR || errno == EPROTO) {
+                    continue; // only this connection is affected
+                } else if (errno == EMFILE || errno == ENFILE ||
+                           errno == ENOBUFS || errno == ENOMEM) {
+                    // Out of resources : keep serving the existing clients, retry later.
+                    err_msg_ = "accept error [" + std::string(strerror(errno)) + "]";
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     break;
                 } else {
                     err_msg_ = "accept error [" 
@@ -167,15 +203,21 @@ private:
                     return false;
                 }
             }
-            ++client_cnt_;
-            SetSocketNonBlocking(client_fd);
+            DisableSigPipe(client_fd);
+            if(!SetSocketNonBlocking(client_fd)) {
+                close(client_fd);
+                continue;
+            }
             Context* client_context_ptr = PopClientContextFromCache();
             if(client_context_ptr==nullptr) {
-                is_server_running_ = false;
-                return false;
+                close(client_fd);
+                continue;
             }
-            client_context_ptr->socket = client_fd;
-            client_context_ptr->is_connected = true;
+            {//lock scope
+                std::lock_guard<std::mutex> lock(client_context_ptr->ctx_lock);
+                client_context_ptr->socket = client_fd;
+                client_context_ptr->is_connected = true;
+            }
             map_sock_ctx_.insert({client_fd, client_context_ptr});
 
 #ifdef __APPLE__
@@ -184,9 +226,12 @@ private:
             // AcceptNewClient
             if(!ControlEpoll(client_context_ptr, EPOLLIN, EPOLL_CTL_ADD)){
 #endif
-                is_server_running_ = false;
-                return false;
+                map_sock_ctx_.erase(client_fd);
+                PushClientContextToCache(client_context_ptr);
+                close(client_fd);
+                continue;
             }
+            ++client_cnt_;
             // 202501 fix 
             if(cb_on_client_connected_!=nullptr) {
                 cb_on_client_connected_(client_context_ptr);
@@ -198,13 +243,12 @@ private:
     }
 
     //-------------------------------------------------------------------------
-    void DoSendPendingFailed(Context* ctx_ptr) override {
-        // 서버는 계속 동작한다
-        TerminateClient(ctx_ptr);
-    }
-
-    //-------------------------------------------------------------------------
     void TerminateClient(Context* client_ctx, bool is_graceful=true) {
+        {//lock scope
+            // from now on SendData() of other threads fails
+            std::lock_guard<std::mutex> lock(client_ctx->ctx_lock);
+            client_ctx->is_connected = false;
+        }
         client_cnt_--;
         // DBG_LOG(" socket : "<< client_ctx->socket 
         //  <<", connection closing ,graceful=" << (is_graceful ? "TRUE" : "FALSE"));
@@ -224,21 +268,26 @@ private:
         // TerminateClient
         ControlEpoll(client_ctx,   EPOLLIN , EPOLL_CTL_DEL ); //just in case
 #endif
-        close(client_ctx->socket);
+        // The socket is closed after the callback :
+        // the fd number must not be reused while the user is still referring to it.
         if (cb_on_client_disconnected_ != nullptr) {
             cb_on_client_disconnected_(client_ctx);
         } else {
             OnClientDisconnected(client_ctx);
         }
+        SOCKET_T client_fd = client_ctx->socket;
+        map_sock_ctx_.erase(client_fd);
         PushClientContextToCache(client_ctx);
+        close(client_fd);
     }
 
     //-------------------------------------------------------------------------
     void ServerThreadRoutine() {
+        server_thread_id_ = std::this_thread::get_id();
 #ifdef __APPLE__
         struct timespec ts;
-        ts.tv_sec  =1;
-        ts.tv_nsec =0;
+        ts.tv_sec  =0;
+        ts.tv_nsec =100000000;
 #endif
         while(is_need_server_run_) {
 #ifdef __APPLE__
@@ -246,6 +295,9 @@ private:
                                    kq_events_ptr_, max_event_,
                                    &ts);
             if (event_cnt < 0) {
+                if (errno == EINTR) {
+                    continue; // interrupted by a signal
+                }
                 err_msg_ = "kevent error [" + std::string(strerror(errno))+"]";
                 is_server_running_ = false;
                 return;
@@ -256,6 +308,9 @@ private:
                                   max_event_,
                                     100 );
             if (event_cnt < 0) {
+                if (errno == EINTR) {
+                    continue; // interrupted by a signal
+                }
                 err_msg_ = "epoll wait error [" 
                      + std::string(strerror(errno)) + "]";
                 is_server_running_ = false;
@@ -277,34 +332,36 @@ private:
                 } else {
 #ifdef __APPLE__
                     Context* ctx_ptr = (Context*)kq_events_ptr_[i].udata;
-                    if (kq_events_ptr_[i].flags & EV_EOF){
+                    if (ctx_ptr->socket != (SOCKET_T)kq_events_ptr_[i].ident) {
+                        // read, write are separate events in kqueue.
+                        // already terminated by a former event of this loop.
+                        continue;
+                    }
+                    // EV_EOF : unread data may still remain.
+                    // -> RecvData returns false after all data has been read.
+                    bool is_readable = (EVFILT_READ == kq_events_ptr_[i].filter);
+                    bool is_writable = (EVFILT_WRITE == kq_events_ptr_[i].filter);
+                    bool is_error    = (kq_events_ptr_[i].flags & EV_ERROR) ||
+                                       (is_writable && (kq_events_ptr_[i].flags & EV_EOF));
 #elif __linux__
                     Context* ctx_ptr = (Context*)ep_events_[i].data.ptr ;
-                    if (ep_events_[i].events & EPOLLRDHUP || ep_events_[i].events & EPOLLERR) {
+                    bool is_readable = ep_events_[i].events & EPOLLIN;
+                    bool is_writable = ep_events_[i].events & EPOLLOUT;
+                    bool is_error    = !is_readable &&
+                                       (ep_events_[i].events & (EPOLLERR | EPOLLHUP));
 #endif
+                    bool is_ok = !is_error;
+                    if (is_ok && is_readable) {
+                        //# recv #---------- ServerThreadRoutine
+                        is_ok = RecvData(ctx_ptr);
+                    }
+                    if (is_ok && is_writable) {
+                        is_ok = SendPendingData(ctx_ptr);
+                    }
+                    if (!is_ok) {
+                        // only this client is closed. the server keeps running.
                         DBG_LOG("close ..");
                         TerminateClient(ctx_ptr); 
-                    }
-#ifdef __APPLE__
-                    else if (EVFILT_READ == kq_events_ptr_[i].filter){
-#elif __linux__
-                    else if (ep_events_[i].events & EPOLLIN) {
-#endif
-                        //# recv #---------- ServerThreadRoutine
-                        if(! RecvData(ctx_ptr) ) {
-                            DBG_LOG("close ..");
-                            TerminateClient(ctx_ptr); 
-                        }
-                    }
-#ifdef __APPLE__
-                    else if (EVFILT_WRITE == kq_events_ptr_[i].filter ){
-#elif __linux__
-                    else if (ep_events_[i].events & EPOLLOUT) {
-#endif
-                        if(!SendPendingData(ctx_ptr)) {
-                            is_server_running_ = false;
-                            return; //error!
-                        }
                     }
                 }
             }
@@ -315,10 +372,11 @@ private:
 
     //-------------------------------------------------------------------------
     void ServerThreadUdpRoutine() {
+        server_thread_id_ = std::this_thread::get_id();
 #ifdef __APPLE__
         struct timespec ts;
-        ts.tv_sec  =1;
-        ts.tv_nsec =0;
+        ts.tv_sec  =0;
+        ts.tv_nsec =100000000;
 #endif
         if (cumbuffer::OP_RSLT_OK != 
             listen_context_ptr_->recv_buffer.Init(max_data_len_) ) {
@@ -331,6 +389,9 @@ private:
 #ifdef __APPLE__
             int event_cnt = kevent(kq_fd_, NULL, 0, kq_events_ptr_, max_event_, &ts);
             if (event_cnt < 0) {
+                if (errno == EINTR) {
+                    continue; // interrupted by a signal
+                }
                 err_msg_ = "kevent error ["  + std::string(strerror(errno)) + "]";
                 is_server_running_ = false;
                 return;
@@ -341,6 +402,9 @@ private:
                                   max_event_,
                                     100 );
             if (event_cnt < 0) {
+                if (errno == EINTR) {
+                    continue; // interrupted by a signal
+                }
                 err_msg_ = "epoll wait error [" 
                      + std::string(strerror(errno)) + "]";
                 is_server_running_ = false;
@@ -349,23 +413,24 @@ private:
 #endif
             for (int i = 0; i < event_cnt; i++) {
 #ifdef __APPLE__
-                if (EVFILT_READ == kq_events_ptr_[i].filter){
+                bool is_readable = (EVFILT_READ == kq_events_ptr_[i].filter);
+                bool is_writable = (EVFILT_WRITE == kq_events_ptr_[i].filter);
 #elif __linux__
-                if (ep_events_[i].events & EPOLLIN) {
-#endif
-                    if(! RecvfromData(listen_context_ptr_)) {
-                        exit(EXIT_FAILURE);
-                    }
+                bool is_readable = ep_events_[i].events & EPOLLIN;
+                bool is_writable = ep_events_[i].events & EPOLLOUT;
+                if (ep_events_[i].events & EPOLLERR) {
+                    int sock_err = 0; // clear the pending socket error
+                    SOCKLEN_T err_len = sizeof(sock_err);
+                    getsockopt(listen_socket_, SOL_SOCKET, SO_ERROR, &sock_err, &err_len);
                 }
-#ifdef __APPLE__
-                else if (EVFILT_WRITE == kq_events_ptr_[i].filter ){
-#elif __linux__
-                else if (ep_events_[i].events & EPOLLOUT) {
 #endif
-                    if(!SendPendingData(listen_context_ptr_)) {
-                        is_server_running_ = false;
-                        return; //error!
-                    }
+                if (is_readable && !RecvfromData(listen_context_ptr_)) {
+                    ELOG(err_msg_);
+                }
+                if (is_writable && !SendPendingData(listen_context_ptr_)) {
+                    ELOG(err_msg_);
+                    is_server_running_ = false;
+                    return; //error!
                 }
             }
         }//while
@@ -380,14 +445,21 @@ protected :
 
     //-------------------------------------------------------------------------
     bool RunServer() {
-#ifdef __APPLE__
-        if( kq_events_ptr_) {
-#elif __linux__
-        if(ep_events_) {
-#endif
+        if(is_server_running_ || server_thread_id_ == std::this_thread::get_id()) {
             err_msg_ = "error [server is already running]";
             return false;
         }
+        StopServer(); // release the resources of a former run
+        if(!StartServer()) {
+            ClearServer();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    //-------------------------------------------------------------------------
+    bool StartServer() {
         if( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             listen_socket_ = socket(AF_UNIX,SOCK_STREAM,0) ;
         } else if ( sock_usage_ == SOCK_USAGE_TCP_SERVER ) {
@@ -424,17 +496,25 @@ protected :
 
         if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             SOCKADDR_UN ipc_server_addr ;
-            memset((void *)&ipc_server_addr,0x00,sizeof(ipc_server_addr)) ;
-            ipc_server_addr.sun_family = AF_UNIX;
-            snprintf(ipc_server_addr.sun_path, sizeof(ipc_server_addr.sun_path),
-                    "%s",server_ipc_socket_path_.c_str());
+            if(!BuildUnixAddr(server_ipc_socket_path_, &ipc_server_addr)) {
+                err_msg_ = "ipc socket path is empty or too long";
+                return false;
+            }
+            RemoveStaleIpcFile(ipc_server_addr);
 
             result = bind(listen_socket_,
                         (SOCKADDR*)&ipc_server_addr,
                          sizeof(ipc_server_addr)) ;
+            if(result == 0) {
+                bound_ipc_path_ = server_ipc_socket_path_;
+            }
 
         } else if (sock_usage_ == SOCK_USAGE_TCP_SERVER || 
                    sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
+            if(!IsValidIp(server_ip_)) {
+                err_msg_ = "invalid ip address [" + server_ip_ + "]";
+                return false;
+            }
             SOCKADDR_IN    server_addr  ;
             memset((void *)&server_addr,0x00,sizeof(server_addr)) ;
             server_addr.sin_family      = AF_INET ;
@@ -447,10 +527,10 @@ protected :
         }
 
         if ( result < 0 ) {
+            err_msg_ = "bind error ["+ std::string(strerror(errno))+"]";
             if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
                 ELOG(server_ipc_socket_path_.c_str());
             }
-            err_msg_ = "bind error ["+ std::string(strerror(errno))+"]";
             return false ;
         }
         if (sock_usage_ == SOCK_USAGE_IPC_SERVER || 
@@ -473,6 +553,7 @@ protected :
             return false;
         }
         listen_context_ptr_->socket = listen_socket_;
+        listen_context_ptr_->is_connected = true;
 #endif
 #ifdef __APPLE__
         kq_fd_ = kqueue();
@@ -504,11 +585,9 @@ protected :
         memset(ep_events_, 0x00, sizeof(struct epoll_event) * max_event_);
 #endif
         if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-            std::thread server_thread(&ASockServerBase::ServerThreadUdpRoutine, this);
-            server_thread.detach();
+            server_thread_ = std::thread(&ASockServerBase::ServerThreadUdpRoutine, this);
         } else {
-            std::thread server_thread(&ASockServerBase::ServerThreadRoutine, this);
-            server_thread.detach();
+            server_thread_ = std::thread(&ASockServerBase::ServerThreadRoutine, this);
         }
         return true;
     }

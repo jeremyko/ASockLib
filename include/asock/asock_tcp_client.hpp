@@ -3,7 +3,7 @@
 
 #if defined __APPLE__ || defined __linux__
 #include "asock/internal/asock_nix_client.hpp"
-#elif WIN32
+#elif defined(WIN32) || defined(_WIN32)
 #include "asock/internal/asock_win_client.hpp"
 #endif
 
@@ -20,9 +20,19 @@ public :
                        size_t max_data_len = asock::DEFAULT_BUFFER_SIZE) {
 
 #if defined __APPLE__ || defined __linux__
+        if(IsConnected()) {
+            return true;
+        }
+        if(!PrepareConnect()) {
+            return false;
+        }
         connect_timeout_secs_ = connect_timeout_secs;
         SetUsage();
         if(!SetBufferCapacity(max_data_len) ) {
+            return false;
+        }
+        if(!IsValidIp(server_ip)) {
+            err_msg_ = "invalid ip address [" + std::string(server_ip) + "]";
             return false;
         }
         client_ctx_.socket = socket(AF_INET,SOCK_STREAM,0);
@@ -32,6 +42,12 @@ public :
         tcp_server_addr_.sin_port = htons(server_port);
         return ConnectToServer();
 #elif WIN32
+        if(IsConnected()) {
+            return true;
+        }
+        if(!PrepareConnect()) {
+            return false;
+        }
         server_ip_   = server_ip ;
         server_port_ = server_port;
         is_connected_ = false;
@@ -43,9 +59,6 @@ public :
         if (!SetBufferCapacity(max_data_len)) {
             return false;
         }
-        if (client_ctx_.per_recv_io_ctx != NULL) {
-            delete client_ctx_.per_recv_io_ctx;
-        }
         client_ctx_.per_recv_io_ctx = new (std::nothrow) PER_IO_DATA;
         if (client_ctx_.per_recv_io_ctx == nullptr) {
             DBG_ELOG("mem alloc failed");
@@ -54,8 +67,12 @@ public :
         client_ctx_.socket = socket(AF_INET, SOCK_STREAM, 0);
         memset((void *)&tcp_server_addr_, 0x00, sizeof(tcp_server_addr_));
         tcp_server_addr_.sin_family = AF_INET;
-        inet_pton(AF_INET, server_ip_.c_str(), &(tcp_server_addr_.sin_addr));
-        tcp_server_addr_.sin_port = htons(server_port_);
+        if (inet_pton(AF_INET, server_ip_.c_str(), &(tcp_server_addr_.sin_addr)) != 1) {
+            err_msg_ = "invalid ip address [" + server_ip_ + "]";
+            Disconnect();
+            return false;
+        }
+        tcp_server_addr_.sin_port = htons((unsigned short)server_port_);
         return ConnectToServer();
 #endif
     }
