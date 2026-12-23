@@ -4,8 +4,12 @@ project(asocktest)
 
 set(CMAKE_VERBOSE_MAKEFILE true)
 set(CMAKE_CXX_STANDARD 17)
+if(APPLE)
+  add_definitions(-std=c++17)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
+
 
 if(WIN32)
   link_libraries(ws2_32 wsock32)
@@ -16,5 +20,12 @@ elseif(APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux")
 endif()
 
 find_package(GTest CONFIG REQUIRED)
+
 add_executable(asocktest asocktest.cpp)
 target_link_libraries(asocktest PRIVATE GTest::gtest GTest::gtest_main asock)
+
+add_executable(buffertest buffer_test.cpp )
+target_include_directories(buffertest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include/asock/internal
+)
+target_link_libraries(buffertest PRIVATE GTest::gtest GTest::gtest_main )
