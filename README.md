@@ -66,6 +66,20 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
   target_link_libraries(yours PRIVATE asock::asock)
   ```
 
+## Wire format
+
+Every packet (TCP, UDP, IPC) is a 4 byte header followed by your data. The header is the
+length of your data as an unsigned integer, most significant byte first (big endian).
+It is the same on all platforms.
+
+```
+"hello"  ->  00 00 00 05  68 65 6c 6c 6f
+```
+
+**This is not compatible with former versions**, which sent the length as 10 bytes of text.
+Update servers and clients together. If only one side is updated, the receiver refuses the
+data and closes the connection (UDP: the packet is dropped).
+
 ## Send batching (TCP, IPC)
 
 `SetSendBatching(true)` collects the packets you send within the receive callback
@@ -97,7 +111,7 @@ within one callback.
   `recv`). ASock does not wait for more packets to arrive, and it does not wait until
   64KB are collected.
 - Before that, if the next packet would make the collected data larger than **64KB**
-  (65,536 bytes, including the 10 byte header of every packet). This limit is fixed.
+  (65,536 bytes, including the 4 byte header of every packet). This limit is fixed.
 - A single packet larger than 64KB is not collected. It is sent immediately, after the
   packets collected before it. The order of the packets never changes.
 
@@ -111,7 +125,7 @@ server.SetSendBatching(true);                      // before RunTcpServer()
 server.RunTcpServer("127.0.0.1", 9990, 64 * 1024); // room for many packets
 ```
 
-The receive buffer (the last argument above, 1,410 bytes by default) must hold several
+The receive buffer (the last argument above, 1,404 bytes by default) must hold several
 packets, otherwise there is nothing to collect. It is not related to the 64KB limit.
 The added delay is at most: packets received at once x duration of your callback.
 

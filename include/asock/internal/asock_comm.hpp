@@ -25,6 +25,7 @@ SOFTWARE.
 #ifndef ASOCKCOMM_HPP
 #define ASOCKCOMM_HPP
 
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <string.h>
@@ -88,24 +89,34 @@ typedef enum _ENUM_SOCK_USAGE_ {
     SOCK_USAGE_IPC_CLIENT 
 } ENUM_SOCK_USAGE ;
 
+// Every packet starts with the length of the user data : 4 bytes, unsigned, most
+// significant byte first (network byte order).
+// It is read and written byte by byte : this does not depend on the byte order, the
+// alignment and the struct padding of the platform.
 typedef struct _ST_HEADER_ {
-    char msg_len[10];
+    char data_len[4];
 } ST_HEADER ;
 #define HEADER_SIZE sizeof(ST_HEADER)
+static_assert(HEADER_SIZE == 4, "the header is sent as it is : no padding is allowed");
 
-// Decimal digits, the rest is filled with '\0'.
-// Same as snprintf("%u"), but much faster : this is done for every packet.
-// len must not exceed MAX_PROTOCOL_DATA_LEN (9 digits).
+// len must not exceed MAX_PROTOCOL_DATA_LEN.
 inline void BuildHeader(ST_HEADER* header, size_t len) {
-    memset(header, 0x00, sizeof(*header)); // do not send uninitialized bytes
-    size_t digits = 1;
-    for (size_t rest = len / 10; rest > 0; rest /= 10) {
-        digits++;
-    }
-    for (size_t i = digits; i > 0; i--) {
-        header->msg_len[i - 1] = (char)('0' + len % 10);
-        len /= 10;
-    }
+    const uint32_t value = static_cast<uint32_t>(len);
+    header->data_len[0] = static_cast<char>((value >> 24) & 0xFF);
+    header->data_len[1] = static_cast<char>((value >> 16) & 0xFF);
+    header->data_len[2] = static_cast<char>((value >> 8) & 0xFF);
+    header->data_len[3] = static_cast<char>(value & 0xFF);
+}
+
+// returns the length of the user data.
+// It comes from the network, never trust it : the caller must check the limit.
+inline size_t ParseHeader(const char* header) {
+    // char may be signed
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(header);
+    return (static_cast<uint32_t>(bytes[0]) << 24) |
+           (static_cast<uint32_t>(bytes[1]) << 16) |
+           (static_cast<uint32_t>(bytes[2]) << 8) |
+            static_cast<uint32_t>(bytes[3]);
 }
 
 const size_t  DEFAULT_BUFFER_SIZE = HEADER_SIZE + 1400 ;

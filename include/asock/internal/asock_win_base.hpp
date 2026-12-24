@@ -38,7 +38,7 @@ SOFTWARE.
 #endif
 
 namespace asock {
-// The header holds at most 9 digits.
+// The biggest value that SetMaxPacketLen() accepts. It fits into the 4 byte header.
 const size_t MAX_PROTOCOL_DATA_LEN  = 999999999;
 // Packets larger than this are refused, see SetMaxPacketLen().
 const size_t DEFAULT_MAX_PACKET_LEN = 64 * 1024 * 1024;
@@ -252,26 +252,6 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // Header : 1~9 decimal digits followed by '\0'. It comes from the network,
-    // never trust it.
-    // returns false if the header is malformed.
-    static bool ParseHeader(const ST_HEADER& header, size_t* data_len) {
-        size_t value = 0;
-        size_t i = 0;
-        for(; i < sizeof(header.msg_len) && header.msg_len[i] != '\0'; i++) {
-            if(header.msg_len[i] < '0' || header.msg_len[i] > '9') {
-                return false;
-            }
-            value = value * 10 + (size_t)(header.msg_len[i] - '0');
-        }
-        if(i == 0 || i == sizeof(header.msg_len)) {
-            return false;
-        }
-        *data_len = value;
-        return true;
-    }
-
-    //-------------------------------------------------------------------------
     bool IsValidSendLen(const char* data_ptr, size_t len) {
         if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
             err_msg_ = "send error [invalid data or length : " + std::to_string(len) + "]";
@@ -343,7 +323,7 @@ protected :
         if (!is_batch_thread || total_len > MAX_SEND_BATCH_LEN) {
             return true; // send it directly
         }
-        batch->insert(batch->end(), header.msg_len, header.msg_len + HEADER_SIZE);
+        batch->insert(batch->end(), header.data_len, header.data_len + HEADER_SIZE);
         if (len > 0) {
             batch->insert(batch->end(), data_ptr, data_ptr + len);
         }
@@ -371,7 +351,7 @@ protected :
     // returns the number of bytes sent. The caller must send the rest.
     static size_t TrySendNow(SOCKET_T sock, ST_HEADER& header, const char* data_ptr, size_t len) {
         WSABUF parts[2];
-        parts[0].buf = header.msg_len;
+        parts[0].buf = header.data_len;
         parts[0].len = (ULONG)HEADER_SIZE;
         parts[1].buf = const_cast<char*>(data_ptr); // it is not modified
         parts[1].len = (ULONG)len;
@@ -496,9 +476,8 @@ protected :
         //  << ",recv_ref_cnt=" << ctx_ptr->recv_ref_cnt 
         //  << ":got complete data [" << complete_packet_data << "]");
 
-        size_t data_len = 0;
-        if(!ParseHeader(*(const ST_HEADER*)complete_packet_data, &data_len) ||
-           data_len != (size_t)bytes_transferred - HEADER_SIZE) {
+        const size_t data_len = ParseHeader(complete_packet_data);
+        if(data_len != (size_t)bytes_transferred - HEADER_SIZE) {
             err_msg_ = "invalid datagram received (malformed or truncated)";
             ELOG(err_msg_);
             delete[] complete_packet_data;
@@ -531,9 +510,9 @@ protected :
             return asock::MORE_TO_COME; //more to come 
         }
         ST_HEADER header;
-        ctx_ptr->GetBuffer()->PeekData(HEADER_SIZE, (char*)&header);
-        size_t data_len = 0;
-        if(!ParseHeader(header, &data_len) || data_len > max_packet_len_) {
+        ctx_ptr->GetBuffer()->PeekData(HEADER_SIZE, header.data_len);
+        const size_t data_len = ParseHeader(header.data_len);
+        if(data_len > max_packet_len_) {
             err_msg_ = "invalid packet header received";
             return INVALID_PACKET_LEN;
         }

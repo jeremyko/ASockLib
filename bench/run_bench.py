@@ -26,7 +26,7 @@ def parse_args():
     p.add_argument("--conns", nargs="+", type=int, default=[1, 100])
     p.add_argument("--inflight", nargs="+", type=int, default=[1, 32])
     p.add_argument("--buffer", type=int, default=0,
-                   help="receive buffer of the servers, 0 = default of ASock (1410)")
+                   help="receive buffer of the servers, 0 = default of ASock (1404)")
     p.add_argument("--nodelay", type=int, choices=[0, 1], default=1)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--secs", type=int, default=10)

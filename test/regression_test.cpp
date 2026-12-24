@@ -178,14 +178,16 @@ unsigned short FreePort(int type = SOCK_STREAM) {
     return 0;
 }
 
-// A packet as the library sends it : 10 bytes header + user data
-std::string MakeHeader(const std::string& length_field) {
-    std::string header = length_field;
-    header.resize(10, '\0');
+// A packet as the library sends it : 4 bytes header (big endian) + user data
+std::string MakeHeader(unsigned long len) {
+    std::string header;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        header += static_cast<char>((len >> shift) & 0xFF);
+    }
     return header;
 }
 std::string MakePacket(const std::string& data) {
-    return MakeHeader(std::to_string(data.length())) + data;
+    return MakeHeader(static_cast<unsigned long>(data.length())) + data;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -294,13 +296,13 @@ class RegressionTest : public ::testing::Test {
     }
     bool IpcFileExists() const { return FileExists(ipc_path_); }
     // A TCP server must survive this header, and disconnect the sender.
-    static void CheckBadHeader(const std::string& length_field) {
+    static void CheckBadHeader(const std::string& header) {
         const int port = FreePort();
         TcpEchoServer echo;
         ASSERT_TRUE(echo.Run(port));
         RawSocket peer;
         ASSERT_TRUE(peer.Connect(port));
-        peer.Send(MakeHeader(length_field));
+        peer.Send(header);
         EXPECT_TRUE(peer.IsClosedByPeer(2000));
         EXPECT_EQ(echo.recv_cnt, 0u);
         EXPECT_TRUE(IsServing(port));
@@ -398,7 +400,7 @@ TEST_F(RegressionTest, PacketsLargerThanBuffer) {
 }
 
 // The peer reads late : the client queues the data and sends it later.
-// All bytes are compared, including the unused bytes of the header (must be 0).
+// All bytes are compared, including the header.
 TEST_F(RegressionTest, ClientPendingSend) {
     const unsigned short port = FreePort();
     const int packet_cnt = 100;
@@ -447,16 +449,64 @@ TEST_F(RegressionTest, LastPacketBeforeClose) {
 ////////////////////////////////////////////////////////////////////////////////
 // malformed data
 ////////////////////////////////////////////////////////////////////////////////
-TEST_F(RegressionTest, HeaderNegativeLength) { CheckBadHeader("-100"); }
-
-// -5 + header size(10) is positive
-TEST_F(RegressionTest, HeaderSmallNegativeLength) { CheckBadHeader("-5"); }
-
-// 10 digits : no null terminator in the header
-TEST_F(RegressionTest, HeaderNotTerminated) { CheckBadHeader("9999999999"); }
-
 // Must be refused before the memory is allocated (see SetMaxPacketLen)
-TEST_F(RegressionTest, HeaderTooLargeLength) { CheckBadHeader("900000000"); }
+TEST_F(RegressionTest, HeaderTooLargeLength) {
+    CheckBadHeader(MakeHeader(asock::DEFAULT_MAX_PACKET_LEN + 1));
+}
+
+// -1 as a signed number. Adding the header size must not overflow.
+TEST_F(RegressionTest, HeaderAllBitsSet) { CheckBadHeader("\xFF\xFF\xFF\xFF"); }
+
+// Former versions sent the length as 10 bytes of text : such a peer is disconnected,
+// its data must not be misinterpreted.
+TEST_F(RegressionTest, HeaderOfFormerVersion) {
+    for (const char* digits : {"0", "5", "1400", "999999999"}) {
+        std::string packet = digits;
+        packet.resize(10, '\0');
+        CheckBadHeader(packet + "hello");
+    }
+}
+
+TEST_F(RegressionTest, MaxPacketLenIsExact) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.server.SetMaxPacketLen(300));
+    ASSERT_TRUE(echo.Run(port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket(std::string(300, 'a')));
+    ASSERT_TRUE(WaitFor([&] { return echo.recv_cnt == 1; }));
+    RawSocket other_peer;
+    ASSERT_TRUE(other_peer.Connect(port));
+    other_peer.Send(MakePacket(std::string(301, 'a')));
+    EXPECT_TRUE(other_peer.IsClosedByPeer(2000));
+    EXPECT_EQ(echo.recv_cnt, 1u);
+    echo.server.StopServer();
+}
+
+// Even the header arrives in pieces
+TEST_F(RegressionTest, PacketArrivesByteByByte) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.Run(port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    const std::string packets = MakePacket("hello") + MakePacket("") + MakePacket("bye");
+    for (char ch : packets) {
+        peer.Send(std::string(1, ch));
+        SleepMs(5);
+    }
+    ASSERT_TRUE(WaitFor([&] { return echo.recv_cnt == 3; }));
+    std::string received;
+    char buffer[100];
+    while (received.length() < packets.length()) {
+        const int len = peer.Recv(buffer, sizeof(buffer), 3000);
+        ASSERT_GT(len, 0);
+        received.append(buffer, len);
+    }
+    EXPECT_TRUE(received == packets);
+    echo.server.StopServer();
+}
 
 TEST_F(RegressionTest, UdpMalformedDatagrams) {
     const int port = FreePort(SOCK_DGRAM);
@@ -474,7 +524,9 @@ TEST_F(RegressionTest, UdpMalformedDatagrams) {
     peer.Send("x");                               // shorter than the header
     peer.Send("");                                // empty
     peer.Send(MakePacket(std::string(490, 'z'))); // larger than the buffer
-    peer.Send(MakeHeader("-5"));
+    peer.Send(MakeHeader(5));                     // no data
+    peer.Send(MakeHeader(1) + "ab");              // more data than the header says
+    peer.Send("\xFF\xFF\xFF\xFF");
     SleepMs(300);
     EXPECT_EQ(recv_cnt, 0u);
     peer.Send(MakePacket("ok"));                  // the server is still working
@@ -686,7 +738,7 @@ TEST_F(RegressionTest, Reconnect) {
     });
     ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, first_port));
     RawSocket peer(listener.Accept());
-    peer.Send(MakeHeader("50") + "abc");
+    peer.Send(MakeHeader(50) + "abc");
     SleepMs(50);
     peer.Close();
     ASSERT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
@@ -1050,12 +1102,31 @@ TEST_F(RegressionTest, SendBatchingPeerDisappears) {
 ////////////////////////////////////////////////////////////////////////////////
 // Sending and receiving without copying
 ////////////////////////////////////////////////////////////////////////////////
-TEST_F(RegressionTest, HeaderHasDecimalDigits) {
-    for (size_t len : {0, 1, 9, 10, 99, 100, 1400, 65536, 100000000, 999999999}) {
+// The bytes must be the same on every platform.
+TEST_F(RegressionTest, HeaderIsBigEndian) {
+    const struct {
+        size_t len;
+        unsigned char bytes[4];
+    } cases[] = {
+        {0, {0x00, 0x00, 0x00, 0x00}},
+        {1, {0x00, 0x00, 0x00, 0x01}},
+        {127, {0x00, 0x00, 0x00, 0x7F}},
+        {128, {0x00, 0x00, 0x00, 0x80}}, // negative if char is signed
+        {255, {0x00, 0x00, 0x00, 0xFF}},
+        {256, {0x00, 0x00, 0x01, 0x00}},
+        {1400, {0x00, 0x00, 0x05, 0x78}},
+        {0x00808080, {0x00, 0x80, 0x80, 0x80}},
+        {0x01020304, {0x01, 0x02, 0x03, 0x04}},
+        {asock::MAX_PROTOCOL_DATA_LEN, {0x3B, 0x9A, 0xC9, 0xFF}},
+    };
+    for (const auto& item : cases) {
         asock::ST_HEADER header;
-        asock::BuildHeader(&header, len);
-        EXPECT_EQ(std::string(header.msg_len, sizeof(header.msg_len)),
-                  MakeHeader(std::to_string(len)));
+        asock::BuildHeader(&header, item.len);
+        EXPECT_EQ(memcmp(&header, item.bytes, sizeof(item.bytes)), 0) << item.len;
+        // not aligned
+        char buffer[1 + sizeof(item.bytes)];
+        memcpy(buffer + 1, item.bytes, sizeof(item.bytes));
+        EXPECT_EQ(asock::ParseHeader(buffer + 1), item.len);
     }
 }
 

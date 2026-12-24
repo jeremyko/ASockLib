@@ -36,7 +36,7 @@ The expected time is printed first. Every run is also saved to `bench_results.cs
 | `--sizes` | `64 1024 16384` | body length in bytes, 8 or more |
 | `--conns` | `1 100` | number of connections |
 | `--inflight` | `1 32` | requests on the way per connection. 1: latency, 32: throughput |
-| `--buffer` | `0` | receive buffer of the servers. 0: the default of ASock (1410) |
+| `--buffer` | `0` | receive buffer of the servers. 0: the default of ASock (1404) |
 | `--nodelay` | `1` | `TCP_NODELAY` of the servers. ASock itself does not set it, `echo_asock` does |
 | `--spin` | `1` | 1: the load generator never sleeps and uses its cpus completely, see below |
 | `--warmup` `--secs` `--repeat` | `3` `10` `3` | use `5 30 5` for numbers you want to publish |

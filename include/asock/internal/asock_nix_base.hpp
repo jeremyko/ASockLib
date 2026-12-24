@@ -51,7 +51,7 @@ const int SEND_FLAGS = MSG_NOSIGNAL;
 #else
 const int SEND_FLAGS = 0;
 #endif
-// The header holds at most 9 digits.
+// The biggest value that SetMaxPacketLen() accepts. It fits into the 4 byte header.
 const size_t MAX_PROTOCOL_DATA_LEN  = 999999999;
 // Packets larger than this are refused, see SetMaxPacketLen().
 const size_t DEFAULT_MAX_PACKET_LEN = 64 * 1024 * 1024;
@@ -217,7 +217,7 @@ private:
             return 0;
         }
         struct iovec parts[2];
-        parts[0].iov_base = header.msg_len;
+        parts[0].iov_base = header.data_len;
         parts[0].iov_len  = HEADER_SIZE;
         parts[1].iov_base = const_cast<char*>(data_ptr); // it is not modified
         parts[1].iov_len  = len;
@@ -380,7 +380,7 @@ private:
         if (!is_batch_thread || total_len > MAX_SEND_BATCH_LEN) {
             return true; // send it directly
         }
-        batch->insert(batch->end(), header.msg_len, header.msg_len + HEADER_SIZE);
+        batch->insert(batch->end(), header.data_len, header.data_len + HEADER_SIZE);
         if (len > 0) {
             batch->insert(batch->end(), data_ptr, data_ptr + len);
         }
@@ -402,25 +402,6 @@ private:
     }
 
     //-------------------------------------------------------------------------
-    // Header : 1~9 decimal digits followed by '\0'. It comes from the network,
-    // never trust it.
-    // returns false if the header is malformed.
-    static bool ParseHeader(const ST_HEADER& header, size_t* data_len) {
-        size_t value = 0;
-        size_t i = 0;
-        for(; i < sizeof(header.msg_len) && header.msg_len[i] != '\0'; i++) {
-            if(header.msg_len[i] < '0' || header.msg_len[i] > '9') {
-                return false;
-            }
-            value = value * 10 + (size_t)(header.msg_len[i] - '0');
-        }
-        if(i == 0 || i == sizeof(header.msg_len)) {
-            return false;
-        }
-        *data_len = value;
-        return true;
-    }
-
     size_t  OnCalculateDataLen(Context* ctx_ptr) {
         // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
         //  " / capacity : " << ctx_ptr->recv_buffer.GetCapacity() <<
@@ -433,9 +414,9 @@ private:
             return asock::MORE_TO_COME ; //more to come
         }
         ST_HEADER header ;
-        ctx_ptr->recv_buffer.PeekData(HEADER_SIZE, (char*)&header);
-        size_t data_len = 0;
-        if(!ParseHeader(header, &data_len) || data_len > max_packet_len_) {
+        ctx_ptr->recv_buffer.PeekData(HEADER_SIZE, header.data_len);
+        const size_t data_len = ParseHeader(header.data_len);
+        if(data_len > max_packet_len_) {
             err_msg_ = "invalid packet header received";
             return INVALID_PACKET_LEN;
         }
@@ -798,9 +779,8 @@ protected :
             ctx_ptr->recv_buffer.ReSet(); //this is udp. all data has arrived!
 
             // malformed, or truncated because the buffer is smaller than the datagram
-            size_t data_len = 0;
-            if(!ParseHeader(*(const ST_HEADER*)complete_packet_data, &data_len) ||
-               data_len != (size_t)recved_len - HEADER_SIZE) {
+            const size_t data_len = ParseHeader(complete_packet_data);
+            if(data_len != (size_t)recved_len - HEADER_SIZE) {
                 err_msg_ = "invalid datagram received (malformed or truncated)";
                 ELOG(err_msg_);
                 delete[] complete_packet_data;

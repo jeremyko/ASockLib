@@ -12,7 +12,7 @@
 #define TEST_IPC_PATH "asock.test.ipc"
 #define BUFFER_SIZE 1024
 // make buffer insufficient for test
-#define INSUFFICIENT_BUFFER_SIZE (10 + 20) // HEADER_SIZE(10) + user_data(20)
+#define INSUFFICIENT_BUFFER_SIZE (4 + 20) // HEADER_SIZE(4) + user_data(20)
 
 ////////////////////////////////////////////////////////////////////////////////
 template <typename Base>

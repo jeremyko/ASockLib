@@ -31,27 +31,23 @@
 
 namespace bench {
 
-// Same wire format as ASock : the body length as ASCII, padded with zeros to 10 bytes.
-const size_t HEADER_LEN = 10;
+// Same wire format as ASock : the body length as 4 bytes, most significant byte first.
+const size_t HEADER_LEN = 4;
 const size_t MAX_BODY_LEN = 64 * 1024 * 1024;
 
 inline void WriteHeader(char* dest, size_t body_len) {
-    memset(dest, 0x00, HEADER_LEN);
-    snprintf(dest, HEADER_LEN, "%u", (unsigned int)body_len);
+    for (size_t i = 0; i < HEADER_LEN; i++) {
+        dest[i] = (char)((body_len >> (8 * (HEADER_LEN - 1 - i))) & 0xFF);
+    }
 }
 
 // returns false if the header is broken
 inline bool ParseHeader(const char* src, size_t& body_len) {
-    size_t value = 0;
-    size_t i = 0;
-    for (; i < HEADER_LEN && src[i] != '\0'; i++) {
-        if (src[i] < '0' || src[i] > '9') {
-            return false;
-        }
-        value = value * 10 + (size_t)(src[i] - '0');
+    body_len = 0;
+    for (size_t i = 0; i < HEADER_LEN; i++) {
+        body_len = (body_len << 8) | (unsigned char)src[i];
     }
-    body_len = value;
-    return i > 0 && value <= MAX_BODY_LEN;
+    return body_len <= MAX_BODY_LEN;
 }
 
 //-----------------------------------------------------------------------------

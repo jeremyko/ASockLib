@@ -1,6 +1,6 @@
 // Echo server made with standalone Asio.
 // It does the same work as echo_asock : reads as much as fits in the buffer,
-// splits it into messages by the 10 byte header, and answers every message
+// splits it into messages by the 4 byte header, and answers every message
 // with its own send.
 // --batch 1 : answers all messages in the buffer with one send.
 #include "bench_common.hpp"
