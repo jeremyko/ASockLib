@@ -32,6 +32,13 @@ if(JEREMYKO_ASOCK_BUILD_SAMPLES)
   add_subdirectory(sample)
 endif()
 
+# ------------------------------------------------------------------- benchmark
+# off by default : needs Asio, see bench/README.md
+option(JEREMYKO_ASOCK_BUILD_BENCH "Build benchmarks" OFF)
+if(JEREMYKO_ASOCK_BUILD_BENCH)
+  add_subdirectory(bench)
+endif()
+
 # --------------------------------------------------------------------- install
 target_include_directories(
     ${PROJECT_NAME} INTERFACE

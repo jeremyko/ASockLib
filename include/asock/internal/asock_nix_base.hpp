@@ -31,10 +31,12 @@ SOFTWARE.
 #include <cstdlib>
 #include <string>
 #include <functional>
+#include <memory>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <poll.h>
 #include <cstdio>
 #include <unordered_map>
@@ -106,20 +108,136 @@ public :
             err_msg_ = "send error [not connected]";
             return false;
         }
-        size_t total_sent = 0;
         size_t total_len = len + HEADER_SIZE;
 
         ST_HEADER header;
-        memset(&header, 0x00, sizeof(header)); // do not send uninitialized bytes
-        snprintf(header.msg_len, sizeof(header.msg_len),"%u", (unsigned int)len );
+        BuildHeader(&header, len);
 
+        bool is_batched = false;
+        if(!AddToSendBatch(ctx_ptr, header, data_ptr, len, &is_batched)) {
+            return false;
+        }
+        if(is_batched) {
+            return true;
+        }
+        const size_t sent_len = TrySendNow(ctx_ptr, header, data_ptr, len);
+        if(sent_len == total_len) {
+            return true;
+        }
+        // The socket buffer is full, UDP, or an error : SendBuffer handles it.
+        // header 를 앞에 추가한다. 
+        char* data_buffer = new char[total_len];
+        memcpy(data_buffer, (char*)&header, HEADER_SIZE);
+        if(len > 0) {
+            memcpy(data_buffer+HEADER_SIZE, data_ptr, len);
+        }
+        bool is_ok = SendBuffer(ctx_ptr, data_buffer + sent_len, total_len - sent_len);
+        delete [] data_buffer;
+        return is_ok;
+    }
+
+    //-------------------------------------------------------------------------
+    bool SetBufferCapacity(size_t max_data_len) {
+        if(max_data_len<=0) {
+            err_msg_ = " length is invalid";
+            return false;
+        }
+        // The buffer must be able to hold at least one header.
+        max_data_len_ = max_data_len < HEADER_SIZE ? HEADER_SIZE : max_data_len;
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // Upper limit of the user data length of one packet, for send and receive.
+    // A peer announcing a larger packet is disconnected.
+    // Call this before running the server / connecting the client.
+    bool SetMaxPacketLen(size_t max_packet_len) {
+        if(max_packet_len == 0 || max_packet_len > MAX_PROTOCOL_DATA_LEN) {
+            err_msg_ = "max packet length is invalid";
+            return false;
+        }
+        max_packet_len_ = max_packet_len;
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // Collects the packets sent within the receive callback, and sends them at once.
+    // TCP, IPC only. Off by default.
+    // Turn it on only if all of these are true :
+    //  - you answer within the receive callback, on the same connection
+    //  - the peer sends many small packets without waiting for each answer
+    //    (so one recv can return several packets at once),
+    //    or you send several small packets within one callback
+    //  - the callback is short, and does not wait for anything (especially the peer)
+    // The collected packets are sent as soon as your callback has returned for every
+    // packet that arrived together (in one recv). ASock does not wait for more packets
+    // to arrive, and it does not wait until 64KB are collected.
+    // They are sent before that if the next packet would make the collected data larger
+    // than 64KB (MAX_SEND_BATCH_LEN, including the headers).
+    // A packet larger than 64KB is not collected, it is sent immediately.
+    // Packets sent by other threads or outside of the callback are sent immediately.
+    // The order of the packets does not change.
+    // SendData() returns true for a collected packet. If sending fails later, the
+    // connection is closed and the disconnected callback is invoked.
+    // Call this before running the server / connecting the client.
+    void SetSendBatching(bool is_use) {
+        is_send_batching_ = is_use;
+    }
+
+    //-----------------------------------------------------
+    std::string GetLastErrMsg(){
+        return err_msg_;
+    }
+
+    //-------------------------------------------------------------------------
+    bool SetCbOnRecvedCompletePacket(std::function<bool(Context*,const char* const,size_t)> cb ) {
+        //for composition usage
+        if(cb != nullptr) {
+            cb_on_recved_complete_packet_ = cb;
+        } else {
+
+            return false;
+        }
+        return true;
+    }
+
+private:
+    //size_t            max_event_  {0};
+    std::queue<Context*> queue_ctx_cache_;
+    std::mutex           ctx_cache_lock_ ;
+    std::function<bool(Context*,const char* const,size_t)> cb_on_recved_complete_packet_{nullptr};
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. TCP, IPC only.
+    // Sends the header and the data without copying them into one buffer.
+    // returns the number of bytes sent. The caller must send the rest.
+    size_t TrySendNow(Context* ctx_ptr, ST_HEADER& header, const char* data_ptr, size_t len) {
+        if(ctx_ptr->is_sent_pending || // keep the order
+           sock_usage_ == SOCK_USAGE_UDP_SERVER || sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+            return 0;
+        }
+        struct iovec parts[2];
+        parts[0].iov_base = header.msg_len;
+        parts[0].iov_len  = HEADER_SIZE;
+        parts[1].iov_base = const_cast<char*>(data_ptr); // it is not modified
+        parts[1].iov_len  = len;
+        struct msghdr msg;
+        memset(&msg, 0x00, sizeof(msg));
+        msg.msg_iov    = parts;
+        msg.msg_iovlen = (len > 0) ? 2 : 1;
+        const ssize_t sent_len = sendmsg(ctx_ptr->socket, &msg, SEND_FLAGS);
+        return (sent_len > 0) ? (size_t)sent_len : 0;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. Sends now, or later if the socket buffer is full.
+    bool SendBuffer(Context* ctx_ptr, const char* data_buffer, size_t total_len) {
         //if sent is pending, just push to queue. 
         if(ctx_ptr->is_sent_pending){  
             PENDING_SENT pending_sent;
             pending_sent.pending_sent_data = new char[total_len];
             pending_sent.pending_sent_len  = total_len;
-            memcpy(pending_sent.pending_sent_data, (char*)&header, HEADER_SIZE);
-            memcpy(pending_sent.pending_sent_data+HEADER_SIZE, data_ptr, len);
+            memcpy(pending_sent.pending_sent_data, data_buffer, total_len);
             if(sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
                 //udp(server) 인 경우엔, 데이터와 client remote addr 정보를 함께 queue에 저장
                 memcpy( &pending_sent.udp_remote_addr, 
@@ -139,12 +257,8 @@ public :
             }
             return true;
         }
-        // header 를 앞에 추가한다. 
-        char* data_buffer = new char[total_len];
-        char* data_position_ptr = data_buffer;
-        memcpy(data_position_ptr,(char*)&header, HEADER_SIZE);
-        memcpy(data_position_ptr+HEADER_SIZE, data_ptr, len);
-
+        size_t total_sent = 0;
+        const char* data_position_ptr = data_buffer;
         while( total_sent < total_len) {
             ssize_t sent_len =0;
             size_t remained_len = total_len-total_sent;
@@ -186,71 +300,106 @@ public :
 #endif
                         delete [] pending_sent.pending_sent_data;
                         ctx_ptr->pending_send_deque.pop_back();
-                        delete [] data_buffer;
                         return false;
                     }
                     ctx_ptr->is_sent_pending = true;
-                    delete [] data_buffer;
                     return true;
                 } else if ( errno != EINTR ) {
                     // err_msg_ need lock for multithread
                     err_msg_ = "send error [" + std::string(strerror(errno)) + "]";
                     ELOG(err_msg_);
-                    delete [] data_buffer;
                     return false;
                 }
             }
         }//while
-        delete [] data_buffer;
         return true;
     } 
 
     //-------------------------------------------------------------------------
-    bool SetBufferCapacity(size_t max_data_len) {
-        if(max_data_len<=0) {
-            err_msg_ = " length is invalid";
+    // ctx_lock must be held
+    bool SendBatch(Context* ctx_ptr, const char* data, size_t len) {
+        if(ctx_ptr->socket < 0) {
             return false;
         }
-        // The buffer must be able to hold at least one header.
-        max_data_len_ = max_data_len < HEADER_SIZE ? HEADER_SIZE : max_data_len;
+        if(!SendBuffer(ctx_ptr, data, len)) {
+            // The user was already told that these packets are sent : close the
+            // connection. It is detected by the next recv.
+            shutdown(ctx_ptr->socket, SHUT_RDWR);
+            return false;
+        }
         return true;
     }
 
     //-------------------------------------------------------------------------
-    // Upper limit of the user data length of one packet, for send and receive.
-    // A peer announcing a larger packet is disconnected.
-    // Call this before running the server / connecting the client.
-    bool SetMaxPacketLen(size_t max_packet_len) {
-        if(max_packet_len == 0 || max_packet_len > MAX_PROTOCOL_DATA_LEN) {
-            err_msg_ = "max packet length is invalid";
-            return false;
+    // Collects the packets that are sent while this object exists.
+    class SendBatchScope {
+    public :
+        SendBatchScope(ASockNixBase* owner, Context* ctx_ptr)
+            : owner_(owner), ctx_ptr_(owner->is_send_batching_ ? ctx_ptr : nullptr) {
+            if (ctx_ptr_ != nullptr) {
+                std::lock_guard<std::mutex> lock(ctx_ptr_->ctx_lock);
+                GetSendBatchBuffer().clear();
+                ctx_ptr_->send_batch = &GetSendBatchBuffer();
+                ctx_ptr_->send_batch_thread_id = std::this_thread::get_id();
+            }
         }
-        max_packet_len_ = max_packet_len;
-        return true;
-    }
+        ~SendBatchScope() {
+            if (ctx_ptr_ != nullptr) {
+                std::lock_guard<std::mutex> lock(ctx_ptr_->ctx_lock);
+                owner_->FlushSendBatch(ctx_ptr_);
+                ctx_ptr_->send_batch = nullptr;
+            }
+        }
+        SendBatchScope(const SendBatchScope&) = delete;
+        SendBatchScope& operator=(const SendBatchScope&) = delete;
+    private :
+        ASockNixBase* owner_;
+        Context* ctx_ptr_;
+    };
 
-    //-----------------------------------------------------
-    std::string GetLastErrMsg(){
-        return err_msg_;
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    // is_batched : true if there is nothing more to do for this packet
+    // returns false if the connection is broken
+    bool AddToSendBatch(Context* ctx_ptr, const ST_HEADER& header,
+                        const char* data_ptr, size_t len, bool* is_batched) {
+        *is_batched = false;
+        std::vector<char>* batch = ctx_ptr->send_batch;
+        if (batch == nullptr) {
+            return true;
+        }
+        const size_t total_len = HEADER_SIZE + len;
+        const bool is_batch_thread =
+            ctx_ptr->send_batch_thread_id == std::this_thread::get_id();
+        if (!is_batch_thread || batch->size() + total_len > MAX_SEND_BATCH_LEN) {
+            // The collected packets must be sent before this one.
+            if (!FlushSendBatch(ctx_ptr)) {
+                return false;
+            }
+        }
+        if (!is_batch_thread || total_len > MAX_SEND_BATCH_LEN) {
+            return true; // send it directly
+        }
+        batch->insert(batch->end(), header.msg_len, header.msg_len + HEADER_SIZE);
+        if (len > 0) {
+            batch->insert(batch->end(), data_ptr, data_ptr + len);
+        }
+        *is_batched = true;
+        return true;
     }
 
     //-------------------------------------------------------------------------
-    bool SetCbOnRecvedCompletePacket(std::function<bool(Context*,const char* const,size_t)> cb ) {
-        //for composition usage
-        if(cb != nullptr) {
-            cb_on_recved_complete_packet_ = cb;
-        } else {
-
-            return false;
+    // ctx_lock must be held
+    // returns false if the connection is broken
+    bool FlushSendBatch(Context* ctx_ptr) {
+        std::vector<char>* batch = ctx_ptr->send_batch;
+        if (batch == nullptr || batch->empty()) {
+            return true;
         }
-        return true;
+        const bool is_ok = SendBatch(ctx_ptr, batch->data(), batch->size());
+        batch->clear();
+        return is_ok;
     }
-
-private:
-    //size_t            max_event_  {0};
-    std::queue<Context*> queue_ctx_cache_;
-    std::mutex           ctx_cache_lock_ ;
-    std::function<bool(Context*,const char* const,size_t)> cb_on_recved_complete_packet_{nullptr};
 
     //-------------------------------------------------------------------------
     // Header : 1~9 decimal digits followed by '\0'. It comes from the network,
@@ -326,6 +475,7 @@ protected :
     ENUM_SOCK_USAGE sock_usage_ {asock::SOCK_USAGE_UNKNOWN};
     size_t  max_data_len_ {0};
     size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN};
+    bool    is_send_batching_ {false};
     LastErrMsg  err_msg_ ;
     int         connect_timeout_secs_ {10};
     std::atomic<bool> is_server_running_  {false};
@@ -504,6 +654,11 @@ protected :
         //     " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace() <<
         //     " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
 
+        if(ctx_ptr->recv_buffer.GetCumulatedLen() == 0) {
+            // Start at the front again : otherwise only the space up to the end of
+            // the buffer is used, and one more recv is necessary.
+            ctx_ptr->recv_buffer.ReSet();
+        }
         size_t free_linear_len = ctx_ptr->recv_buffer.GetLinearFreeSpace();
         if(free_linear_len == 0) {
             err_msg_ = "no linear free space left";
@@ -518,6 +673,7 @@ protected :
             //    << " / actual recved :" << recved_len );
 
             ctx_ptr->recv_buffer.IncreaseData(recved_len);
+            SendBatchScope send_batch_scope(this, ctx_ptr);
             while(ctx_ptr->recv_buffer.GetCumulatedLen()) {
                 //invoke user specific implementation
                 if(!ctx_ptr->is_packet_len_calculated ) {
@@ -540,18 +696,28 @@ protected :
                     return true; //need to recv more
                 } else {
                     //got complete packet 
-                    char* complete_packet_data = new (std::nothrow) char [ctx_ptr->complete_packet_len] ;
-                    if(complete_packet_data == NULL) {
-                        err_msg_ = "memory alloc failed!";
-                        return false;
-                    }
-                    if(cumbuffer::OP_RSLT_OK!= ctx_ptr->recv_buffer.GetData(
-                        ctx_ptr->complete_packet_len, complete_packet_data )) {
-                        //error !
-                        err_msg_ = ctx_ptr->recv_buffer.GetErrMsg();
-                        ctx_ptr->is_packet_len_calculated = false;
-                        delete[] complete_packet_data;
-                        return false;
+                    // Usually the user gets the data in the receive buffer directly.
+                    // Nothing is received into it until the callback returns.
+                    std::unique_ptr<char[]> copied_packet;
+                    const char* complete_packet_data =
+                        ctx_ptr->recv_buffer.GetContiguousData(ctx_ptr->complete_packet_len);
+                    if(complete_packet_data != nullptr) {
+                        ctx_ptr->recv_buffer.ConsumeData(ctx_ptr->complete_packet_len);
+                    } else {
+                        // It wraps around the end of the buffer : copy it.
+                        copied_packet.reset(new (std::nothrow) char [ctx_ptr->complete_packet_len]);
+                        if(copied_packet == nullptr) {
+                            err_msg_ = "memory alloc failed!";
+                            return false;
+                        }
+                        if(cumbuffer::OP_RSLT_OK!= ctx_ptr->recv_buffer.GetData(
+                            ctx_ptr->complete_packet_len, copied_packet.get() )) {
+                            //error !
+                            err_msg_ = ctx_ptr->recv_buffer.GetErrMsg();
+                            ctx_ptr->is_packet_len_calculated = false;
+                            return false;
+                        }
+                        complete_packet_data = copied_packet.get();
                     }
 
                     if(cb_on_recved_complete_packet_!=nullptr) {
@@ -572,7 +738,6 @@ protected :
                     //    << " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
 
                     ctx_ptr->is_packet_len_calculated = false;
-                    delete[] complete_packet_data;
                     if(!ctx_ptr->is_connected) {
                         return true; // Disconnect() was called in the callback
                     }

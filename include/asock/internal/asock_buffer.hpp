@@ -244,6 +244,18 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Unread data without copying it. nullptr if less than len bytes are stored, or
+    // if they are not contiguous (they wrap around the end) : use GetData() then.
+    // Valid until data is appended or the buffer is changed otherwise.
+    // ConsumeData() does not invalidate it.
+    const char* GetContiguousData(size_t len) const {
+        if (!IsInitialized() || cumulated_len_ == 0 || len > cumulated_len_) {
+            return nullptr;
+        }
+        const size_t read = (cur_read_ == buffer_len_) ? 0 : static_cast<size_t>(cur_read_);
+        return (len <= buffer_len_ - read) ? storage_.data() + read : nullptr;
+    }
+    //-------------------------------------------------------------------------
     //for direct buffer write
     uint64_t GetLinearFreeSpace() const {
         if (cumulated_len_ == buffer_len_) {

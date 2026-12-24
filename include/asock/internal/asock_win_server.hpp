@@ -58,29 +58,31 @@ public :
             err_msg_ = "send error [not connected]";
             return false;
         }
-        //ex)multi thread 가 동일한 소켓에 대해 각각 보내는 경우...
-        //buffer 가 각각 필요함(전송 여부 비동기 통지, 중첩)
-        PER_IO_DATA* per_send_io_data = PopPerIoDataFromCache();
-        if (per_send_io_data == nullptr) {
-            ELOG("mem alloc failed");
+        ST_HEADER header;
+        BuildHeader(&header, len);
+        bool is_batched = false;
+        if (!AddToSendBatch(ctx_ptr, header, data_ptr, len, &is_batched)) {
             return false;
         }
-
-        ST_HEADER header;
-        memset(&header, 0x00, sizeof(header)); // do not send uninitialized bytes
-        snprintf(header.msg_len, sizeof(header.msg_len), "%u", (unsigned int)len);
+        if (is_batched) {
+            return true;
+        }
         size_t total_len = len + HEADER_SIZE;
+        size_t sent_len = 0;
+        if (IsSendNowPossible(ctx_ptr)) {
+            sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len);
+            if (sent_len == total_len) {
+                return true;
+            }
+        }
+        // The rest (usually nothing was sent) is sent asynchronously.
+        // This also reports the error if the connection is broken.
         char* send_buffer = new char[total_len]; //XXX alloc
         memcpy(send_buffer,(char*)&header, HEADER_SIZE);
         if (len > 0) {
             memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
         }
-        per_send_io_data->send_buffer = send_buffer;
-        per_send_io_data->wsabuf.buf = send_buffer ;
-        per_send_io_data->wsabuf.len = (ULONG)total_len;
-        per_send_io_data->total_send_len = total_len;
-        per_send_io_data->sent_len = 0;
-        return IssueSend(ctx_ptr, per_send_io_data);
+        return SendBuffer(ctx_ptr, send_buffer, total_len, sent_len);
     }
     //-------------------------------------------------------------------------
     bool IsServerRunning(){
@@ -429,6 +431,57 @@ private :
         }
     }
     //-------------------------------------------------------------------------
+    // ctx_lock must be held.
+    // Former sends that are not completed yet must be sent first : keep the order.
+    bool IsSendNowPossible(Context* ctx_ptr) const {
+        return sock_usage_ != SOCK_USAGE_UDP_SERVER && ctx_ptr->send_ref_cnt == 0;
+    }
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. send_buffer is released when it was sent.
+    // The first already_sent bytes of send_buffer are skipped.
+    bool SendBuffer(Context* ctx_ptr, char* send_buffer, size_t total_len,
+                    size_t already_sent = 0) {
+        //ex)multi thread 가 동일한 소켓에 대해 각각 보내는 경우...
+        //buffer 가 각각 필요함(전송 여부 비동기 통지, 중첩)
+        PER_IO_DATA* per_send_io_data = PopPerIoDataFromCache();
+        if (per_send_io_data == nullptr) {
+            ELOG("mem alloc failed");
+            delete [] send_buffer;
+            return false;
+        }
+        per_send_io_data->send_buffer = send_buffer;
+        per_send_io_data->wsabuf.buf = send_buffer + already_sent;
+        per_send_io_data->wsabuf.len = (ULONG)(total_len - already_sent);
+        per_send_io_data->total_send_len = total_len - already_sent;
+        per_send_io_data->sent_len = 0;
+        return IssueSend(ctx_ptr, per_send_io_data);
+    }
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    bool SendBatch(Context* ctx_ptr, const char* data, size_t len) override {
+        if (!ctx_ptr->is_connected || ctx_ptr->socket == INVALID_SOCKET) {
+            return false;
+        }
+        if (IsSendNowPossible(ctx_ptr)) {
+            const int sent_len = send(ctx_ptr->socket, data, (int)len, 0);
+            if (sent_len > 0) {
+                data += sent_len;
+                len -= (size_t)sent_len;
+            }
+            if (len == 0) {
+                return true;
+            }
+        }
+        char* send_buffer = new char[len];
+        memcpy(send_buffer, data, len);
+        if (!SendBuffer(ctx_ptr, send_buffer, len)) {
+            // The user was already told that these packets are sent.
+            shutdown(ctx_ptr->socket, SD_BOTH);
+            return false;
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
     // ctx_lock must be held
     bool IssueSend(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
         SecureZeroMemory((PVOID)&per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
@@ -509,6 +562,11 @@ private :
         while (true) {
             if (!ctx->is_connected || ctx->socket == INVALID_SOCKET) {
                 return false;
+            }
+            if (ctx->GetBuffer()->GetCumulatedLen() == 0) {
+                // Start at the front again : otherwise only the space up to the end of
+                // the buffer is used, and one more recv is necessary.
+                ctx->GetBuffer()->ReSet();
             }
             size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
             DBG_LOG("want to recv len = " << free_linear_len);

@@ -28,6 +28,8 @@ SOFTWARE.
 #include <deque>
 #include <mutex>
 #include <string.h>
+#include <thread>
+#include <vector>
 
 //-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__
@@ -91,6 +93,21 @@ typedef struct _ST_HEADER_ {
 } ST_HEADER ;
 #define HEADER_SIZE sizeof(ST_HEADER)
 
+// Decimal digits, the rest is filled with '\0'.
+// Same as snprintf("%u"), but much faster : this is done for every packet.
+// len must not exceed MAX_PROTOCOL_DATA_LEN (9 digits).
+inline void BuildHeader(ST_HEADER* header, size_t len) {
+    memset(header, 0x00, sizeof(*header)); // do not send uninitialized bytes
+    size_t digits = 1;
+    for (size_t rest = len / 10; rest > 0; rest /= 10) {
+        digits++;
+    }
+    for (size_t i = digits; i > 0; i--) {
+        header->msg_len[i - 1] = (char)('0' + len % 10);
+        len /= 10;
+    }
+}
+
 const size_t  DEFAULT_BUFFER_SIZE = HEADER_SIZE + 1400 ;
 
 typedef struct _PENDING_SENT_ {
@@ -98,6 +115,16 @@ typedef struct _PENDING_SENT_ {
     size_t      pending_sent_len  ;
     SOCKADDR_IN udp_remote_addr   ; //for udp pending sent 
 } PENDING_SENT ;
+
+// See SetSendBatching(). Collected packets are sent when they exceed this size.
+const size_t MAX_SEND_BATCH_LEN = 64 * 1024;
+
+// A thread handles the received data of one connection at a time,
+// so one buffer per thread is enough.
+inline std::vector<char>& GetSendBatchBuffer() {
+    static thread_local std::vector<char> buffer;
+    return buffer;
+}
 
 //-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__ 
@@ -117,6 +144,9 @@ typedef struct _Context_ {
     bool            is_sent_pending {false}; 
     std::atomic<bool> is_connected {false}; // read by user threads
     SOCKADDR_IN     udp_remote_addr {}; //for udp
+    // not null while the received data is being handled with SetSendBatching(true)
+    std::vector<char>* send_batch {nullptr};
+    std::thread::id    send_batch_thread_id;
 } Context ;
 #endif //__APPLE__ , __linux__
 
@@ -160,6 +190,9 @@ typedef struct _Context_ {
     SOCKLEN_T    udp_remote_addr_len {sizeof(SOCKADDR_IN)}; //must be valid until WSARecvFrom completes
     std::deque<PENDING_SENT> pending_send_deque ; //client¸¸ »ç¿ë
     bool         is_sent_pending {false}; 
+    // not null while the received data is being handled with SetSendBatching(true)
+    std::vector<char>* send_batch {nullptr};
+    std::thread::id    send_batch_thread_id;
 } Context ;
 
 #endif //WIN32

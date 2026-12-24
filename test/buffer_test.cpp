@@ -1612,3 +1612,30 @@ TEST(Regression, AutoGrowAppendWithOverflowingLengthLeavesBufferUnchanged) {
     EXPECT_EQ(buffer.GetCapacity(), 8u);
     ExpectBufferEquals(buffer, std::deque<char>(input, input + 4));
 }
+
+//-----------------------------------------------------------------------------
+TEST(ContiguousData, NullIfNotContiguousOrTooShort) {
+    CumBuffer buffer;
+    EXPECT_EQ(buffer.GetContiguousData(1), nullptr); // not initialized
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetContiguousData(1), nullptr); // no data
+    char first[] = "abcdefgh";
+    ASSERT_EQ(buffer.Append(8, first), cumbuffer::OP_RSLT_OK);
+    const char* const storage_begin = buffer.GetContiguousData(8);
+    ASSERT_NE(storage_begin, nullptr);
+    EXPECT_EQ(std::string(storage_begin, 8), "abcdefgh");
+    EXPECT_EQ(buffer.GetContiguousData(9), nullptr); // only 8 bytes are stored
+    ASSERT_EQ(buffer.ConsumeData(6), cumbuffer::OP_RSLT_OK);
+    char second[] = "12345";
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+    // |0123456789|
+    // ------------
+    // |345   gh12|
+    ASSERT_NE(buffer.GetContiguousData(4), nullptr);
+    EXPECT_EQ(std::string(buffer.GetContiguousData(4), 4), "gh12");
+    EXPECT_EQ(buffer.GetContiguousData(5), nullptr); // wraps around
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK);
+    // the read position is at the end : the data starts at the front
+    ASSERT_EQ(buffer.GetContiguousData(3), storage_begin);
+    EXPECT_EQ(std::string(storage_begin, 3), "345");
+}

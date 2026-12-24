@@ -66,6 +66,80 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
   target_link_libraries(yours PRIVATE asock::asock)
   ```
 
+## Send batching (TCP, IPC)
+
+`SetSendBatching(true)` collects the packets you send within the receive callback
+and sends them with one system call. It is off by default.
+
+TCP is a stream, so one `recv` can return several packets at once. Without batching,
+every answer is sent with its own system call. With batching, the answers to all packets
+of one `recv` are sent together. The same applies if you call `SendData()` several times
+within one callback.
+
+**Turn it on only if all of these are true:**
+
+- You answer within the receive callback, on the same connection.
+- The peer sends many small packets without waiting for each answer (so one `recv` can
+  return several packets at once), or you send several small packets within one callback.
+- Your callback is short: no database, file access, sleep or waiting.
+
+**Do not use it if:**
+
+- Your callback sends a packet and then waits, before returning, for the peer to react
+  to it. The packet is not sent until the callback returns, so both sides would wait
+  forever (deadlock).
+- You need `SendData()` to report a broken connection immediately.
+  It returns `true` when the packet was collected, not when it was sent.
+
+**When are the collected packets sent?**
+
+- As soon as your callback has returned for every packet that arrived together (in one
+  `recv`). ASock does not wait for more packets to arrive, and it does not wait until
+  64KB are collected.
+- Before that, if the next packet would make the collected data larger than **64KB**
+  (65,536 bytes, including the 10 byte header of every packet). This limit is fixed.
+- A single packet larger than 64KB is not collected. It is sent immediately, after the
+  packets collected before it. The order of the packets never changes.
+
+It works for servers and clients. On a client, only packets sent within its receive
+callback are collected. It has no effect if there is only one answer to send at a time,
+on packets sent by other threads or to other connections, and on UDP.
+
+```cpp
+asock::ASockTcpServer server;
+server.SetSendBatching(true);                      // before RunTcpServer()
+server.RunTcpServer("127.0.0.1", 9990, 64 * 1024); // room for many packets
+```
+
+The receive buffer (the last argument above, 1,410 bytes by default) must hold several
+packets, otherwise there is nothing to collect. It is not related to the 64KB limit.
+The added delay is at most: packets received at once x duration of your callback.
+
+With 64 byte packets, 100 connections and 32 requests in flight, an echo server was
+2.8x (Linux) and 6.8x (Windows) faster. Measure your own case with [bench](bench/README.md).
+
+## Benchmark
+
+The [bench](bench/README.md) folder compares ASock with [Asio](https://think-async.com/Asio/)
+using TCP echo servers. It is not built by default, and it is not required to use asock.
+That's why `-DJEREMYKO_ASOCK_BUILD_BENCH=ON` is used.
+Asio (`vcpkg install asio`, `apt install libasio-dev` or `brew install asio`) and
+Python 3.7+ are required.
+
+```
+mkdir build
+cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DJEREMYKO_ASOCK_BUILD_BENCH=ON -DJEREMYKO_ASOCK_BUILD_TESTS=OFF -DJEREMYKO_ASOCK_BUILD_SAMPLES=OFF
+cmake --build . --config Release
+
+python ../bench/run_bench.py --bin bench/Release     (Windows)
+python3 ../bench/run_bench.py --bin bench            (Linux, macOS)
+```
+
+If CMake does not find Asio, add `-DASIO_INCLUDE_DIR=<folder of asio.hpp>`. With vcpkg, add
+`-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
+See [bench/README.md](bench/README.md) for the options and how to read the result.
+
 ## Sample code
 The following is a tcp echo example using class inheritance. See the sample folder for all examples. 
 You can find composition usage and udp, domain socket example too.

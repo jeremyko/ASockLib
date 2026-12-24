@@ -8,6 +8,7 @@
 // Some defects crash or hang the process instead of failing an assertion. To run
 // a single test : regressiontest --gtest_filter=*.RestartServer
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -28,7 +29,6 @@
 #include "asock/asock_ipc_server.hpp"
 
 #ifndef _WIN32
-#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
@@ -892,6 +892,310 @@ TEST_F(RegressionTest, NoHandleLeak) {
         run_once();
     }
     EXPECT_LE(CountOpenHandles(), before + 5);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// SetSendBatching()
+////////////////////////////////////////////////////////////////////////////////
+// Receives until the length of expected, or until nothing arrives any more.
+std::string RecvAll(RawSocket& peer, size_t len) {
+    std::string received;
+    std::vector<char> buffer(65536);
+    while (received.length() < len) {
+        const int recved_len = peer.Recv(buffer.data(), static_cast<int>(buffer.size()), 3000);
+        if (recved_len <= 0) {
+            break;
+        }
+        received.append(buffer.data(), recved_len);
+    }
+    return received;
+}
+
+// Two packets arrive together, and the second callback takes long.
+// Without batching the first answer does not wait for it.
+TEST_F(RegressionTest, SendBatchingIsOptional) {
+    for (const bool is_batching : {false, true}) {
+        const int port = FreePort();
+        ASockTcpServer server;
+        server.SetSendBatching(is_batching);
+        server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+            if (std::string(data, len) == "slow") {
+                SleepMs(700);
+            }
+            return server.SendData(ctx_ptr, data, len);
+        });
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        const std::string packets = MakePacket("fast") + MakePacket("slow");
+        std::string received;
+        const long long first_answer_ms = ElapsedMs([&] {
+            peer.Send(packets);
+            received = RecvAll(peer, 1);
+        });
+        if (is_batching) {
+            EXPECT_GE(first_answer_ms, 600);
+        } else {
+            EXPECT_LT(first_answer_ms, 500);
+        }
+        received += RecvAll(peer, packets.length() - received.length());
+        EXPECT_TRUE(received == packets);
+        server.StopServer();
+    }
+}
+
+// Small packets, packets that do not fit in one batch, empty packets.
+// The peer reads late, so that the server must also queue the data.
+TEST_F(RegressionTest, SendBatchingKeepsOrder) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    echo.server.SetSendBatching(true);
+    ASSERT_TRUE(echo.Run(port));
+    std::string packets;
+    for (int i = 0; i < 20000; i++) {
+        const size_t len = i % 500 == 499 ? 65526 + i % 3 : (i * 7919) % 300;
+        packets += MakePacket(std::string(len, static_cast<char>('a' + i % 26)));
+    }
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    std::thread sender([&] { peer.Send(packets); });
+    SleepMs(300);
+    const std::string received = RecvAll(peer, packets.length());
+    peer.Close();
+    sender.join();
+    EXPECT_EQ(received.length(), packets.length());
+    EXPECT_TRUE(received == packets);
+    echo.server.StopServer();
+}
+
+// One callback sends more than one batch can hold, and another thread sends in between.
+TEST_F(RegressionTest, SendBatchingWithOtherThread) {
+    const int port = FreePort();
+    ASockTcpServer server;
+    server.SetSendBatching(true);
+    std::string expected;
+    for (int i = 0; i < 200; i++) {
+        expected += MakePacket(std::string(1000, 'a')) + MakePacket("b") + MakePacket("c");
+    }
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        const std::string data(1000, 'a');
+        for (int i = 0; i < 200; i++) {
+            server.SendData(ctx_ptr, data.data(), data.length());
+            std::thread([&] { server.SendData(ctx_ptr, "b", 1); }).join();
+            server.SendData(ctx_ptr, "c", 1);
+        }
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("start"));
+    const std::string received = RecvAll(peer, expected.length());
+    EXPECT_TRUE(received == expected);
+    server.StopServer();
+}
+
+// The client answers within its callback, and disconnects right after that.
+TEST_F(RegressionTest, SendBatchingClientDisconnects) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    ASockTcpClient client;
+    client.SetSendBatching(true);
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        EXPECT_TRUE(client.SendToServer(data, len));
+        if (std::string(data, len) == "last") {
+            client.Disconnect();
+        }
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    const std::string packets = MakePacket("first") + MakePacket("last");
+    peer.Send(packets);
+    EXPECT_TRUE(RecvAll(peer, packets.length()) == packets);
+    EXPECT_TRUE(peer.IsClosedByPeer(2000));
+    // Outside of the callback nothing is collected.
+    EXPECT_FALSE(client.IsConnected());
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket next_peer(listener.Accept());
+    EXPECT_TRUE(client.SendToServer("now", 3));
+    EXPECT_TRUE(RecvAll(next_peer, MakePacket("now").length()) == MakePacket("now"));
+    client.Disconnect();
+}
+
+// Connections are closed by the peers while answers are collected.
+TEST_F(RegressionTest, SendBatchingPeerDisappears) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    echo.server.SetSendBatching(true);
+    ASSERT_TRUE(echo.Run(port));
+    std::string packets;
+    for (int i = 0; i < 2000; i++) {
+        packets += MakePacket("hello");
+    }
+    for (int i = 0; i < 100; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send(packets);
+        if (i % 2 == 0) {
+            peer.CloseHard();
+        }
+    }
+    EXPECT_TRUE(WaitFor([&] { return echo.server.GetCountOfClients() == 0; }));
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Sending and receiving without copying
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(RegressionTest, HeaderHasDecimalDigits) {
+    for (size_t len : {0, 1, 9, 10, 99, 100, 1400, 65536, 100000000, 999999999}) {
+        asock::ST_HEADER header;
+        asock::BuildHeader(&header, len);
+        EXPECT_EQ(std::string(header.msg_len, sizeof(header.msg_len)),
+                  MakeHeader(std::to_string(len)));
+    }
+}
+
+// Different content for every packet
+std::string MakePattern(size_t index, size_t len) {
+    std::string data(len, '\0');
+    for (size_t i = 0; i < len; i++) {
+        data[i] = static_cast<char>('a' + (index * 7 + i) % 26);
+    }
+    return data;
+}
+
+// Packets that continue at the front of the receive buffer
+TEST_F(RegressionTest, PacketsWrapAroundTheBuffer) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.server.RunTcpServer(LOCAL_IP, port, 64));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    std::string stream;
+    const size_t packet_cnt = 2000;
+    for (size_t i = 0; i < packet_cnt; i++) {
+        stream += MakePacket(MakePattern(i, i % 41));
+    }
+    std::thread sender([&] { peer.Send(stream); });
+    const std::string received = RecvAll(peer, stream.length());
+    sender.join();
+    EXPECT_TRUE(received == stream);
+    EXPECT_EQ(echo.recv_cnt, packet_cnt);
+    echo.server.StopServer();
+}
+
+// Slower than the sender : its socket buffer is full again and again.
+std::string RecvSlowly(RawSocket& peer, size_t len) {
+    std::string received;
+    while (received.length() < len) {
+        SleepMs(1);
+        const std::string part = RecvAll(peer, std::min<size_t>(len - received.length(), 100000));
+        if (part.empty()) {
+            break;
+        }
+        received += part;
+    }
+    return received;
+}
+
+// The first packets fill the socket buffer. The last ones are sent while the peer
+// makes room in it.
+void PauseBeforeLastPackets(size_t index) {
+    if (index >= 250) {
+        SleepMs(2);
+    }
+}
+
+// The peer receives slowly while packets are still being sent : some are sent
+// partially, the rest later. The following packets must not overtake them.
+TEST_F(RegressionTest, ServerKeepsOrderIfPeerIsSlow) {
+    const int port = FreePort();
+    std::string expected;
+    std::vector<std::string> packets;
+    for (size_t i = 0; i < 300; i++) {
+        packets.push_back(MakePattern(i, (i % 3 == 0) ? 100000 : i));
+        expected += MakePacket(packets.back());
+    }
+    std::atomic<int> failed_cnt{0};
+    std::atomic<bool> is_done{false};
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        for (size_t i = 0; i < packets.size(); i++) {
+            PauseBeforeLastPackets(i);
+            if (!server.SendData(ctx_ptr, packets[i].data(), packets[i].length())) {
+                failed_cnt++;
+            }
+        }
+        is_done = true;
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("go"));
+    SleepMs(20);
+    EXPECT_TRUE(RecvSlowly(peer, expected.length()) == expected);
+    EXPECT_TRUE(WaitFor([&] { return is_done.load(); }));
+    EXPECT_EQ(failed_cnt, 0);
+    server.StopServer();
+}
+
+TEST_F(RegressionTest, ClientKeepsOrderIfPeerIsSlow) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    ASockTcpClient client;
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    std::string expected;
+    std::vector<std::string> packets;
+    for (size_t i = 0; i < 300; i++) {
+        packets.push_back(MakePattern(i, (i % 3 == 0) ? 100000 : i));
+        expected += MakePacket(packets.back());
+    }
+    std::string received;
+    std::thread receiver([&] {
+        SleepMs(20);
+        received = RecvSlowly(peer, expected.length());
+    });
+    for (size_t i = 0; i < packets.size(); i++) {
+        PauseBeforeLastPackets(i);
+        EXPECT_TRUE(client.SendToServer(packets[i].data(), packets[i].length()));
+    }
+    receiver.join();
+    EXPECT_TRUE(received == expected);
+    client.Disconnect();
+}
+
+// The data of the callback stays valid until the callback returns.
+TEST_F(RegressionTest, DataIsValidAfterDisconnectInCallback) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    const std::string expected = MakePattern(1, 1000);
+    std::atomic<int> recv_cnt{0};
+    std::atomic<bool> is_same{false};
+    ASockTcpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        client.Disconnect();
+        SleepMs(100); // more data arrives meanwhile
+        is_same = (std::string(data, len) == expected);
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Send(MakePacket(expected));
+    SleepMs(50);
+    peer.Send(MakePacket(MakePattern(2, 1000)));
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 1; }));
+    EXPECT_TRUE(is_same);
+    client.Disconnect();
+    EXPECT_EQ(recv_cnt, 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

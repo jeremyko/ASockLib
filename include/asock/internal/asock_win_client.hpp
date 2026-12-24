@@ -52,49 +52,32 @@ public :
             err_msg_ = "not connected";
             return false;
         }
-        size_t total_len = len + HEADER_SIZE;
         ST_HEADER header;
-        memset(&header, 0x00, sizeof(header)); // do not send uninitialized bytes
-        snprintf(header.msg_len, sizeof(header.msg_len), "%u", (unsigned int)len);
-
+        BuildHeader(&header, len);
+        bool is_batched = false;
+        if (!AddToSendBatch(&client_ctx_, header, data, len, &is_batched)) {
+            return false;
+        }
+        if (is_batched) {
+            return true;
+        }
+        size_t total_len = len + HEADER_SIZE;
+        size_t sent_len = 0;
+        if (sock_usage_ != SOCK_USAGE_UDP_CLIENT && !client_ctx_.is_sent_pending) {
+            sent_len = TrySendNow(client_ctx_.socket, header, data, len);
+            if (sent_len == total_len) {
+                return true;
+            }
+        }
+        // The socket buffer is full, UDP, or an error : SendBuffer handles it.
         char* data_buffer = new char[total_len];
         memcpy(data_buffer, (char*)&header, HEADER_SIZE);
         if (len > 0) {
             memcpy(data_buffer + HEADER_SIZE, data, len);
         }
-        size_t total_sent = 0;
-        //if sent is pending, just push to queue. 
-        while( !client_ctx_.is_sent_pending && total_sent < total_len ) {
-            //UDP : all or nothing. no partial sent
-            int sent_len = SendRaw(data_buffer + total_sent, total_len - total_sent);
-            if(sent_len != SOCKET_ERROR) {
-                total_sent += sent_len ;
-                continue;
-            }
-            int last_err = WSAGetLastError();
-            if (WSAEWOULDBLOCK == last_err) {
-                client_ctx_.is_sent_pending = true; //send later
-                break;
-            }
-            BuildErrMsgString(last_err);
-            delete[] data_buffer;
-            if (sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
-                // The client thread detects this, closes the socket
-                // and invokes the disconnected callback.
-                shutdown(client_ctx_.socket, SD_BOTH);
-            }
-            return false;
-        }//while
-        if (total_sent < total_len) {
-            PENDING_SENT pending_sent;
-            pending_sent.pending_sent_len = total_len - total_sent;
-            pending_sent.pending_sent_data = new char [pending_sent.pending_sent_len];
-            memcpy(pending_sent.pending_sent_data, data_buffer + total_sent,
-                   pending_sent.pending_sent_len);
-            client_ctx_.pending_send_deque.push_back(pending_sent);
-        }
+        bool is_ok = SendBuffer(data_buffer + sent_len, total_len - sent_len);
         delete[] data_buffer;
-        return true;
+        return is_ok;
     }
     //-------------------------------------------------------------------------
     bool SetCbOnDisconnectedFromServer(std::function<void()> cb) {
@@ -174,6 +157,49 @@ protected :
                           (SOCKADDR*)&udp_server_addr_, sizeof(udp_server_addr_));
         }
         return send(client_ctx_.socket, data, (int)len, 0);
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. Sends now, or later if the socket buffer is full.
+    bool SendBuffer(const char* data_buffer, size_t total_len) {
+        size_t total_sent = 0;
+        //if sent is pending, just push to queue. 
+        while( !client_ctx_.is_sent_pending && total_sent < total_len ) {
+            //UDP : all or nothing. no partial sent
+            int sent_len = SendRaw(data_buffer + total_sent, total_len - total_sent);
+            if(sent_len != SOCKET_ERROR) {
+                total_sent += sent_len ;
+                continue;
+            }
+            int last_err = WSAGetLastError();
+            if (WSAEWOULDBLOCK == last_err) {
+                client_ctx_.is_sent_pending = true; //send later
+                break;
+            }
+            BuildErrMsgString(last_err);
+            if (sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
+                // The client thread detects this, closes the socket
+                // and invokes the disconnected callback.
+                shutdown(client_ctx_.socket, SD_BOTH);
+            }
+            return false;
+        }//while
+        if (total_sent < total_len) {
+            PENDING_SENT pending_sent;
+            pending_sent.pending_sent_len = total_len - total_sent;
+            pending_sent.pending_sent_data = new char [pending_sent.pending_sent_len];
+            memcpy(pending_sent.pending_sent_data, data_buffer + total_sent,
+                   pending_sent.pending_sent_len);
+            client_ctx_.pending_send_deque.push_back(pending_sent);
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    // is_connected_ is not checked : Disconnect() may have been called after sending.
+    bool SendBatch(Context* /*ctx_ptr*/, const char* data, size_t len) override {
+        return client_ctx_.socket != INVALID_SOCKET && SendBuffer(data, len);
     }
 
     //-------------------------------------------------------------------------
@@ -371,6 +397,11 @@ protected :
     // returns false if the connection is closed or broken
     bool RecvFromServer() {
         CumBuffer* buffer = client_ctx_.GetBuffer();
+        if (buffer->GetCumulatedLen() == 0) {
+            // Start at the front again : otherwise only the space up to the end of
+            // the buffer is used, and one more recv is necessary.
+            buffer->ReSet();
+        }
         size_t want_recv_len = buffer->GetLinearFreeSpace();
         if (want_recv_len == 0) {
             err_msg_ = "no linear free space left ";
