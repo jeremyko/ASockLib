@@ -1,0 +1,1 @@
+- commit 메시지에 "Co-Authored-By: Claude..." 넣지 말것.
