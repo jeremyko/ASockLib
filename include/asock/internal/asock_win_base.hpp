@@ -397,6 +397,9 @@ protected :
     //-------------------------------------------------------------------------
     // returns false if this connection must be closed
     bool RecvData(size_t /*worker_id*/, Context* ctx_ptr, DWORD bytes_transferred) {
+        if (ctx_ptr->is_disconnect_requested) {
+            return false; // DisconnectById() was called
+        }
         //DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
 		//  " / capacity : " << ctx_ptr->GetBuffer()->GetCapacity() <<
 		//  " / total free : " << ctx_ptr->GetBuffer()->GetTotalFreeSpace() <<
@@ -462,6 +465,9 @@ protected :
                                          ctx_ptr->per_recv_io_ctx->complete_recv_len-HEADER_SIZE);
                 }
                 ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
+                if (ctx_ptr->is_disconnect_requested) {
+                    return false; // DisconnectById() was called
+                }
                 if (!ctx_ptr->is_connected) {
                     return true; // Disconnect() was called in the callback
                 }

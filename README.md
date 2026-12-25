@@ -135,6 +135,34 @@ if (!server.GetPendingSendSizeById(id, &waiting)) {
 - Do not wait within a callback until everything is sent. On Linux and macOS, the
   same thread sends the waiting data.
 
+## Disconnecting a client (TCP, IPC server)
+
+```cpp
+if (!server.SendDataById(id, data_ptr, len)) {
+    server.DisconnectById(id); // for example : it receives too slowly
+}
+```
+
+- It can be called by any thread, also within a callback. It does not wait: the server
+  thread closes the connection as soon as a running callback of this client has returned,
+  and then calls `OnClientDisconnected()`.
+- After the call, `SendData()` fails and no more packets of this client are given to you.
+- Data that is still waiting to be sent is dropped. Data sent right before may be lost too
+  if the client is still sending. If the last message must arrive, let the client
+  disconnect after it received the message.
+- It returns `false` if that connection is already closed.
+- ASock does not disconnect slow clients by itself. Call `DisconnectById()` if you want that.
+
+  ```cpp
+  // for example in your own thread, every few seconds
+  size_t waiting = 0;
+  if (server.GetPendingSendSizeById(id, &waiting) && waiting > 10 * 1024 * 1024) {
+      server.DisconnectById(id); // more than 10MB (the limit you set above) is waiting
+  }
+  ```
+
+- Returning `false` from `OnRecvedCompleteData()` does not disconnect the client.
+
 ## Send batching (TCP, IPC)
 
 `SetSendBatching(true)` collects the packets you send within the receive callback

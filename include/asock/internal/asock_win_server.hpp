@@ -92,6 +92,29 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
+    // TCP, IPC only. Can be called by any thread at any time while this object exists.
+    // Requests to close that connection and returns without waiting. The server thread
+    // closes it, as soon as a running callback of this connection has returned, and
+    // invokes the disconnected callback. From now on, SendData() fails and no more
+    // packets of this client are given to you.
+    // Data that is still waiting to be sent is dropped, see GetPendingSendSizeById().
+    // Returns false if that connection is already closed.
+    bool DisconnectById(uint64_t connection_id) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        FlushSendBatch(ctx_ptr); // the user was already told that these are sent
+        ctx_ptr->is_disconnect_requested = true;
+        shutdown(ctx_ptr->socket, SD_BOTH);
+        // shutdown does not complete the outstanding recv if the peer does nothing.
+        // -> TerminateClient is invoked there.
+        CancelIoEx((HANDLE)ctx_ptr->socket, NULL);
+        return true;
+    }
+    //-------------------------------------------------------------------------
     bool IsServerRunning(){
         return is_server_running_;
     }
@@ -443,7 +466,8 @@ private :
     //-------------------------------------------------------------------------
     // ctx_lock must be held. The length was already checked.
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
-        if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected) {
+        if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected ||
+            ctx_ptr->is_disconnect_requested) {
             DBG_ELOG("diconnected socket, failed.");
             err_msg_ = "send error [not connected]";
             return false;
@@ -616,7 +640,8 @@ private :
         std::lock_guard<std::mutex> lock(ctx->ctx_lock);
         PER_IO_DATA* per_io_ctx = ctx->per_recv_io_ctx;
         while (true) {
-            if (!ctx->is_connected || ctx->socket == INVALID_SOCKET) {
+            if (!ctx->is_connected || ctx->socket == INVALID_SOCKET ||
+                ctx->is_disconnect_requested) {
                 return false;
             }
             if (ctx->GetBuffer()->GetCumulatedLen() == 0) {
@@ -749,6 +774,7 @@ private :
         ctx_ptr->per_recv_io_ctx->sent_len = 0;
         ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
         ctx_ptr->is_connected = false;
+        ctx_ptr->is_disconnect_requested = false;
         while(!ctx_ptr->pending_send_deque.empty() ) {
             PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
             delete [] pending_sent.pending_sent_data;
@@ -960,7 +986,7 @@ private :
         if (err != 0) {
             // client hard close(ERROR_NETNAME_DELETED), or closed by this server
             DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", recv failed, err=" << err);
-            TerminateClient(ctx_ptr, false); //force close
+            TerminateClient(ctx_ptr, ctx_ptr->is_disconnect_requested); //force close
             return;
         }
         if (bytes_transferred == 0) {
@@ -981,7 +1007,7 @@ private :
             DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
             ReleaseSendIoData(ctx_ptr, per_io_ctx);
             if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
-                TerminateClient(ctx_ptr, false); //force close
+                TerminateClient(ctx_ptr, ctx_ptr->is_disconnect_requested); //force close
             }
             return;
         }

@@ -92,6 +92,25 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // TCP, IPC only. Can be called by any thread at any time while this object exists.
+    // Requests to close that connection and returns without waiting. The server thread
+    // closes it, as soon as a running callback of this connection has returned, and
+    // invokes the disconnected callback. From now on, SendData() fails and no more
+    // packets of this client are given to you.
+    // Data that is still waiting to be sent is dropped, see GetPendingSendSizeById().
+    // Returns false if that connection is already closed.
+    bool DisconnectById(uint64_t connection_id) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        RequestDisconnect(ctx_ptr);
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     bool  IsServerRunning(){
         return is_server_running_;
     }

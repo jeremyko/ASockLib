@@ -478,12 +478,21 @@ protected :
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held
+    void RequestDisconnect(Context* ctx_ptr) {
+        FlushSendBatch(ctx_ptr); // the user was already told that these are sent
+        ctx_ptr->is_disconnect_requested = true;
+        shutdown(ctx_ptr->socket, SHUT_RDWR); // wakes up the server thread
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
             err_msg_ = "send error [invalid data or length : " + std::to_string(len) + "]";
             return false;
         }
-        if(!ctx_ptr->is_connected || ctx_ptr->socket < 0) {
+        if(!ctx_ptr->is_connected || ctx_ptr->socket < 0 ||
+           ctx_ptr->is_disconnect_requested) {
             err_msg_ = "send error [not connected]";
             return false;
         }
@@ -682,6 +691,9 @@ protected :
 
     //-------------------------------------------------------------------------
     bool RecvData(Context* ctx_ptr){
+        if(ctx_ptr->is_disconnect_requested) {
+            return false; // DisconnectById() was called
+        }
 
         // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
         //     " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()  <<
@@ -774,6 +786,9 @@ protected :
                     //    << " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
 
                     ctx_ptr->is_packet_len_calculated = false;
+                    if(ctx_ptr->is_disconnect_requested) {
+                        return false; // DisconnectById() was called
+                    }
                     if(!ctx_ptr->is_connected) {
                         return true; // Disconnect() was called in the callback
                     }
@@ -931,6 +946,7 @@ protected :
             ctx_ptr->socket = -1;
             ctx_ptr->is_packet_len_calculated = false;
             ctx_ptr->is_connected = false;
+            ctx_ptr->is_disconnect_requested = false;
             ctx_ptr->complete_packet_len = 0;
             ClearPendingSend(ctx_ptr);
         }

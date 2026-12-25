@@ -1536,6 +1536,194 @@ TEST_F(RegressionTest, PendingSendLimitWithBatching) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// DisconnectById()
+////////////////////////////////////////////////////////////////////////////////
+// A server that remembers the ids of connected and disconnected clients
+struct DisconnectServer {
+    std::mutex lock;
+    std::vector<uint64_t> connected;
+    std::vector<uint64_t> disconnected;
+    std::atomic<int> recv_cnt{0};
+    ASockTcpServer server;
+
+    DisconnectServer() {
+        server.SetCbOnRecvedCompletePacket([this](Context*, const char*, size_t) {
+            recv_cnt++;
+            return true;
+        });
+        server.SetCbOnClientConnected([this](Context* ctx_ptr) {
+            std::lock_guard<std::mutex> guard(lock);
+            connected.push_back(ctx_ptr->connection_id);
+        });
+        server.SetCbOnClientDisconnected([this](Context* ctx_ptr) {
+            std::lock_guard<std::mutex> guard(lock);
+            disconnected.push_back(ctx_ptr->connection_id);
+        });
+    }
+    // returns the id of the new connection
+    uint64_t Connect(RawSocket& peer, int port) {
+        const size_t cnt = Count(connected);
+        EXPECT_TRUE(peer.Connect(port));
+        EXPECT_TRUE(WaitFor([&] { return Count(connected) == cnt + 1; }));
+        std::lock_guard<std::mutex> guard(lock);
+        return connected.back();
+    }
+    size_t Count(const std::vector<uint64_t>& ids) {
+        std::lock_guard<std::mutex> guard(lock);
+        return ids.size();
+    }
+};
+
+// The peer neither sends nor closes anything. Only the given client is disconnected.
+TEST_F(RegressionTest, DisconnectByIdSilentPeer) {
+    const int port = FreePort();
+    DisconnectServer test;
+    EXPECT_FALSE(test.server.DisconnectById(1)); // never run
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket other;
+    const uint64_t other_id = test.Connect(other, port);
+    for (size_t i = 0; i < 5; i++) {
+        RawSocket peer;
+        const uint64_t id = test.Connect(peer, port);
+        EXPECT_TRUE(test.server.DisconnectById(id));
+        EXPECT_FALSE(test.server.SendDataById(id, "x", 1));
+        ASSERT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == i + 1; }, 1000));
+        EXPECT_TRUE(peer.IsClosedByPeer(1000));
+        EXPECT_EQ(test.disconnected.back(), id);
+        EXPECT_TRUE(WaitFor([&] { return !test.server.DisconnectById(id); }));
+    }
+    EXPECT_FALSE(test.server.DisconnectById(0));
+    EXPECT_EQ(test.server.GetCountOfClients(), 1);
+    EXPECT_TRUE(test.server.SendDataById(other_id, "mine", 4));
+    EXPECT_TRUE(RecvAll(other, MakePacket("mine").length()) == MakePacket("mine"));
+    test.server.StopServer();
+    EXPECT_FALSE(test.server.DisconnectById(other_id));
+}
+
+// The peer does not receive : the waiting data is dropped with the connection.
+TEST_F(RegressionTest, DisconnectByIdPeerDoesNotReceive) {
+    const int port = FreePort();
+    DisconnectServer test;
+    test.server.SetMaxPendingSendSize(4 * 1024 * 1024);
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    const uint64_t id = test.Connect(peer, port);
+    ASSERT_FALSE(SendUntilRefused([&](const std::string& data) {
+        return test.server.SendDataById(id, data.data(), data.length());
+    }, 100000).empty());
+    EXPECT_TRUE(test.server.DisconnectById(id));
+    EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == 1; }, 1000));
+    EXPECT_TRUE(WaitFor([&] { return test.server.GetCountOfClients() == 0; }, 1000));
+    size_t size = 0;
+    EXPECT_FALSE(test.server.GetPendingSendSizeById(id, &size));
+    test.server.StopServer();
+}
+
+// Within the receive callback : what was sent before arrives, and the packets that
+// arrived together with this one are not given to the user any more.
+TEST_F(RegressionTest, DisconnectByIdWithinCallback) {
+    for (const bool is_batching : {false, true}) {
+        const int port = FreePort();
+        DisconnectServer test;
+        test.server.SetSendBatching(is_batching);
+        test.server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+            test.recv_cnt++;
+            EXPECT_TRUE(test.server.SendData(ctx_ptr, "bye", 3));
+            EXPECT_TRUE(test.server.DisconnectById(ctx_ptr->connection_id));
+            EXPECT_FALSE(test.server.SendData(ctx_ptr, "late", 4));
+            return true;
+        });
+        ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        test.Connect(peer, port);
+        peer.Send(MakePacket("1") + MakePacket("2") + MakePacket("3"));
+        EXPECT_TRUE(RecvAll(peer, 1000) == MakePacket("bye"));
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == 1; }, 1000));
+        EXPECT_EQ(test.recv_cnt, 1);
+        test.server.StopServer();
+    }
+}
+
+TEST_F(RegressionTest, DisconnectByIdWithinConnectedCallback) {
+    const int port = FreePort();
+    DisconnectServer test;
+    test.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        EXPECT_TRUE(test.server.DisconnectById(ctx_ptr->connection_id));
+    });
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    for (size_t i = 0; i < 20; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        EXPECT_TRUE(peer.IsClosedByPeer(1000));
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == i + 1; }, 1000));
+    }
+    EXPECT_EQ(test.server.GetCountOfClients(), 0);
+    EXPECT_EQ(test.recv_cnt, 0);
+    test.server.StopServer();
+}
+
+// The peer keeps sending, and several threads disconnect it at the same time.
+TEST_F(RegressionTest, DisconnectByIdWhileReceiving) {
+    const int port = FreePort();
+    DisconnectServer test;
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    std::string packets;
+    for (int i = 0; i < 2000; i++) {
+        packets += MakePacket("hello");
+    }
+    const size_t connect_cnt = 30;
+    for (size_t i = 0; i < connect_cnt; i++) {
+        RawSocket peer;
+        const uint64_t id = test.Connect(peer, port);
+        test.recv_cnt = 0;
+        std::atomic<bool> is_stop{false};
+        std::thread sender([&] {
+            while (!is_stop) {
+                peer.Send(packets);
+            }
+        });
+        EXPECT_TRUE(WaitFor([&] { return test.recv_cnt > 0; }));
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 3; t++) {
+            threads.push_back(std::thread([&] { test.server.DisconnectById(id); }));
+        }
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == i + 1; }, 1000));
+        const int recv_cnt = test.recv_cnt;
+        SleepMs(5);
+        EXPECT_EQ(test.recv_cnt, recv_cnt);
+        is_stop = true;
+        sender.join();
+    }
+    EXPECT_TRUE(test.connected == test.disconnected); // each of them exactly once
+    test.server.StopServer();
+}
+
+TEST_F(RegressionTest, DisconnectByIdIpc) {
+    std::atomic<uint64_t> id{0};
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<bool> is_client_notified{false};
+    ASockIpcServer server;
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { id = ctx_ptr->connection_id; });
+    server.SetCbOnClientDisconnected([&](Context*) { disconnected_cnt++; });
+    ASSERT_TRUE(server.RunIpcServer(ipc_path_.c_str()));
+    ASockIpcClient client;
+    client.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    client.SetCbOnDisconnectedFromServer([&] { is_client_notified = true; });
+    ASSERT_TRUE(client.InitIpcClient(ipc_path_.c_str()));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    EXPECT_TRUE(server.DisconnectById(id));
+    EXPECT_TRUE(WaitFor([&] { return is_client_notified.load(); }, 1000));
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }, 1000));
+    client.Disconnect();
+    server.StopServer();
+    EXPECT_EQ(disconnected_cnt, 1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Sending and receiving without copying
 ////////////////////////////////////////////////////////////////////////////////
 // The bytes must be the same on every platform.

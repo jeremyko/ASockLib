@@ -161,6 +161,8 @@ typedef struct _Context_ {
     std::thread::id    send_batch_thread_id;
     // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
     std::atomic<size_t> pending_send_size {0};
+    // See DisconnectById(). The server thread closes the connection as soon as it can.
+    std::atomic<bool> is_disconnect_requested {false};
     // Set for each client connection of a TCP, IPC server. It is never used again, not
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t        connection_id {0};
@@ -212,6 +214,8 @@ typedef struct _Context_ {
     std::thread::id    send_batch_thread_id;
     // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
     std::atomic<size_t> pending_send_size {0};
+    // See DisconnectById(). The server thread closes the connection as soon as it can.
+    std::atomic<bool> is_disconnect_requested {false};
     // Set for each client connection of a TCP, IPC server. It is never used again, not
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t     connection_id {0};
