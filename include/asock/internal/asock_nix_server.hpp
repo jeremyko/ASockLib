@@ -63,6 +63,20 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // TCP, IPC only. Can be called by any thread at any time while this object exists.
+    // connection_id : Context::connection_id, read it within a callback.
+    // Returns false if that connection is closed. The data never goes to another client.
+    bool SendDataById(uint64_t connection_id, const char* data_ptr, size_t len) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr) {
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
+        return SendDataLocked(ctx_ptr, data_ptr, len);
+    }
+
+    //-------------------------------------------------------------------------
     bool  IsServerRunning(){
         return is_server_running_;
     }
@@ -97,6 +111,7 @@ private:
     std::thread       server_thread_ ;
     std::atomic<std::thread::id> server_thread_id_ {std::thread::id()};
     std::mutex        stop_lock_ ;
+    ConnectionTable   connections_ ;
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::atomic<bool> is_need_server_run_ {true};
 #if defined __APPLE__ || defined __linux__
@@ -112,6 +127,12 @@ private:
     //-------------------------------------------------------------------------
     // The server thread must not be running.
     void ClearServer(){
+        // Other threads may still be sending : they fail from now on.
+        for (auto& p : map_sock_ctx_) {
+            connections_.Remove(p.second);
+            std::lock_guard<std::mutex> lock(p.second->ctx_lock);
+            p.second->is_connected = false;
+        }
 #ifdef __APPLE__
         if ( kq_events_ptr_ ){
             delete [] kq_events_ptr_;
@@ -232,7 +253,9 @@ private:
                 continue;
             }
             ++client_cnt_;
+            connections_.Add(client_context_ptr);
             // 202501 fix 
+            CallbackScope callback_scope(client_context_ptr);
             if(cb_on_client_connected_!=nullptr) {
                 cb_on_client_connected_(client_context_ptr);
             } else {
@@ -270,6 +293,7 @@ private:
 #endif
         // The socket is closed after the callback :
         // the fd number must not be reused while the user is still referring to it.
+        CallbackScope callback_scope(client_ctx);
         if (cb_on_client_disconnected_ != nullptr) {
             cb_on_client_disconnected_(client_ctx);
         } else {
@@ -277,6 +301,7 @@ private:
         }
         SOCKET_T client_fd = client_ctx->socket;
         map_sock_ctx_.erase(client_fd);
+        connections_.Remove(client_ctx);
         PushClientContextToCache(client_ctx);
         close(client_fd);
     }

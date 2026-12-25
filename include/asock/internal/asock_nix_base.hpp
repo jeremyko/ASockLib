@@ -98,42 +98,15 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // Use this within the callbacks of the same connection. A server uses a Context
+    // again for a new client after the connection is closed. To send later or from
+    // another thread, keep ctx_ptr->connection_id and use SendDataById() of the server.
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
-        if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
-            err_msg_ = "send error [invalid data or length : " + std::to_string(len) + "]";
-            return false;
+        if(sock_usage_ == SOCK_USAGE_TCP_SERVER || sock_usage_ == SOCK_USAGE_IPC_SERVER) {
+            send_data_checker_.Check(ctx_ptr);
         }
         std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
-        if(!ctx_ptr->is_connected || ctx_ptr->socket < 0) {
-            err_msg_ = "send error [not connected]";
-            return false;
-        }
-        size_t total_len = len + HEADER_SIZE;
-
-        ST_HEADER header;
-        BuildHeader(&header, len);
-
-        bool is_batched = false;
-        if(!AddToSendBatch(ctx_ptr, header, data_ptr, len, &is_batched)) {
-            return false;
-        }
-        if(is_batched) {
-            return true;
-        }
-        const size_t sent_len = TrySendNow(ctx_ptr, header, data_ptr, len);
-        if(sent_len == total_len) {
-            return true;
-        }
-        // The socket buffer is full, UDP, or an error : SendBuffer handles it.
-        // header 를 앞에 추가한다. 
-        char* data_buffer = new char[total_len];
-        memcpy(data_buffer, (char*)&header, HEADER_SIZE);
-        if(len > 0) {
-            memcpy(data_buffer+HEADER_SIZE, data_ptr, len);
-        }
-        bool is_ok = SendBuffer(ctx_ptr, data_buffer + sent_len, total_len - sent_len);
-        delete [] data_buffer;
-        return is_ok;
+        return SendDataLocked(ctx_ptr, data_ptr, len);
     }
 
     //-------------------------------------------------------------------------
@@ -205,6 +178,7 @@ private:
     //size_t            max_event_  {0};
     std::queue<Context*> queue_ctx_cache_;
     std::mutex           ctx_cache_lock_ ;
+    SendDataChecker      send_data_checker_;
     std::function<bool(Context*,const char* const,size_t)> cb_on_recved_complete_packet_{nullptr};
 
     //-------------------------------------------------------------------------
@@ -470,6 +444,45 @@ protected :
 #endif
 
     //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
+        if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
+            err_msg_ = "send error [invalid data or length : " + std::to_string(len) + "]";
+            return false;
+        }
+        if(!ctx_ptr->is_connected || ctx_ptr->socket < 0) {
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
+        size_t total_len = len + HEADER_SIZE;
+
+        ST_HEADER header;
+        BuildHeader(&header, len);
+
+        bool is_batched = false;
+        if(!AddToSendBatch(ctx_ptr, header, data_ptr, len, &is_batched)) {
+            return false;
+        }
+        if(is_batched) {
+            return true;
+        }
+        const size_t sent_len = TrySendNow(ctx_ptr, header, data_ptr, len);
+        if(sent_len == total_len) {
+            return true;
+        }
+        // The socket buffer is full, UDP, or an error : SendBuffer handles it.
+        // header 를 앞에 추가한다. 
+        char* data_buffer = new char[total_len];
+        memcpy(data_buffer, (char*)&header, HEADER_SIZE);
+        if(len > 0) {
+            memcpy(data_buffer+HEADER_SIZE, data_ptr, len);
+        }
+        bool is_ok = SendBuffer(ctx_ptr, data_buffer + sent_len, total_len - sent_len);
+        delete [] data_buffer;
+        return is_ok;
+    }
+
+    //-------------------------------------------------------------------------
     // SIGPIPE must not kill the user process.
     void DisableSigPipe(SOCKET_T sock_fd) {
 #ifdef SO_NOSIGPIPE
@@ -655,6 +668,7 @@ protected :
 
             ctx_ptr->recv_buffer.IncreaseData(recved_len);
             SendBatchScope send_batch_scope(this, ctx_ptr);
+            CallbackScope callback_scope(ctx_ptr);
             while(ctx_ptr->recv_buffer.GetCumulatedLen()) {
                 //invoke user specific implementation
                 if(!ctx_ptr->is_packet_len_calculated ) {

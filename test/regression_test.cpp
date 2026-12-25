@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 #include <gtest/gtest.h>
+#define ASOCK_CHECK_SENDDATA 1 // check it in release builds too
 #include "asock/asock_tcp_client.hpp"
 #include "asock/asock_tcp_server.hpp"
 #include "asock/asock_udp_client.hpp"
@@ -1097,6 +1098,255 @@ TEST_F(RegressionTest, SendBatchingPeerDisappears) {
     EXPECT_TRUE(WaitFor([&] { return echo.server.GetCountOfClients() == 0; }));
     EXPECT_TRUE(IsServing(port));
     echo.server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Sending by connection id
+////////////////////////////////////////////////////////////////////////////////
+// The Context of a closed connection is used again for a new client. Data for the old
+// connection must not reach the new one.
+TEST_F(RegressionTest, SendByIdNeverReachesAnotherClient) {
+    const int port = FreePort();
+    std::mutex lock;
+    std::vector<std::pair<Context*, uint64_t>> connected;
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        std::lock_guard<std::mutex> guard(lock);
+        connected.push_back({ctx_ptr, ctx_ptr->connection_id});
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    bool is_context_reused = false;
+    // more connections than the number of Contexts in the cache
+    const size_t connect_cnt = asock::DEFAULT_MAX_EVENT + 50;
+    for (size_t i = 0; i < connect_cnt; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        ASSERT_TRUE(WaitFor([&] {
+            std::lock_guard<std::mutex> guard(lock);
+            return connected.size() == i + 1;
+        }));
+        const std::pair<Context*, uint64_t> first = connected.front();
+        const std::pair<Context*, uint64_t> current = connected.back();
+        ASSERT_NE(current.second, 0u);
+        if (i > 0) {
+            is_context_reused = is_context_reused || current.first == first.first;
+            ASSERT_NE(current.second, first.second);
+            ASSERT_FALSE(server.SendDataById(first.second, "secret", 6));
+        }
+        ASSERT_TRUE(server.SendDataById(current.second, "mine", 4));
+        const std::string expected = MakePacket("mine");
+        ASSERT_TRUE(RecvAll(peer, expected.length()) == expected);
+        peer.Close();
+        ASSERT_TRUE(WaitFor([&] { return server.GetCountOfClients() == 0; }));
+        ASSERT_FALSE(server.SendDataById(current.second, "late", 4));
+    }
+    EXPECT_TRUE(is_context_reused); // otherwise this test checks nothing
+    server.StopServer();
+}
+
+// An id stays harmless after the server stopped, and after it runs again.
+TEST_F(RegressionTest, SendByIdAfterStopServer) {
+    const int port = FreePort();
+    std::atomic<uint64_t> last_id{0};
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { last_id = ctx_ptr->connection_id; });
+    EXPECT_FALSE(server.SendDataById(1, "x", 1)); // never run
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return last_id != 0; }));
+    const uint64_t old_id = last_id;
+    EXPECT_FALSE(server.SendDataById(0, "x", 1));
+    EXPECT_FALSE(server.SendDataById(old_id, nullptr, 1));
+    EXPECT_TRUE(server.SendDataById(old_id, "x", 1));
+    server.StopServer();
+    EXPECT_FALSE(server.SendDataById(old_id, "x", 1));
+
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket next_peer;
+    ASSERT_TRUE(next_peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return last_id != old_id; }));
+    EXPECT_FALSE(server.SendDataById(old_id, "secret", 6));
+    EXPECT_TRUE(server.SendDataById(last_id, "mine", 4));
+    EXPECT_TRUE(RecvAll(next_peer, MakePacket("mine").length()) == MakePacket("mine"));
+    server.StopServer();
+}
+
+// Within the callback it is the same as SendData : the order is kept with batching too.
+TEST_F(RegressionTest, SendByIdWithinCallback) {
+    const int port = FreePort();
+    ASockTcpServer server;
+    server.SetSendBatching(true);
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        return server.SendData(ctx_ptr, "a", 1) &&
+               server.SendDataById(ctx_ptr->connection_id, data, len) &&
+               server.SendData(ctx_ptr, "z", 1);
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("hello"));
+    const std::string expected = MakePacket("a") + MakePacket("hello") + MakePacket("z");
+    EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+    server.StopServer();
+}
+
+int CountSendDataWarnings(const std::string& output) {
+    int cnt = 0;
+    for (size_t pos = output.find("asock warning"); pos != std::string::npos;
+         pos = output.find("asock warning", pos + 1)) {
+        cnt++;
+    }
+    return cnt;
+}
+
+// Every correct usage : no warning
+TEST_F(RegressionTest, NoWarningWithinCallbacks) {
+    const unsigned short port = FreePort();
+    std::atomic<uint64_t> last_id{0};
+    std::atomic<bool> is_disconnected{false};
+    std::atomic<int> recv_cnt{0};
+    testing::internal::CaptureStderr();
+    {
+        TcpEchoServer echo;
+        echo.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+            EXPECT_TRUE(echo.server.SendData(ctx_ptr, "connected", 9));
+            last_id = ctx_ptr->connection_id;
+        });
+        echo.server.SetCbOnClientDisconnected([&](Context* ctx_ptr) {
+            EXPECT_FALSE(echo.server.SendData(ctx_ptr, "x", 1));
+            is_disconnected = true;
+        });
+        EXPECT_TRUE(echo.Run(port));
+        ASockTcpClient client;
+        client.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+            recv_cnt++;
+            return true;
+        });
+        EXPECT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+        EXPECT_TRUE(client.SendToServer("echo", 4));
+        EXPECT_TRUE(WaitFor([&] { return recv_cnt == 2; }));
+        EXPECT_TRUE(echo.server.SendDataById(last_id, "later", 5));
+        EXPECT_TRUE(WaitFor([&] { return recv_cnt == 3; }));
+        client.Disconnect();
+        EXPECT_TRUE(WaitFor([&] { return is_disconnected.load(); }));
+        echo.server.StopServer();
+    }
+    EXPECT_EQ(CountSendDataWarnings(testing::internal::GetCapturedStderr()), 0);
+}
+
+// Wrong usage : from another thread, and within the callback of another connection.
+// The data is still sent, and it is reported only once per server.
+TEST_F(RegressionTest, WarningOutsideOfCallbacks) {
+    for (int is_other_callback = 0; is_other_callback < 2; is_other_callback++) {
+        const int port = FreePort();
+        std::atomic<Context*> first{nullptr};
+        ASockTcpServer server;
+        server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+            Context* expected = nullptr;
+            first.compare_exchange_strong(expected, ctx_ptr);
+        });
+        server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+            return server.SendData(first, "a", 1) && server.SendData(first, "b", 1);
+        });
+        testing::internal::CaptureStderr();
+        EXPECT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        EXPECT_TRUE(peer.Connect(port));
+        EXPECT_TRUE(WaitFor([&] { return first != nullptr; }));
+        RawSocket other_peer;
+        if (is_other_callback) {
+            EXPECT_TRUE(other_peer.Connect(port));
+            other_peer.Send(MakePacket("go"));
+        } else {
+            EXPECT_TRUE(server.SendData(first, "a", 1));
+            EXPECT_TRUE(server.SendData(first, "b", 1));
+        }
+        const std::string expected = MakePacket("a") + MakePacket("b");
+        EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+        server.StopServer();
+        EXPECT_EQ(CountSendDataWarnings(testing::internal::GetCapturedStderr()), 1);
+    }
+}
+
+// Threads send to old and new ids while clients come and go, and the server stops while
+// they are still sending. Every client may get data with its own id only.
+TEST_F(RegressionTest, SendByIdWhileClientsComeAndGo) {
+    const unsigned short port = FreePort();
+    std::mutex lock;
+    std::vector<uint64_t> ids;
+    std::atomic<bool> is_stop{false};
+    std::atomic<int> recv_cnt{0};
+    std::atomic<int> wrong_cnt{0};
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        // The first packet tells the client its id.
+        const std::string id = std::to_string(ctx_ptr->connection_id);
+        server.SendData(ctx_ptr, id.data(), id.length());
+        std::lock_guard<std::mutex> guard(lock);
+        ids.push_back(ctx_ptr->connection_id);
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    std::vector<std::thread> senders;
+    for (int t = 0; t < 3; t++) {
+        senders.push_back(std::thread([&, t] {
+            for (size_t i = t; !is_stop; i++) {
+                uint64_t id = 0;
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    if (!ids.empty()) { // the last 10 ids : living and closed ones
+                        id = ids[ids.size() - 1 - i % (std::min)(ids.size(), size_t(10))];
+                    }
+                }
+                const std::string data = std::to_string(id);
+                server.SendDataById(id, data.data(), data.length());
+                if (i % 64 == 0) {
+                    SleepMs(1);
+                }
+            }
+        }));
+    }
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 3; t++) {
+        clients.push_back(std::thread([&] {
+            for (int i = 0; i < 60; i++) {
+                std::string my_id;
+                ASockTcpClient client;
+                client.SetCbOnRecvedCompletePacket(
+                    [&](Context*, const char* data, size_t len) {
+                        const std::string id(data, len);
+                        if (my_id.empty()) {
+                            my_id = id;
+                        } else {
+                            recv_cnt++;
+                            wrong_cnt += (id != my_id);
+                        }
+                        return true;
+                    });
+                if (client.InitTcpClient(LOCAL_IP, port)) {
+                    SleepMs(5);
+                    client.Disconnect();
+                }
+            }
+        }));
+    }
+    for (std::thread& client : clients) {
+        client.join();
+    }
+    RawSocket peer; // still connected when the server stops
+    EXPECT_TRUE(peer.Connect(port));
+    SleepMs(50);
+    server.StopServer();
+    SleepMs(20);
+    is_stop = true;
+    for (std::thread& sender : senders) {
+        sender.join();
+    }
+    EXPECT_GT(recv_cnt, 0);
+    EXPECT_EQ(wrong_cnt, 0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -71,23 +71,25 @@ class Server {
     void OnClientConnected(asock::Context* ctx_ptr) {
         //spawn new thread (server, client both sending each other)
         for (size_t j = 0; j < SERVER_SEND_THREADS_PER_CLIENT; j++) {
-            std::thread send_thread(&Server::SendThread, this, ctx_ptr);
+            std::thread send_thread(&Server::SendThread, this,
+                                    ctx_ptr->connection_id);
             send_thread.detach();
         }
     }
 
     // Send 10 times to the connected client .
     // This is not an echo response. Server sends first.
-    void SendThread(asock::Context* ctx_ptr) {
+    // The Context must not be used outside of the callbacks : it is used again for a new
+    // client after this one disconnects. The connection id is always safe.
+    void SendThread(uint64_t connection_id) {
         size_t cnt = 0;
         char send_msg[256];
-        while(ctx_ptr->is_connected) {
+        while(true) {
             std::string data = "from server message ";
             data += std::to_string(cnt);
             memcpy(send_msg,data.c_str(),data.length());
-            if(! server_.SendData(ctx_ptr,send_msg,data.length())) {
-                ELOG( "error! "<< server_.GetLastErrMsg() ); 
-                exit(EXIT_FAILURE);
+            if(! server_.SendDataById(connection_id,send_msg,data.length())) {
+                return; // this client is gone, the server keeps running
             }
             cnt++;
             if(cnt >= SERVER_MSG_PER_CLIENT_THREAD){

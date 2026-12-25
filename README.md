@@ -80,6 +80,34 @@ It is the same on all platforms.
 Update servers and clients together. If only one side is updated, the receiver refuses the
 data and closes the connection (UDP: the packet is dropped).
 
+## Sending later or from another thread (TCP, IPC server)
+
+Within a callback, use `SendData(context_ptr, ...)` with the `Context*` you were given.
+**Do not keep that pointer.** After a connection is closed, the server uses the same
+`Context` for a new client, and data meant for the old client would go to the new one.
+
+Keep `connection_id` instead. It is unique for every connection and is never used again:
+
+```cpp
+void OnClientConnected(asock::Context* context_ptr) override {
+    saved_id_ = context_ptr->connection_id;    // uint64_t, 0 means no connection
+}
+
+// any thread, any time
+if (!server.SendDataById(saved_id_, data_ptr, len)) {
+    // that connection is closed (or the data is invalid)
+}
+```
+
+Debug builds print a warning (once per server) when `SendData(context_ptr, ...)` is called
+outside of the callbacks of that connection. It checks calls that are really executed, and
+it also reports calls that happen to be safe, for example while you make sure that the
+connection is still open. Release builds (`NDEBUG`) do not check. Define
+`ASOCK_CHECK_SENDDATA` as `0` or `1` for the whole program to choose it yourself.
+
+Read `connection_id` within a callback. `SendDataById()` is safe even if the client
+disconnects or the server stops at the same moment.
+
 ## Send batching (TCP, IPC)
 
 `SetSendBatching(true)` collects the packets you send within the receive callback

@@ -30,6 +30,7 @@ SOFTWARE.
 #include <mutex>
 #include <string.h>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 //-----------------------------------------------------------------------------
@@ -158,6 +159,9 @@ typedef struct _Context_ {
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
     std::thread::id    send_batch_thread_id;
+    // Set for each client connection of a TCP, IPC server. It is never used again, not
+    // even by another server of this process. 0 : no connection. See SendDataById().
+    uint64_t        connection_id {0};
 } Context ;
 #endif //__APPLE__ , __linux__
 
@@ -204,9 +208,108 @@ typedef struct _Context_ {
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
     std::thread::id    send_batch_thread_id;
+    // Set for each client connection of a TCP, IPC server. It is never used again, not
+    // even by another server of this process. 0 : no connection. See SendDataById().
+    uint64_t     connection_id {0};
 } Context ;
 
 #endif //WIN32
+
+//-----------------------------------------------------------------------------
+// Warns if a server calls SendData(Context*) outside of the callbacks of that
+// connection : the Context may already belong to another client.
+// On in debug builds only. To choose it yourself, define this as 0 or 1 for the whole
+// program before including asock.
+#ifndef ASOCK_CHECK_SENDDATA
+#ifdef NDEBUG
+#define ASOCK_CHECK_SENDDATA 0
+#else
+#define ASOCK_CHECK_SENDDATA 1
+#endif
+#endif
+
+#if ASOCK_CHECK_SENDDATA
+// The connection whose callback is running in this thread.
+class CallbackScope {
+public :
+    explicit CallbackScope(const Context* ctx_ptr) : former_(Current()) {
+        Current() = ctx_ptr;
+    }
+    ~CallbackScope() {
+        Current() = former_;
+    }
+    CallbackScope(const CallbackScope&) = delete;
+    CallbackScope& operator=(const CallbackScope&) = delete;
+    static const Context*& Current() {
+        static thread_local const Context* current = nullptr;
+        return current;
+    }
+private :
+    const Context* former_;
+};
+
+// Once per server object, otherwise every packet would print it.
+class SendDataChecker {
+public :
+    void Check(const Context* ctx_ptr) {
+        if (CallbackScope::Current() != ctx_ptr && !is_warned_.exchange(true)) {
+            std::cerr << "asock warning : SendData() was called outside of the callbacks "
+                         "of this connection. The data may go to another client if the "
+                         "connection is closed. Keep Context::connection_id and use "
+                         "SendDataById() instead. (reported once per server)\n";
+        }
+    }
+private :
+    std::atomic<bool> is_warned_{false};
+};
+#else
+class CallbackScope {
+public :
+    explicit CallbackScope(const Context*) {}
+};
+class SendDataChecker {
+public :
+    void Check(const Context*) {}
+};
+#endif
+
+//-----------------------------------------------------------------------------
+// Finds the Context of a living connection by its id.
+// A Context is used again for a new client, so its address does not identify a
+// connection. The id does.
+class ConnectionTable {
+public :
+    // The Context must be ready for sending.
+    void Add(Context* ctx_ptr) {
+        static std::atomic<uint64_t> last_id{0}; // shared by all servers
+        std::lock_guard<std::mutex> lock(table_lock_);
+        ctx_ptr->connection_id = ++last_id;
+        table_[ctx_ptr->connection_id] = ctx_ptr;
+    }
+    // Afterwards nobody finds this Context any more, but a thread that found it before
+    // may still hold its ctx_lock : lock it once before the Context is reused or deleted.
+    void Remove(Context* ctx_ptr) {
+        std::lock_guard<std::mutex> lock(table_lock_);
+        table_.erase(ctx_ptr->connection_id);
+        ctx_ptr->connection_id = 0;
+    }
+    // Returns nullptr if the connection does not exist any more.
+    // Otherwise ctx_guard holds ctx_lock : this is still the same connection until
+    // ctx_guard is released.
+    // Never call this while holding a ctx_lock (deadlock).
+    Context* FindAndLock(uint64_t connection_id, std::unique_lock<std::mutex>& ctx_guard) {
+        std::lock_guard<std::mutex> lock(table_lock_);
+        auto found = table_.find(connection_id);
+        if (found == table_.end()) {
+            return nullptr;
+        }
+        ctx_guard = std::unique_lock<std::mutex>(found->second->ctx_lock);
+        return found->second;
+    }
+private :
+    std::mutex table_lock_;
+    std::unordered_map<uint64_t, Context*> table_;
+};
 
 //-----------------------------------------------------------------------------
 #define LOG_WHERE "("<<__FILE__<<":"<<__func__<<":"<<__LINE__<<") "

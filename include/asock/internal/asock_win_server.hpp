@@ -47,42 +47,35 @@ public :
 
     virtual void SetUsage()=0;
     //-------------------------------------------------------------------------
+    // Use this within the callbacks of the same connection. A server uses a Context
+    // again for a new client after the connection is closed. To send later or from
+    // another thread, keep ctx_ptr->connection_id and use SendDataById() of the server.
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
         // 서버에서만 사용
+        if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+            send_data_checker_.Check(ctx_ptr);
+        }
         if (!IsValidSendLen(data_ptr, len)) {
             return false;
         }
         std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
-        if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected) {
-            DBG_ELOG("diconnected socket, failed.");
+        return SendDataLocked(ctx_ptr, data_ptr, len);
+    }
+    //-------------------------------------------------------------------------
+    // TCP, IPC only. Can be called by any thread at any time while this object exists.
+    // connection_id : Context::connection_id, read it within a callback.
+    // Returns false if that connection is closed. The data never goes to another client.
+    bool SendDataById(uint64_t connection_id, const char* data_ptr, size_t len) {
+        if (!IsValidSendLen(data_ptr, len)) {
+            return false;
+        }
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr) {
             err_msg_ = "send error [not connected]";
             return false;
         }
-        ST_HEADER header;
-        BuildHeader(&header, len);
-        bool is_batched = false;
-        if (!AddToSendBatch(ctx_ptr, header, data_ptr, len, &is_batched)) {
-            return false;
-        }
-        if (is_batched) {
-            return true;
-        }
-        size_t total_len = len + HEADER_SIZE;
-        size_t sent_len = 0;
-        if (IsSendNowPossible(ctx_ptr)) {
-            sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len);
-            if (sent_len == total_len) {
-                return true;
-            }
-        }
-        // The rest (usually nothing was sent) is sent asynchronously.
-        // This also reports the error if the connection is broken.
-        char* send_buffer = new char[total_len]; //XXX alloc
-        memcpy(send_buffer,(char*)&header, HEADER_SIZE);
-        if (len > 0) {
-            memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
-        }
-        return SendBuffer(ctx_ptr, send_buffer, total_len, sent_len);
+        return SendDataLocked(ctx_ptr, data_ptr, len);
     }
     //-------------------------------------------------------------------------
     bool IsServerRunning(){
@@ -228,6 +221,8 @@ protected :
     std::unordered_set<Context*> active_ctxs_; // in use = not in queue_ctx_cache_
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::mutex        stop_lock_ ;
+    ConnectionTable   connections_ ;
+    SendDataChecker   send_data_checker_ ;
     std::atomic<bool> is_stopping_{false};
     std::queue<Context*> queue_ctx_cache_;
     std::queue<PER_IO_DATA*> queue_per_io_data_cache_;
@@ -427,8 +422,43 @@ private :
                       ctx_ptr->recv_ref_cnt == 0 && ctx_ptr->send_ref_cnt == 0;
         }
         if (is_last) {
+            connections_.Remove(ctx_ptr); // no effect on UDP
             PushClientContextToCache(ctx_ptr);
         }
+    }
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. The length was already checked.
+    bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
+        if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected) {
+            DBG_ELOG("diconnected socket, failed.");
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
+        ST_HEADER header;
+        BuildHeader(&header, len);
+        bool is_batched = false;
+        if (!AddToSendBatch(ctx_ptr, header, data_ptr, len, &is_batched)) {
+            return false;
+        }
+        if (is_batched) {
+            return true;
+        }
+        size_t total_len = len + HEADER_SIZE;
+        size_t sent_len = 0;
+        if (IsSendNowPossible(ctx_ptr)) {
+            sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len);
+            if (sent_len == total_len) {
+                return true;
+            }
+        }
+        // The rest (usually nothing was sent) is sent asynchronously.
+        // This also reports the error if the connection is broken.
+        char* send_buffer = new char[total_len]; //XXX alloc
+        memcpy(send_buffer,(char*)&header, HEADER_SIZE);
+        if (len > 0) {
+            memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
+        }
+        return SendBuffer(ctx_ptr, send_buffer, total_len, sent_len);
     }
     //-------------------------------------------------------------------------
     // ctx_lock must be held.
@@ -534,6 +564,7 @@ private :
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
             client_cnt_--;
             if (!is_stopping_) {
+                CallbackScope callback_scope(ctx_ptr);
                 if (cb_on_client_disconnected_ != nullptr) {
                     cb_on_client_disconnected_(ctx_ptr);
                 } else {
@@ -832,9 +863,11 @@ private :
             }
             client_cnt_++;
             ctx_ptr->is_connected = true;
+            connections_.Add(ctx_ptr);
             // XXX iocp 초기화 완료후 사용자의 콜백을 호출해야 함. 
             // 사용자가 콜백에서 send를 시도할수 있기 때문.
             DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
+            CallbackScope callback_scope(ctx_ptr);
             if (cb_on_client_connected_ != nullptr) {
                 cb_on_client_connected_(ctx_ptr);
             } else {

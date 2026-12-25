@@ -374,6 +374,7 @@ protected :
 
         ctx_ptr->GetBuffer()->IncreaseData(bytes_transferred);
         SendBatchScope send_batch_scope(this, ctx_ptr);
+        CallbackScope callback_scope(ctx_ptr);
         while (ctx_ptr->per_recv_io_ctx->cum_buffer.GetCumulatedLen()) {
             if (!ctx_ptr->per_recv_io_ctx->is_packet_len_calculated){ 
                 //only when calculation is necessary
