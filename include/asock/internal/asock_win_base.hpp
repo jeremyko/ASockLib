@@ -104,6 +104,18 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
+    // Upper limit of the memory for data that waits to be sent, for each connection.
+    // Data waits if the peer receives more slowly than you send.
+    // If a packet does not fit, SendData(), SendDataById() and SendToServer() return
+    // false and nothing of this packet is sent. The connection stays open : try again
+    // later, drop the packet or close the connection.
+    // If nothing is waiting, a packet is always accepted, even if it is larger.
+    // 0 : no limit. The memory grows as long as the peer does not receive.
+    // Call this before running the server / connecting the client.
+    void SetMaxPendingSendSize(size_t max_pending_send_size) {
+        max_pending_send_size_ = max_pending_send_size;
+    }
+    //-------------------------------------------------------------------------
     // Collects the packets sent within the receive callback, and sends them at once.
     // TCP, IPC only. Off by default.
     // Turn it on only if all of these are true :
@@ -146,6 +158,7 @@ public :
 protected :
     size_t  max_data_len_ {0};
     size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN};
+    size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE};
     bool    is_send_batching_ {false};
     bool    is_winsock_init_ {false};
     LastErrMsg  err_msg_ ;
@@ -261,12 +274,30 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // ctx_lock must be held. Must be checked before a packet is accepted.
+    bool IsPendingSendFull(Context* ctx_ptr, size_t len) {
+        const size_t pending_size = ctx_ptr->pending_send_size;
+        if (max_pending_send_size_ == 0 || pending_size == 0) {
+            return false;
+        }
+        // The collected packets were already accepted, they will be waiting too.
+        const size_t batch_len = ctx_ptr->send_batch ? ctx_ptr->send_batch->size() : 0;
+        if (pending_size + batch_len + HEADER_SIZE + len + PENDING_SEND_ITEM_SIZE <=
+            max_pending_send_size_) {
+            return false;
+        }
+        err_msg_ = "send error [too much data is waiting to be sent]";
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     static void ClearPendingSend(Context* ctx_ptr) {
         while(!ctx_ptr->pending_send_deque.empty() ) {
             delete [] ctx_ptr->pending_send_deque.front().pending_sent_data;
             ctx_ptr->pending_send_deque.pop_front();
         }
         ctx_ptr->is_sent_pending = false;
+        ctx_ptr->pending_send_size = 0;
     }
 
     //-------------------------------------------------------------------------

@@ -73,6 +73,13 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
+    // 0 : everything was given to the system.
+    size_t GetPendingSendSize() {
+        return client_ctx_.pending_send_size;
+    }
+
+    //-------------------------------------------------------------------------
     SOCKET_T  GetSocket () {
         return  client_ctx_.socket ; 
     }

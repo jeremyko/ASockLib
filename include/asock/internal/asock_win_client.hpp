@@ -52,6 +52,9 @@ public :
             err_msg_ = "not connected";
             return false;
         }
+        if (IsPendingSendFull(&client_ctx_, len)) {
+            return false;
+        }
         ST_HEADER header;
         BuildHeader(&header, len);
         bool is_batched = false;
@@ -89,6 +92,12 @@ public :
             return false;
         }
         return true;
+    }
+    //-------------------------------------------------------------------------
+    // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
+    // 0 : everything was given to the system.
+    size_t GetPendingSendSize() {
+        return client_ctx_.pending_send_size;
     }
     //-------------------------------------------------------------------------
     SOCKET_T  GetSocket () { 
@@ -191,6 +200,8 @@ protected :
             memcpy(pending_sent.pending_sent_data, data_buffer + total_sent,
                    pending_sent.pending_sent_len);
             client_ctx_.pending_send_deque.push_back(pending_sent);
+            client_ctx_.pending_send_size +=
+                pending_sent.pending_sent_len + PENDING_SEND_ITEM_SIZE;
         }
         return true;
     }
@@ -237,11 +248,14 @@ protected :
             } else if((size_t)sent_len < pending_sent.pending_sent_len) {
                 //TCP : partial sent ---> 남은 부분을 앞으로 이동
                 pending_sent.pending_sent_len -= sent_len;
+                client_ctx_.pending_send_size -= sent_len;
                 memmove(pending_sent.pending_sent_data,
                         pending_sent.pending_sent_data + sent_len,
                         pending_sent.pending_sent_len);
                 return true; //next time
             }
+            client_ctx_.pending_send_size -=
+                pending_sent.pending_sent_len + PENDING_SEND_ITEM_SIZE;
             delete [] pending_sent.pending_sent_data;
             client_ctx_.pending_send_deque.pop_front();
         } //while

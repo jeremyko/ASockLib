@@ -77,6 +77,21 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // How much memory does the data use that waits to be sent to this client?
+    // See SetMaxPendingSendSize(). 0 : everything was given to the system.
+    // Returns false if that connection is closed.
+    bool GetPendingSendSizeById(uint64_t connection_id, size_t* pending_size) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        *pending_size = ctx_ptr->pending_send_size;
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     bool  IsServerRunning(){
         return is_server_running_;
     }

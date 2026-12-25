@@ -108,6 +108,33 @@ connection is still open. Release builds (`NDEBUG`) do not check. Define
 Read `connection_id` within a callback. `SendDataById()` is safe even if the client
 disconnects or the server stops at the same moment.
 
+## When the peer receives slowly
+
+Data that the system can not take immediately waits in memory, for each connection.
+The limit is **64MB per connection** by default. If a packet does not fit, `SendData()`,
+`SendDataById()` and `SendToServer()` return `false` and nothing of this packet is sent.
+The connection stays open, so you decide: try again later, drop the packet, or give up.
+
+```cpp
+server.SetMaxPendingSendSize(4 * 1024 * 1024); // before RunTcpServer()
+
+size_t waiting = 0;
+if (!server.GetPendingSendSizeById(id, &waiting)) {
+    // the connection is closed
+} else if (waiting > 1024 * 1024) {
+    // the client is slow : send less
+}
+```
+
+- Choose a lower limit if you have many clients: the limit applies to each of them.
+- Clients use `client.SetMaxPendingSendSize()` and `client.GetPendingSendSize()`.
+- The size is the memory in use, so every waiting packet counts a little more than its
+  data (up to a few hundred bytes).
+- If nothing is waiting, a packet is always accepted, even if it is larger than the limit.
+- `0` means no limit: the memory grows as long as the peer does not receive.
+- Do not wait within a callback until everything is sent. On Linux and macOS, the
+  same thread sends the waiting data.
+
 ## Send batching (TCP, IPC)
 
 `SetSendBatching(true)` collects the packets you send within the receive callback

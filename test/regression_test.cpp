@@ -250,6 +250,15 @@ class RawSocket {
     Socket sock_;
 };
 
+// Different content for every packet
+std::string MakePattern(size_t index, size_t len) {
+    std::string data(len, '\0');
+    for (size_t i = 0; i < len; i++) {
+        data[i] = static_cast<char>('a' + (index * 7 + i) % 26);
+    }
+    return data;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 struct TcpEchoServer {
     // The server must be the last member : it is destroyed first.
@@ -1350,6 +1359,183 @@ TEST_F(RegressionTest, SendByIdWhileClientsComeAndGo) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// The limit of data waiting to be sent
+////////////////////////////////////////////////////////////////////////////////
+// The peer does not receive. Sends until a packet is refused, returns the bytes that
+// were accepted. (empty : nothing was refused)
+std::string SendUntilRefused(const std::function<bool(const std::string&)>& send,
+                             size_t packet_len, size_t max_cnt = 1000) {
+    std::string accepted;
+    for (size_t i = 0; i < max_cnt; i++) {
+        const std::string data = MakePattern(i, packet_len);
+        if (!send(data)) {
+            return accepted;
+        }
+        accepted += MakePacket(data);
+    }
+    return std::string();
+}
+
+TEST_F(RegressionTest, ServerPendingSendLimit) {
+    const int port = FreePort();
+    const size_t max_size = 4 * 1024 * 1024;
+    std::atomic<uint64_t> id{0};
+    ASockTcpServer server;
+    server.SetMaxPendingSendSize(max_size);
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { id = ctx_ptr->connection_id; });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    size_t size = 1;
+    EXPECT_TRUE(server.GetPendingSendSizeById(id, &size));
+    EXPECT_EQ(size, 0u);
+    std::string accepted = SendUntilRefused([&](const std::string& data) {
+        return server.SendDataById(id, data.data(), data.length());
+    }, 100000);
+    ASSERT_FALSE(accepted.empty());
+    EXPECT_TRUE(server.GetPendingSendSizeById(id, &size));
+    EXPECT_LE(size, max_size);
+    EXPECT_GT(size, max_size - 300000);
+    // The connection is still open, and exactly the accepted packets arrive.
+    EXPECT_EQ(server.GetCountOfClients(), 1);
+    EXPECT_TRUE(RecvAll(peer, accepted.length()) == accepted);
+    EXPECT_TRUE(WaitFor([&] {
+        return server.GetPendingSendSizeById(id, &size) && size == 0;
+    }));
+    EXPECT_TRUE(server.SendDataById(id, "again", 5));
+    EXPECT_TRUE(RecvAll(peer, MakePacket("again").length()) == MakePacket("again"));
+    peer.Close();
+    EXPECT_TRUE(WaitFor([&] { return !server.GetPendingSendSizeById(id, &size); }));
+    server.StopServer();
+}
+
+TEST_F(RegressionTest, ClientPendingSendLimit) {
+    const unsigned short port = FreePort();
+    const size_t max_size = 4 * 1024 * 1024;
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    ASockTcpClient client;
+    client.SetMaxPendingSendSize(max_size);
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    const std::function<bool(const std::string&)> send = [&](const std::string& data) {
+        return client.SendToServer(data.data(), data.length());
+    };
+    const std::string accepted = SendUntilRefused(send, 100000);
+    ASSERT_FALSE(accepted.empty());
+    EXPECT_LE(client.GetPendingSendSize(), max_size);
+    EXPECT_GT(client.GetPendingSendSize(), max_size - 300000);
+    EXPECT_TRUE(client.IsConnected());
+    EXPECT_TRUE(RecvAll(peer, accepted.length()) == accepted);
+    EXPECT_TRUE(WaitFor([&] { return client.GetPendingSendSize() == 0; }));
+    // What is still waiting is dropped with the connection.
+    ASSERT_FALSE(SendUntilRefused(send, 100000).empty());
+    client.Disconnect();
+    EXPECT_EQ(client.GetPendingSendSize(), 0u);
+}
+
+// Tiny packets need more memory than their data : this must be limited too.
+TEST_F(RegressionTest, PendingSendLimitCountsTinyPackets) {
+    const int port = FreePort();
+    const size_t max_size = 1024 * 1024;
+    std::atomic<uint64_t> id{0};
+    ASockTcpServer server;
+    server.SetMaxPendingSendSize(max_size);
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { id = ctx_ptr->connection_id; });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    // fill the socket buffer
+    const std::string data(100000, 'a');
+    std::string expected;
+    for (int i = 0; i < 1000; i++) {
+        size_t size = 0;
+        ASSERT_TRUE(server.GetPendingSendSizeById(id, &size));
+        if (size > 0) {
+            break;
+        }
+        ASSERT_TRUE(server.SendDataById(id, data.data(), data.length()));
+        expected += MakePacket(data);
+        SleepMs(1);
+    }
+    const std::string accepted = SendUntilRefused([&](const std::string& tiny) {
+        return server.SendDataById(id, tiny.data(), tiny.length());
+    }, 1, 1000000);
+    ASSERT_FALSE(accepted.empty());
+    EXPECT_LE(accepted.length() / MakePacket("a").length(),
+              max_size / asock::PENDING_SEND_ITEM_SIZE);
+    expected += accepted;
+    EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+    server.StopServer();
+}
+
+// A single packet is always accepted if nothing is waiting. 0 means no limit.
+TEST_F(RegressionTest, PendingSendLimitSpecialCases) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    const std::string big(20 * 1024 * 1024, 'b');
+    ASockTcpClient client;
+    client.SetMaxPendingSendSize(1000);
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    // Windows takes the first big packets completely, even if nobody receives.
+    std::string expected;
+    for (int i = 0; i < 5 && client.GetPendingSendSize() == 0; i++) {
+        EXPECT_TRUE(client.SendToServer(big.data(), big.length()));
+        expected += MakePacket(big);
+    }
+    EXPECT_GT(client.GetPendingSendSize(), 1000u);
+    EXPECT_FALSE(client.SendToServer("x", 1));
+    EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+    client.Disconnect();
+
+    ASockTcpClient unlimited;
+    unlimited.SetMaxPendingSendSize(0);
+    ASSERT_TRUE(unlimited.InitTcpClient(LOCAL_IP, port));
+    RawSocket next_peer(listener.Accept());
+    for (int i = 0; i < 7; i++) { // more than the default limit
+        EXPECT_TRUE(unlimited.SendToServer(big.data(), big.length()));
+    }
+    EXPECT_GT(unlimited.GetPendingSendSize(), asock::DEFAULT_MAX_PENDING_SEND_SIZE);
+    unlimited.Disconnect();
+}
+
+// With batching, SendData must not return true for a packet that is refused later.
+TEST_F(RegressionTest, PendingSendLimitWithBatching) {
+    const int port = FreePort();
+    const size_t max_size = 1024 * 1024;
+    std::string accepted;
+    std::atomic<bool> is_done{false};
+    std::atomic<size_t> size{0};
+    ASockTcpServer server;
+    server.SetSendBatching(true);
+    server.SetMaxPendingSendSize(max_size);
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        accepted = SendUntilRefused([&](const std::string& data) {
+            return server.SendData(ctx_ptr, data.data(), data.length());
+        }, 10000, 10000);
+        size = ctx_ptr->pending_send_size.load();
+        is_done = true;
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("go"));
+    ASSERT_TRUE(WaitFor([&] { return is_done.load(); }, 20000));
+    ASSERT_FALSE(accepted.empty());
+    EXPECT_LE(size, max_size);
+    EXPECT_EQ(server.GetCountOfClients(), 1);
+    EXPECT_TRUE(RecvAll(peer, accepted.length()) == accepted);
+    server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Sending and receiving without copying
 ////////////////////////////////////////////////////////////////////////////////
 // The bytes must be the same on every platform.
@@ -1378,15 +1564,6 @@ TEST_F(RegressionTest, HeaderIsBigEndian) {
         memcpy(buffer + 1, item.bytes, sizeof(item.bytes));
         EXPECT_EQ(asock::ParseHeader(buffer + 1), item.len);
     }
-}
-
-// Different content for every packet
-std::string MakePattern(size_t index, size_t len) {
-    std::string data(len, '\0');
-    for (size_t i = 0; i < len; i++) {
-        data[i] = static_cast<char>('a' + (index * 7 + i) % 26);
-    }
-    return data;
 }
 
 // Packets that continue at the front of the receive buffer

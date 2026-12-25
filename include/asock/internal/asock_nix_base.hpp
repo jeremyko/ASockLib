@@ -134,6 +134,19 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // Upper limit of the memory for data that waits to be sent, for each connection.
+    // Data waits if the peer receives more slowly than you send.
+    // If a packet does not fit, SendData(), SendDataById() and SendToServer() return
+    // false and nothing of this packet is sent. The connection stays open : try again
+    // later, drop the packet or close the connection.
+    // If nothing is waiting, a packet is always accepted, even if it is larger.
+    // 0 : no limit. The memory grows as long as the peer does not receive.
+    // Call this before running the server / connecting the client.
+    void SetMaxPendingSendSize(size_t max_pending_send_size) {
+        max_pending_send_size_ = max_pending_send_size;
+    }
+
+    //-------------------------------------------------------------------------
     // Collects the packets sent within the receive callback, and sends them at once.
     // TCP, IPC only. Off by default.
     // Turn it on only if all of these are true :
@@ -229,6 +242,7 @@ private:
                 ctx_ptr->pending_send_deque.pop_back();
                 return false;
             }
+            ctx_ptr->pending_send_size += total_len + PENDING_SEND_ITEM_SIZE;
             return true;
         }
         size_t total_sent = 0;
@@ -277,6 +291,7 @@ private:
                         return false;
                     }
                     ctx_ptr->is_sent_pending = true;
+                    ctx_ptr->pending_send_size += remained_len + PENDING_SEND_ITEM_SIZE;
                     return true;
                 } else if ( errno != EINTR ) {
                     // err_msg_ need lock for multithread
@@ -430,6 +445,7 @@ protected :
     ENUM_SOCK_USAGE sock_usage_ {asock::SOCK_USAGE_UNKNOWN};
     size_t  max_data_len_ {0};
     size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN};
+    size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE};
     bool    is_send_batching_ {false};
     LastErrMsg  err_msg_ ;
     int         connect_timeout_secs_ {10};
@@ -444,6 +460,23 @@ protected :
 #endif
 
     //-------------------------------------------------------------------------
+    // ctx_lock must be held. Must be checked before a packet is accepted.
+    bool IsPendingSendFull(Context* ctx_ptr, size_t len) {
+        const size_t pending_size = ctx_ptr->pending_send_size;
+        if (max_pending_send_size_ == 0 || pending_size == 0) {
+            return false;
+        }
+        // The collected packets were already accepted, they will be waiting too.
+        const size_t batch_len = ctx_ptr->send_batch ? ctx_ptr->send_batch->size() : 0;
+        if (pending_size + batch_len + HEADER_SIZE + len + PENDING_SEND_ITEM_SIZE <=
+            max_pending_send_size_) {
+            return false;
+        }
+        err_msg_ = "send error [too much data is waiting to be sent]";
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     // ctx_lock must be held
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
@@ -452,6 +485,9 @@ protected :
         }
         if(!ctx_ptr->is_connected || ctx_ptr->socket < 0) {
             err_msg_ = "send error [not connected]";
+            return false;
+        }
+        if (IsPendingSendFull(ctx_ptr, len)) {
             return false;
         }
         size_t total_len = len + HEADER_SIZE;
@@ -517,6 +553,7 @@ protected :
             ctx_ptr->pending_send_deque.pop_front();
         }
         ctx_ptr->is_sent_pending = false;
+        ctx_ptr->pending_send_size = 0;
     }
 
     //-------------------------------------------------------------------------
@@ -581,8 +618,10 @@ protected :
                                 pending_sent.pending_sent_len, SEND_FLAGS) ;
             }
             if( sent_len > 0 ) {
+                ctx_ptr->pending_send_size -= sent_len;
                 if((size_t)sent_len == pending_sent.pending_sent_len) {
                     //LOG("all pending sent :" + std::to_string(pending_sent.pending_sent_len));
+                    ctx_ptr->pending_send_size -= PENDING_SEND_ITEM_SIZE;
                     delete [] pending_sent.pending_sent_data;
                     ctx_ptr->pending_send_deque.pop_front();
                     if(ctx_ptr->pending_send_deque.empty()) {
@@ -623,6 +662,8 @@ protected :
                         return false; //error : 해당 연결만 종료
                     }
                     // udp server : 전송 불가한 datagram 하나만 버리고 계속 동작한다
+                    ctx_ptr->pending_send_size -=
+                        pending_sent.pending_sent_len + PENDING_SEND_ITEM_SIZE;
                     delete [] pending_sent.pending_sent_data;
                     ctx_ptr->pending_send_deque.pop_front();
                     if(ctx_ptr->pending_send_deque.empty()) {

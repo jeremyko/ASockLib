@@ -159,6 +159,8 @@ typedef struct _Context_ {
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
     std::thread::id    send_batch_thread_id;
+    // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
+    std::atomic<size_t> pending_send_size {0};
     // Set for each client connection of a TCP, IPC server. It is never used again, not
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t        connection_id {0};
@@ -208,12 +210,25 @@ typedef struct _Context_ {
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
     std::thread::id    send_batch_thread_id;
+    // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
+    std::atomic<size_t> pending_send_size {0};
     // Set for each client connection of a TCP, IPC server. It is never used again, not
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t     connection_id {0};
 } Context ;
 
 #endif //WIN32
+
+//-----------------------------------------------------------------------------
+// See SetMaxPendingSendSize().
+const size_t DEFAULT_MAX_PENDING_SEND_SIZE = 64 * 1024 * 1024;
+// Every waiting packet needs this much memory in addition to its data (about).
+// Without counting it, many tiny packets would use far more memory than the limit.
+#ifdef WIN32
+const size_t PENDING_SEND_ITEM_SIZE = sizeof(PER_IO_DATA) + 32;
+#else
+const size_t PENDING_SEND_ITEM_SIZE = sizeof(PENDING_SENT) + 32;
+#endif
 
 //-----------------------------------------------------------------------------
 // Warns if a server calls SendData(Context*) outside of the callbacks of that

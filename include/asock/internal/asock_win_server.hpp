@@ -78,6 +78,20 @@ public :
         return SendDataLocked(ctx_ptr, data_ptr, len);
     }
     //-------------------------------------------------------------------------
+    // How much memory does the data use that waits to be sent to this client?
+    // See SetMaxPendingSendSize(). 0 : everything was given to the system.
+    // Returns false if that connection is closed.
+    bool GetPendingSendSizeById(uint64_t connection_id, size_t* pending_size) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        *pending_size = ctx_ptr->pending_send_size;
+        return true;
+    }
+    //-------------------------------------------------------------------------
     bool IsServerRunning(){
         return is_server_running_;
     }
@@ -434,6 +448,9 @@ private :
             err_msg_ = "send error [not connected]";
             return false;
         }
+        if (IsPendingSendFull(ctx_ptr, len)) {
+            return false;
+        }
         ST_HEADER header;
         BuildHeader(&header, len);
         bool is_batched = false;
@@ -484,6 +501,8 @@ private :
         per_send_io_data->wsabuf.len = (ULONG)(total_len - already_sent);
         per_send_io_data->total_send_len = total_len - already_sent;
         per_send_io_data->sent_len = 0;
+        // It stays in memory until the send completes, see ReleaseSendIoData().
+        ctx_ptr->pending_send_size += per_send_io_data->total_send_len + PENDING_SEND_ITEM_SIZE;
         return IssueSend(ctx_ptr, per_send_io_data);
     }
     //-------------------------------------------------------------------------
@@ -512,6 +531,12 @@ private :
         return true;
     }
     //-------------------------------------------------------------------------
+    // The data was sent, or it can not be sent any more.
+    void ReleaseSendIoData(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
+        ctx_ptr->pending_send_size -= per_io_ctx->total_send_len + PENDING_SEND_ITEM_SIZE;
+        PushPerIoDataToCache(per_io_ctx);
+    }
+    //-------------------------------------------------------------------------
     // ctx_lock must be held
     bool IssueSend(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
         SecureZeroMemory((PVOID)&per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
@@ -535,7 +560,7 @@ private :
             if (WSA_IO_PENDING != last_err) {
                 ctx_ptr->send_ref_cnt--;
                 BuildErrMsgString(last_err);
-                PushPerIoDataToCache(per_io_ctx);
+                ReleaseSendIoData(ctx_ptr, per_io_ctx);
                 if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
                     // The outstanding recv completes -> TerminateClient is invoked there.
                     shutdown(ctx_ptr->socket, SD_BOTH);
@@ -715,6 +740,7 @@ private :
         ctx_ptr->sock_id_copy = INVALID_SOCKET;
         ctx_ptr->send_ref_cnt = 0;
         ctx_ptr->recv_ref_cnt = 0;
+        ctx_ptr->pending_send_size = 0;
         ctx_ptr->per_recv_io_ctx->wsabuf.buf = NULL;
         ctx_ptr->per_recv_io_ctx->wsabuf.len = 0;
         ctx_ptr->per_recv_io_ctx->io_type = EnumIOType::IO_UNKNOWN;
@@ -953,7 +979,7 @@ private :
                          DWORD bytes_transferred, int err) {
         if (err != 0) {
             DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
-            PushPerIoDataToCache(per_io_ctx);
+            ReleaseSendIoData(ctx_ptr, per_io_ctx);
             if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
                 TerminateClient(ctx_ptr, false); //force close
             }
@@ -972,7 +998,7 @@ private :
                     per_io_ctx->wsabuf.len -= bytes_transferred;
                     is_ok = IssueSend(ctx_ptr, per_io_ctx);
                 } else {
-                    PushPerIoDataToCache(per_io_ctx);
+                    ReleaseSendIoData(ctx_ptr, per_io_ctx);
                 }
             }
             if (!is_ok) {
@@ -980,7 +1006,7 @@ private :
             }
             return;
         }
-        PushPerIoDataToCache(per_io_ctx);
+        ReleaseSendIoData(ctx_ptr, per_io_ctx);
     }
 
 private :
