@@ -247,16 +247,12 @@ You can find composition usage and udp, domain socket example too.
 //This is an inheritance usage.  
 #include "asock/asock_tcp_server.hpp"
 
-#define DEFAULT_PACKET_SIZE 1024
 class Server : public asock::ASockTcpServer {
   private:
     bool OnRecvedCompleteData(asock::Context* context_ptr,
                               const char* const data_ptr, size_t len) override {
         //user specific : - your whole data has arrived.
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet, data_ptr,len );
-        packet[len] = '\0';
-        std::cout << "recved [" << packet << "]\n";
+        std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
         if(! SendData(context_ptr, data_ptr, len) ) {
             std::cerr << GetLastErrMsg() <<"\n"; 
             return false;
@@ -293,16 +289,12 @@ int main(int argc, char* argv[]) {
 //This is an inheritance usage.  
 #include "asock/asock_tcp_client.hpp"
 
-#define DEFAULT_PACKET_SIZE 1024
 class Client : public asock::ASockTcpClient {
   private:
     bool OnRecvedCompleteData(asock::Context* ,
                               const char* const data_ptr, size_t len) override {
         //user specific : - your whole data has arrived.
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet,data_ptr ,len);
-        packet[len] = '\0';
-        std::cout << "server response [" << packet << "]\n";
+        std::cout << "server response [" << std::string(data_ptr, len) << "]\n";
         return true;
     }
     void OnDisconnectedFromServer() override {
@@ -317,16 +309,14 @@ int main(int argc, char* argv[]) {
         std::cerr << client.GetLastErrMsg() <<"\n"; 
         exit(EXIT_FAILURE);
     }
-    std::string user_msg  {""}; 
-    while( client.IsConnected() ) {
-        std::cin.clear();
-        getline(std::cin, user_msg); 
-        int msg_len = user_msg.length();
-        if(msg_len>0) {
-            if(! client.SendToServer(user_msg.c_str(), msg_len) ) {
-                std::cerr << client.GetLastErrMsg() <<"\n"; 
-                exit(EXIT_FAILURE);
-            }
+    std::string user_msg;
+    while( getline(std::cin, user_msg) && client.IsConnected() ) {
+        if(user_msg.empty()) {
+            continue;
+        }
+        if(! client.SendToServer(user_msg.c_str(), user_msg.length()) ) {
+            std::cerr << client.GetLastErrMsg() <<"\n"; 
+            exit(EXIT_FAILURE);
         }
     } //while
     exit(EXIT_SUCCESS);

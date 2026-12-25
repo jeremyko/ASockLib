@@ -4,8 +4,6 @@
 #include <csignal>
 #include "asock/asock_ipc_server.hpp"
 
-// The buffer must be large enough to hold the entire data.
-#define DEFAULT_PACKET_SIZE 1024
 ///////////////////////////////////////////////////////////////////////////////
 class Server {
   public:
@@ -51,10 +49,7 @@ class Server {
                               const char* const data_ptr, size_t len ) {
         //user specific : your whole data has arrived.
         // this is echo server
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet,data_ptr,len );
-        packet[len] = '\0';
-        std::cout << "recved [" << packet << "]\n";
+        std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
         if(! server_.SendData(context_ptr, data_ptr, len) ) {
             std::cerr << GetLastErrMsg() <<"\n"; 
             exit(EXIT_FAILURE);

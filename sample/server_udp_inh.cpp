@@ -24,10 +24,7 @@ class Server : public asock::ASockUdpServer {
   private:
     bool OnRecvedCompleteData(asock::Context* context_ptr,const char* const data_ptr, size_t len) override {
         //user specific : - your whole data has arrived.
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet,data_ptr,len );
-        packet[len] = '\0';
-        std::cout << "recved [" << packet << "]\n";
+        std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
         // this is echo server
         if(! SendData(context_ptr, data_ptr, len) ) {
             std::cerr << GetLastErrMsg() <<"\n"; 

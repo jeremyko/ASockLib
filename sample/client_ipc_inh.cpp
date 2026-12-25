@@ -6,8 +6,6 @@
 #include <csignal>
 #include "asock/asock_ipc_client.hpp"
 
-// The buffer must be large enough to hold the entire data.
-#define DEFAULT_PACKET_SIZE 1024
 ///////////////////////////////////////////////////////////////////////////////
 class Client : public asock::ASockIpcClient
 {
@@ -28,10 +26,7 @@ class Client : public asock::ASockIpcClient
     static Client* this_instance_ ;
     bool OnRecvedCompleteData(asock::Context* , const char* const data_ptr, size_t len) override {
         //user specific : - your whole data has arrived.
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet,data_ptr, len );
-        packet[len] = '\0';
-        std::cout << "server response [" << packet << "]\n";
+        std::cout << "server response [" << std::string(data_ptr, len) << "]\n";
         return true;
     }
     void OnDisconnectedFromServer() override {
@@ -55,16 +50,14 @@ int main(int argc, char* argv[]) {
         exit(EXIT_FAILURE);
     }
     std::cout << "client started" << "\n";
-    std::string user_msg  {""}; 
-    while( client.IsConnected() ) {
-        std::cin.clear();
-        getline(std::cin, user_msg); 
-        int msg_len = (int)user_msg.length();
-        if(msg_len>0) {
-            if(! client.SendToServer(user_msg.c_str(),user_msg.length()) ) {
-                std::cerr << client.GetLastErrMsg() <<"\n"; 
-                exit(EXIT_FAILURE);
-            }
+    std::string user_msg;
+    while( getline(std::cin, user_msg) && client.IsConnected() ) {
+        if(user_msg.empty()) {
+            continue;
+        }
+        if(! client.SendToServer(user_msg.c_str(), user_msg.length()) ) {
+            std::cerr << client.GetLastErrMsg() <<"\n"; 
+            exit(EXIT_FAILURE);
         }
     }
     std::cout << "client exit...\n";

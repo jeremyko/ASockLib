@@ -6,9 +6,6 @@
 #include <csignal>
 #include "asock/asock_tcp_client.hpp"
 
-// The buffer must be large enough to hold the entire data.
-#define DEFAULT_PACKET_SIZE 1024
-
 ///////////////////////////////////////////////////////////////////////////////
 class Client {
   public:
@@ -52,10 +49,7 @@ class Client {
     asock::ASockTcpClient client_ ; //composite usage
     bool OnRecvedCompleteData(asock::Context* , const char* const data_ptr, size_t len) {
         //user specific : your whole data has arrived.
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet, data_ptr,len );
-        packet[len] = '\0';
-        std::cout << "server response [" << packet << "]\n";
+        std::cout << "server response [" << std::string(data_ptr, len) << "]\n";
         return true;
     }
     void OnDisconnectedFromServer() {
@@ -73,16 +67,14 @@ int main(int , char* []) {
         exit(EXIT_FAILURE);
     }
     std::cout << "client started" << "\n";
-    std::string user_msg  {""}; 
-    while( client.IsConnected() ) {
-        std::cin.clear();
-        getline(std::cin, user_msg); 
-        size_t msg_len = user_msg.length();
-        if(msg_len>0) {
-            if(! client.SendToServer(user_msg.c_str(),msg_len) ) {
-                std::cerr << client.GetLastErrMsg() <<"\n"; 
-                exit(EXIT_FAILURE);
-            }
+    std::string user_msg;
+    while( getline(std::cin, user_msg) && client.IsConnected() ) {
+        if(user_msg.empty()) {
+            continue;
+        }
+        if(! client.SendToServer(user_msg.c_str(), user_msg.length()) ) {
+            std::cerr << client.GetLastErrMsg() <<"\n"; 
+            exit(EXIT_FAILURE);
         }
     } //while
     std::cout << "client exit...\n";

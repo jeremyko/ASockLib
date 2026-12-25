@@ -44,10 +44,7 @@ class Server {
   private:
     bool OnRecvedCompleteData(asock::Context* context_ptr,const char* const data_ptr, size_t len) {
         //user specific : your whole data has arrived. 
-        char packet[DEFAULT_PACKET_SIZE];
-        memcpy(&packet, data_ptr, len);
-        packet[len] = '\0';
-        std::cout << "recved [" << packet << "]\n";
+        std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
         //this is echo server
         if(! server_.SendData(context_ptr, data_ptr, len) ) {
             std::cerr << GetLastErrMsg() <<"\n"; 
