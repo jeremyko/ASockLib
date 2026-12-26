@@ -1962,7 +1962,6 @@ TEST_F(RegressionTest, ServerThreadsNoHandleLeak) {
     EXPECT_LE(CountOpenHandles(), before + 5);
 }
 
-#ifndef __APPLE__ // always 1 thread
 // Returns true if the callbacks of 4 clients were running at the same time.
 template <typename SERVER>
 bool AreCallbacksConcurrent(SERVER& server, const std::function<bool()>& run,
@@ -2057,7 +2056,6 @@ TEST_F(RegressionTest, ServerThreadsServeOthersWhileOneIsBusy) {
         server.StopServer();
     }
 }
-#endif
 
 #ifndef _WIN32
 // Programs that do not protect their data rely on this.

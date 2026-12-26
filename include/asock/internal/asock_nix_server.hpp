@@ -123,7 +123,7 @@ public :
     // With more than 1, the callbacks of different clients are invoked at the same time :
     // protect the data that they share (std::mutex, std::atomic).
     // With 1, all callbacks of this server are invoked one after another.
-    // No effect on UDP and on macOS : they always use 1 thread.
+    // No effect on UDP : it always uses 1 thread.
     // Call this before running the server. Returns false if it is running, or if
     // thread_cnt is 0.
     bool SetServerThreadCount(size_t thread_cnt = GetCpuCoreCount()) {
@@ -180,6 +180,9 @@ private:
         int     wake_fd {-1};  // signaled if new_clients is not empty
         Context wake_ctx ;
         std::vector<struct epoll_event> events ;
+#else
+        int     kq_fd   {-1};
+        std::vector<struct kevent> events ;
 #endif
         ServerLoop() {}
         ~ServerLoop() {
@@ -192,6 +195,10 @@ private:
             }
             if (ep_fd != -1) {
                 close(ep_fd);
+            }
+#else
+            if (kq_fd != -1) {
+                close(kq_fd);
             }
 #endif
         }
@@ -239,16 +246,6 @@ private:
             std::lock_guard<std::mutex> lock(p.second->ctx_lock);
             p.second->is_connected = false;
         }
-#ifdef __APPLE__
-        if ( kq_events_ptr_ ){
-            delete [] kq_events_ptr_;
-            kq_events_ptr_=nullptr;
-        }
-        if (kq_fd_ != -1) {
-            close(kq_fd_);
-            kq_fd_ = -1;
-        }
-#endif
         loops_.clear();
         if (listen_socket_ >= 0) {
             close(listen_socket_);
@@ -342,27 +339,33 @@ private:
         if(write(target->wake_fd, &one, sizeof(one)) < 0) {
             err_msg_ = "eventfd write error [" + std::string(strerror(errno)) + "]";
         }
+#else
+        struct kevent wake_event;
+        EV_SET(&wake_event, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+        if(kevent(target->kq_fd, &wake_event, 1, NULL, 0, NULL) == -1) {
+            err_msg_ = "kevent error [" + std::string(strerror(errno)) + "]";
+        }
 #endif
     }
 
-#ifdef __linux__
     //-------------------------------------------------------------------------
     // Clients that were accepted by other threads
     void AddHandedOverClients(ServerLoop* loop) {
         std::vector<SOCKET_T> new_clients;
         {//lock scope
             std::lock_guard<std::mutex> lock(loop->lock);
+#ifdef __linux__
             uint64_t wake_cnt = 0;
             if(read(loop->wake_fd, &wake_cnt, sizeof(wake_cnt)) < 0) {
                 DBG_LOG("eventfd read error");
             }
+#endif
             new_clients.swap(loop->new_clients);
         }
         for (SOCKET_T client_fd : new_clients) {
             AddNewClient(client_fd, loop);
         }
     }
-#endif
 
     //-------------------------------------------------------------------------
     // The calling thread handles this client from now on.
@@ -383,7 +386,7 @@ private:
 #ifdef __linux__
             client_context_ptr->ep_fd = loop->ep_fd;
 #else
-            (void)loop;
+            client_context_ptr->kq_fd = loop->kq_fd;
 #endif
             client_context_ptr->is_connected = true;
         }
@@ -484,8 +487,9 @@ private:
 #endif
         while(is_need_server_run_) {
 #ifdef __APPLE__
-            int event_cnt = kevent(kq_fd_, NULL, 0, 
-                                   kq_events_ptr_, max_event_,
+            struct kevent* kq_events = loop->events.data();
+            int event_cnt = kevent(loop->kq_fd, NULL, 0, 
+                                   kq_events, (int)loop->events.size(),
                                    &ts);
             if (event_cnt < 0) {
                 if (errno == EINTR) {
@@ -512,7 +516,11 @@ private:
             //DBG_LOG("--->> event count : " << event_cnt);
             for (int i = 0; i < event_cnt; i++) {
 #ifdef __APPLE__
-                if ((int)kq_events_ptr_[i].ident == listen_socket_) {
+                if (kq_events[i].filter == EVFILT_USER) {
+                    AddHandedOverClients(loop);
+                    continue;
+                }
+                if ((int)kq_events[i].ident == listen_socket_) {
 #elif __linux__
                 if (ep_events[i].data.ptr == &loop->wake_ctx) {
                     AddHandedOverClients(loop);
@@ -526,18 +534,18 @@ private:
                     }
                 } else {
 #ifdef __APPLE__
-                    Context* ctx_ptr = (Context*)kq_events_ptr_[i].udata;
-                    if (ctx_ptr->socket != (SOCKET_T)kq_events_ptr_[i].ident) {
+                    Context* ctx_ptr = (Context*)kq_events[i].udata;
+                    if (ctx_ptr == nullptr) {
                         // read, write are separate events in kqueue.
                         // already terminated by a former event of this loop.
                         continue;
                     }
                     // EV_EOF : unread data may still remain.
                     // -> RecvData returns false after all data has been read.
-                    bool is_readable = (EVFILT_READ == kq_events_ptr_[i].filter);
-                    bool is_writable = (EVFILT_WRITE == kq_events_ptr_[i].filter);
-                    bool is_error    = (kq_events_ptr_[i].flags & EV_ERROR) ||
-                                       (is_writable && (kq_events_ptr_[i].flags & EV_EOF));
+                    bool is_readable = (EVFILT_READ == kq_events[i].filter);
+                    bool is_writable = (EVFILT_WRITE == kq_events[i].filter);
+                    bool is_error    = (kq_events[i].flags & EV_ERROR) ||
+                                       (is_writable && (kq_events[i].flags & EV_EOF));
 #elif __linux__
                     Context* ctx_ptr = (Context*)ep_events[i].data.ptr ;
                     bool is_readable = ep_events[i].events & EPOLLIN;
@@ -557,6 +565,14 @@ private:
                         // only this client is closed. the server keeps running.
                         DBG_LOG("close ..");
                         TerminateClient(ctx_ptr); 
+#ifdef __APPLE__
+                        // Another thread may already use this Context for a new client.
+                        for (int k = i + 1; k < event_cnt; k++) {
+                            if (kq_events[k].udata == ctx_ptr) {
+                                kq_events[k].udata = nullptr;
+                            }
+                        }
+#endif
                     }
                 }
             }
@@ -567,7 +583,6 @@ private:
     //-------------------------------------------------------------------------
     void ServerThreadUdpRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
-        (void)loop;
         struct timespec ts;
         ts.tv_sec  =0;
         ts.tv_nsec =100000000;
@@ -580,7 +595,9 @@ private:
         }
         while(is_need_server_run_) {
 #ifdef __APPLE__
-            int event_cnt = kevent(kq_fd_, NULL, 0, kq_events_ptr_, max_event_, &ts);
+            struct kevent* kq_events = loop->events.data();
+            int event_cnt = kevent(loop->kq_fd, NULL, 0, kq_events,
+                                   (int)loop->events.size(), &ts);
             if (event_cnt < 0) {
                 if (errno == EINTR) {
                     continue; // interrupted by a signal
@@ -605,8 +622,8 @@ private:
 #endif
             for (int i = 0; i < event_cnt; i++) {
 #ifdef __APPLE__
-                bool is_readable = (EVFILT_READ == kq_events_ptr_[i].filter);
-                bool is_writable = (EVFILT_WRITE == kq_events_ptr_[i].filter);
+                bool is_readable = (EVFILT_READ == kq_events[i].filter);
+                bool is_writable = (EVFILT_WRITE == kq_events[i].filter);
 #elif __linux__
                 bool is_readable = ep_events[i].events & EPOLLIN;
                 bool is_writable = ep_events[i].events & EPOLLOUT;
@@ -661,6 +678,33 @@ private:
             loop->wake_ctx.socket = loop->wake_fd;
             loop->wake_ctx.ep_fd  = loop->ep_fd;
             if(!ControlEpoll (&loop->wake_ctx, EPOLLIN, EPOLL_CTL_ADD)){
+                return false;
+            }
+        }
+        return true;
+    }
+#else
+    //-------------------------------------------------------------------------
+    bool CreateServerLoops(size_t loop_cnt) {
+        for (size_t i = 0; i < loop_cnt; i++) {
+            loops_.push_back(std::unique_ptr<ServerLoop>(new ServerLoop()));
+            ServerLoop* loop = loops_.back().get();
+            loop->events.resize(max_event_);
+            loop->kq_fd = kqueue();
+            if (loop->kq_fd == -1) {
+                err_msg_ = "kqueue error ["  + std::string(strerror(errno)) + "]";
+                return false;
+            }
+            // Every thread accepts : a long callback of one thread does not delay it.
+            listen_context_ptr_->kq_fd = loop->kq_fd;
+            if(!ControlKq(listen_context_ptr_, EVFILT_READ, EV_ADD )) {
+                return false;
+            }
+            // Triggered by HandOverClient()
+            struct kevent wake_event;
+            EV_SET(&wake_event, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+            if(kevent(loop->kq_fd, &wake_event, 1, NULL, 0, NULL) == -1) {
+                err_msg_ = "kevent error [" + std::string(strerror(errno)) + "]";
                 return false;
             }
         }
@@ -786,27 +830,11 @@ private:
         listen_context_ptr_->socket = listen_socket_;
         listen_context_ptr_->is_connected = true;
 #endif
-#ifdef __APPLE__
-        kq_fd_ = kqueue();
-        if (kq_fd_ == -1) {
-            err_msg_ = "kqueue error ["  + std::string(strerror(errno)) + "]";
-            return false;
-        }
-        if(!ControlKq(listen_context_ptr_, EVFILT_READ, EV_ADD )) {
-            return false;
-        }
-#elif __linux__
         if(!CreateServerLoops(sock_usage_ == SOCK_USAGE_UDP_SERVER ? 1 : server_thread_cnt_)) {
             return false;
         }
-#endif
         is_need_server_run_ = true;
         is_server_running_  = true;
-#ifdef __APPLE__
-        kq_events_ptr_ = new struct kevent[max_event_];
-        memset(kq_events_ptr_, 0x00, sizeof(struct kevent) * max_event_);
-        loops_.push_back(std::unique_ptr<ServerLoop>(new ServerLoop()));
-#endif
         running_thread_cnt_ = loops_.size();
         try {
             for (size_t i = 0; i < loops_.size(); i++) {

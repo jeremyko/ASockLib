@@ -155,7 +155,6 @@ int main(int argc, char* argv[]) {
     if (buffer < bench::HEADER_LEN) {
         buffer = bench::HEADER_LEN;
     }
-#if !defined(__APPLE__)
     if (threads == 0) {
         threads = std::thread::hardware_concurrency();
 #if defined(__linux__)
@@ -165,7 +164,6 @@ int main(int argc, char* argv[]) {
         }
 #endif
     }
-#endif
     if (threads == 0) {
         threads = 1;
     }

@@ -48,10 +48,7 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
     if (threads == 0) { // the default of ASock
-        threads = 1;
-#if !defined(__APPLE__)
         threads = asock::GetCpuCoreCount();
-#endif
     }
     bench::ServeCommands(is_batch ? "asock_batch" : "asock", threads);
     server.StopServer();

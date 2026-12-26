@@ -161,6 +161,8 @@ typedef struct _Context_ {
     SOCKET_T        socket  {-1};
 #ifdef __linux__
     int             ep_fd   {-1}; // server only : epoll of the thread that handles this
+#else
+    int             kq_fd   {-1}; // server only : kqueue of the thread that handles this
 #endif
     CumBuffer* GetBuffer() {
         return & recv_buffer;

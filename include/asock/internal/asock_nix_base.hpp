@@ -884,7 +884,9 @@ protected :
         EV_SET(&kq_event, ctx_ptr->socket, events,fflags , 0, 0, ctx_ptr); 
         //udata = ctx_ptr
 
-        int result = kevent(kq_fd_, &kq_event, 1, NULL, 0, NULL);
+        // Every server thread has its own kqueue. A client has only one.
+        const int kq_fd = ctx_ptr->kq_fd != -1 ? ctx_ptr->kq_fd : kq_fd_;
+        int result = kevent(kq_fd, &kq_event, 1, NULL, 0, NULL);
         if (result == -1) {
             err_msg_ = "kevent error [" + std::string(strerror(errno)) + "]";
             return false; 

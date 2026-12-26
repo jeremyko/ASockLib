@@ -78,8 +78,8 @@ loadgen --host <ip of the server> --size 1024 --conns 100 --inflight 32
 - `asio_batch` answers all messages that are in the buffer with one send. That is only
   possible because an echo server returns exactly what it received. It shows how much
   could be gained by sending less often.
-- By default both use the same number of threads: the number of logical processors, 1 on
-  macOS. On Linux, only the processors of `--server-cpus` are counted.
+- By default both use the same number of threads: the number of logical processors.
+  On Linux, only the processors of `--server-cpus` are counted.
   Use `--asock-threads` and `--asio-threads` to change it.
 - `asock` and `asio` both send directly from the receive buffer. ASock copies a message only
   if it wraps around the end of the receive buffer, or if it can not be sent immediately.
