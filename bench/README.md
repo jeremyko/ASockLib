@@ -72,16 +72,11 @@ loadgen --host <ip of the server> --size 1024 --conns 100 --inflight 32
 
 ## What is compared
 
-- `asio` works like ASock: it answers every message with its own send.
-- `asock_batch` uses `SetSendBatching(true)`: packets sent in the receive callback are
-  collected and sent at once.
-- `asio_batch` answers all messages that are in the buffer with one send. That is only
-  possible because an echo server returns exactly what it received. It shows how much
-  could be gained by sending less often.
-- By default both use the same number of threads: the number of logical processors.
-  On Linux, only the processors of `--server-cpus` are counted.
-  Use `--asock-threads` and `--asio-threads` to change it.
-- `asock` and `asio` both send directly from the receive buffer. ASock copies a message only
-  if it wraps around the end of the receive buffer, or if it can not be sent immediately.
-- `asock_batch` copies every message once, to collect it. `asio_batch` does not copy : it sends
-  the received bytes as they are. A server that creates its own answers can not do that.
+- `asock` and `asio` answer every message with its own send.
+- `asio_batch` sends all received messages back at once, without copying them. Only an echo
+  server can do that, because its answers are the same as the received data. 
+- `asock_batch`, on the other hand, copies every answer once to collect them, and then sends
+  them at once (`SetSendBatching(true)`). This also works for a real server that creates its
+  own answers.
+- By default, both use the same number of threads: the number of logical processors
+  (on Linux, only those of `--server-cpus`).
