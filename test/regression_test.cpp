@@ -2057,7 +2057,6 @@ TEST_F(RegressionTest, ServerThreadsServeOthersWhileOneIsBusy) {
     }
 }
 
-#ifndef _WIN32
 // Programs that do not protect their data rely on this.
 TEST_F(RegressionTest, OneServerThreadRunsCallbacksOneByOne) {
     const int port = FreePort();
@@ -2094,7 +2093,6 @@ TEST_F(RegressionTest, OneServerThreadRunsCallbacksOneByOne) {
     EXPECT_FALSE(is_overlapped);
     server.StopServer();
 }
-#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 // Sending and receiving without copying

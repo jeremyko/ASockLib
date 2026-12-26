@@ -27,8 +27,7 @@ and the compiler does not warn you. Do one of these:
   server.SetServerThreadCount(1);
   ```
 
-Nothing changes on Windows: do not add this line there. The server already used all CPU
-cores, and with this line it would use fewer threads than before.
+Nothing changes on Windows: the server already used all CPU cores.
 The wire format is the same as in 2.x.
 
 ## Install and use asock in your project
@@ -100,24 +99,15 @@ data and closes the connection (UDP: the packet is dropped).
 
 ## Using several CPU cores (TCP, IPC server)
 
-The server uses as many threads as the PC has CPU cores. You do not have to do anything
-for that. To choose the number yourself, call `SetServerThreadCount()` before running the
-server:
+There are two ways. They are the same on all platforms.
 
-```cpp
-asock::ASockTcpServer server;
-server.SetServerThreadCount(4);
-server.RunTcpServer("127.0.0.1", 9990);
-```
+| | how | callbacks of different clients | data shared by callbacks |
+|---|---|---|---|
+| **Fastest** (default) | nothing to call | at the same time, on all CPU cores | **must be protected** |
+| **Simplest** | `server.SetServerThreadCount(1)` | one after another | no protection necessary |
 
-| | threads |
-|---|---|
-| not called, or `SetServerThreadCount()` | number of CPU cores |
-| `SetServerThreadCount(4)` | 4 |
-| `SetServerThreadCount(1)` | 1 |
-
-**With more than 1 thread, the callbacks of different clients run at the same time.**
-Protect the data that they share, otherwise it is damaged or the program crashes:
+**Fastest:** protect the data that the callbacks share, otherwise it is damaged or the
+program crashes:
 
 ```cpp
 std::atomic<int> total{0};          // not : int total = 0;
@@ -126,21 +116,26 @@ std::mutex users_lock;
 std::map<uint64_t, User> users;     // every access : std::lock_guard<std::mutex> lock(users_lock);
 ```
 
-- On Linux and macOS, `SetServerThreadCount(1)` makes all callbacks run one after another. Then this
-  protection is not necessary, unless your own threads use the data too.
-- On Windows, this protection is always necessary, even with 1 thread: another thread
-  accepts the clients and calls `OnClientConnected()`.
+**Simplest:** one line before running the server. But a callback that takes long delays all
+other clients.
+
+```cpp
+asock::ASockTcpServer server;
+server.SetServerThreadCount(1);
+server.RunTcpServer("127.0.0.1", 9990);
+```
+
+- If your own threads use the data too, protect it in both cases.
 - The receive callbacks of one client never run at the same time, and its packets stay in
   order.
-- On Linux and macOS, a client is handled by the same thread until it disconnects. If a callback
-  takes long, the other clients of that thread wait, but not the clients of other threads.
-- If your callbacks wait for something (a database, for example), more threads than CPU
-  cores can help. Measure your own case with [bench](bench/README.md).
-- On Linux, only the cores that the process may use are counted (`taskset`,
-  `docker run --cpuset-cpus`). But a limit of the CPU time (`docker run --cpus=2`) is not
-  noticed: the number is that of the whole PC. Choose it yourself: `SetServerThreadCount(2)`.
-- It has no effect on UDP servers: the callbacks run one after another.
-- It returns `false` if the server is already running, or if the number is 0.
+- UDP servers always call the callbacks one after another.
+
+Usually you do not need another number. Exceptions:
+
+- A container with a limit of the CPU time (`docker run --cpus=2`): the limit is not
+  noticed, and the server uses all cores of the PC. Call `SetServerThreadCount(2)`.
+- Your callbacks wait for something (a database, for example): more threads than CPU cores
+  can help. Measure your own case with [bench](bench/README.md).
 
 ## Sending later or from another thread (TCP, IPC server)
 

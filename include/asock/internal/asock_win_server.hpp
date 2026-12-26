@@ -119,9 +119,9 @@ public :
     // How many threads handle the clients? If this is not called, or without an
     // argument : the number of cpu cores.
     // The receive callbacks of one client are never invoked at the same time.
-    // The callbacks of different clients are invoked at the same time : protect the data
-    // that they share (std::mutex, std::atomic). This is necessary even with 1, because
-    // one more thread accepts the clients and invokes the connected callback.
+    // With more than 1, the callbacks of different clients are invoked at the same time :
+    // protect the data that they share (std::mutex, std::atomic).
+    // With 1, all callbacks of this server are invoked one after another.
     // Call this before running the server. Returns false if it is running, or if
     // thread_cnt is 0.
     bool SetServerThreadCount(size_t thread_cnt = GetCpuCoreCount()) {
@@ -280,6 +280,7 @@ protected :
     SOCKET_T          listen_socket_ {INVALID_SOCKET};
     size_t            max_event_  {0};
     size_t            server_thread_cnt_ {0}; // 0 : SetServerThreadCount() was not called
+    std::mutex        callback_lock_ ; // see LockCallback()
     std::vector<std::thread> worker_threads_;
     std::unordered_set<Context*> active_ctxs_; // in use = not in queue_ctx_cache_
     std::string       bound_ipc_path_ ; // the socket file that this server created
@@ -442,6 +443,15 @@ private :
     static ASockServerBase*& CurrentServer() {
         static thread_local ASockServerBase* current_server = nullptr;
         return current_server;
+    }
+    //-------------------------------------------------------------------------
+    // Hold the result while a callback is running. With SetServerThreadCount(1), the
+    // accept thread and the worker thread must not invoke callbacks at the same time.
+    std::unique_lock<std::mutex> LockCallback() {
+        if (server_thread_cnt_ == 1) {
+            return std::unique_lock<std::mutex>(callback_lock_);
+        }
+        return std::unique_lock<std::mutex>();
     }
     //-------------------------------------------------------------------------
     size_t GetCountOfActiveCtx() {
@@ -639,6 +649,7 @@ private :
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
             client_cnt_--;
             if (!is_stopping_) {
+                std::unique_lock<std::mutex> callback_guard = LockCallback();
                 CallbackScope callback_scope(ctx_ptr);
                 if (cb_on_client_disconnected_ != nullptr) {
                     cb_on_client_disconnected_(ctx_ptr);
@@ -959,11 +970,14 @@ private :
             // XXX iocp 초기화 완료후 사용자의 콜백을 호출해야 함. 
             // 사용자가 콜백에서 send를 시도할수 있기 때문.
             DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
-            CallbackScope callback_scope(ctx_ptr);
-            if (cb_on_client_connected_ != nullptr) {
-                cb_on_client_connected_(ctx_ptr);
-            } else {
-                OnClientConnected(ctx_ptr);
+            { //lock scope
+                std::unique_lock<std::mutex> callback_guard = LockCallback();
+                CallbackScope callback_scope(ctx_ptr);
+                if (cb_on_client_connected_ != nullptr) {
+                    cb_on_client_connected_(ctx_ptr);
+                } else {
+                    OnClientConnected(ctx_ptr);
+                }
             }
             // Start receiving.
             if (!IssueRecv(ctx_ptr)) {
@@ -1034,8 +1048,13 @@ private :
             TerminateClient(ctx_ptr);
             return;
         }
+        bool is_ok = false;
+        { //lock scope
+            std::unique_lock<std::mutex> callback_guard = LockCallback();
+            is_ok = RecvData(worker_index, ctx_ptr, bytes_transferred);
+        }
         // Continue to receive messages.
-        if (!RecvData(worker_index, ctx_ptr, bytes_transferred) || !IssueRecv(ctx_ptr)) {
+        if (!is_ok || !IssueRecv(ctx_ptr)) {
             TerminateClient(ctx_ptr);
         }
     }
