@@ -93,9 +93,9 @@ std::map<uint64_t, User> users;     // every access : std::lock_guard<std::mutex
   order.
 - UDP servers always call the callbacks one after another.
 
-**Calling `SetServerThreadCount(n)` is usually unnecessary and not recommended.** (Usually,
-all of the logic is handled within the callbacks.) Call it only if one of these is really
-necessary:
+**Calling `SetServerThreadCount(n)` is usually unnecessary and not recommended.** (Except in
+special cases, most of the logic for handling clients will be executed within callbacks.)
+Call it only if one of these is really necessary:
 
 - **Compatibility with existing code** that relies on callbacks being called one after
   another: `SetServerThreadCount(1)`. The callbacks then need no protection from each other,
