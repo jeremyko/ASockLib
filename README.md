@@ -99,15 +99,9 @@ data and closes the connection (UDP: the packet is dropped).
 
 ## Using several CPU cores (TCP, IPC server)
 
-There are two ways. They are the same on all platforms.
-
-| | how | callbacks of different clients | data shared by callbacks |
-|---|---|---|---|
-| **Fastest** (default) | nothing to call | at the same time, on all CPU cores | **must be protected** |
-| **Simplest** | `server.SetServerThreadCount(1)` | one after another | no protection necessary |
-
-**Fastest:** protect the data that the callbacks share, otherwise it is damaged or the
-program crashes:
+By default, the server uses all CPU cores. The callbacks of different clients run at the
+same time, so protect the data that they share. Otherwise it is damaged or the program
+crashes:
 
 ```cpp
 std::atomic<int> total{0};          // not : int total = 0;
@@ -116,26 +110,26 @@ std::mutex users_lock;
 std::map<uint64_t, User> users;     // every access : std::lock_guard<std::mutex> lock(users_lock);
 ```
 
-**Simplest:** one line before running the server. But a callback that takes long delays all
-other clients.
-
-```cpp
-asock::ASockTcpServer server;
-server.SetServerThreadCount(1);
-server.RunTcpServer("127.0.0.1", 9990);
-```
-
-- If your own threads use the data too, protect it in both cases.
 - The receive callbacks of one client never run at the same time, and its packets stay in
   order.
 - UDP servers always call the callbacks one after another.
 
-Usually you do not need another number. Exceptions:
+**Calling `SetServerThreadCount(n)` is usually unnecessary and not recommended.** (Usually,
+all of the logic is handled within the callbacks.) Call it only if one of these is really
+necessary:
 
-- A container with a limit of the CPU time (`docker run --cpus=2`): the limit is not
-  noticed, and the server uses all cores of the PC. Call `SetServerThreadCount(2)`.
-- Your callbacks wait for something (a database, for example): more threads than CPU cores
-  can help. Measure your own case with [bench](bench/README.md).
+- **Compatibility with existing code** that relies on callbacks being called one after
+  another: `SetServerThreadCount(1)`. The callbacks then need no protection from each other,
+  but your own threads still do.
+- **The callbacks must use only a certain number of CPU cores**, for example in a container
+  with a limit of the CPU time (`docker run --cpus=2`, which the server does not notice):
+  `SetServerThreadCount(2)`. With 2 or more, protect the shared data as above.
+
+```cpp
+asock::ASockTcpServer server;
+server.SetServerThreadCount(1);     // before running the server
+server.RunTcpServer("127.0.0.1", 9990);
+```
 
 ## Sending later or from another thread (TCP, IPC server)
 
