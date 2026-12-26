@@ -76,10 +76,6 @@ It is the same on all platforms.
 "hello"  ->  00 00 00 05  68 65 6c 6c 6f
 ```
 
-**This is not compatible with former versions**, which sent the length as 10 bytes of text.
-Update servers and clients together. If only one side is updated, the receiver refuses the
-data and closes the connection (UDP: the packet is dropped).
-
 ## Using several CPU cores (TCP, IPC server)
 
 By default, the server uses all CPU cores. The callbacks of different clients run at the
