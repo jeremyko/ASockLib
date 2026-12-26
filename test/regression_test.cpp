@@ -1724,6 +1724,381 @@ TEST_F(RegressionTest, DisconnectByIdIpc) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// SetServerThreadCount
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(RegressionTest, ServerThreadCountIsChecked) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    EXPECT_FALSE(echo.server.SetServerThreadCount(0));
+    EXPECT_TRUE(echo.server.SetServerThreadCount());
+    ASSERT_TRUE(echo.Run(port));
+    EXPECT_FALSE(echo.server.SetServerThreadCount(2)); // it is running
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+    EXPECT_TRUE(echo.server.SetServerThreadCount(2));
+    ASSERT_TRUE(echo.Run(port));
+    EXPECT_TRUE(IsServing(port));
+    echo.server.StopServer();
+}
+
+// Every client sends many packets. The callbacks of one client must not overlap, and
+// its packets must stay in order.
+void CheckOrderWithThreads(size_t thread_cnt) {
+    const int port = FreePort();
+    std::atomic<bool> is_overlapped{false};
+    std::mutex lock;
+    std::vector<uint64_t> running; // connections whose callback is running
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        const uint64_t id = ctx_ptr->connection_id;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (std::find(running.begin(), running.end(), id) != running.end()) {
+                is_overlapped = true;
+            }
+            running.push_back(id);
+        }
+        const bool is_ok = server.SendData(ctx_ptr, data, len);
+        std::lock_guard<std::mutex> guard(lock);
+        running.erase(std::find(running.begin(), running.end(), id));
+        return is_ok;
+    });
+    ASSERT_TRUE(server.SetServerThreadCount(thread_cnt));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    std::atomic<int> ok_cnt{0};
+    std::vector<std::thread> clients;
+    for (size_t c = 0; c < 8; c++) {
+        clients.push_back(std::thread([&, c] {
+            RawSocket peer;
+            if (!peer.Connect(port)) {
+                return;
+            }
+            std::string packets;
+            for (size_t i = 0; i < 2000; i++) {
+                packets += MakePacket(MakePattern(c + i, i % 50 + 1));
+            }
+            std::thread sender([&] { peer.Send(packets); });
+            ok_cnt += (RecvAll(peer, packets.length()) == packets);
+            sender.join();
+        }));
+    }
+    for (std::thread& client : clients) {
+        client.join();
+    }
+    EXPECT_EQ(ok_cnt, 8);
+    EXPECT_FALSE(is_overlapped);
+    server.StopServer();
+}
+TEST_F(RegressionTest, OneServerThreadKeepsOrder) { CheckOrderWithThreads(1); }
+TEST_F(RegressionTest, ServerThreadsKeepOrder) { CheckOrderWithThreads(4); }
+
+// More threads than clients
+TEST_F(RegressionTest, ManyServerThreads) { CheckOrderWithThreads(32); }
+
+TEST_F(RegressionTest, UdpIgnoresServerThreadCount) {
+    const unsigned short port = FreePort(SOCK_DGRAM);
+    std::atomic<int> running_cnt{0};
+    std::atomic<bool> is_overlapped{false};
+    std::atomic<int> recv_cnt{0};
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        if (++running_cnt > 1) {
+            is_overlapped = true;
+        }
+        SleepMs(5);
+        running_cnt--;
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(server.SetServerThreadCount(4));
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    RawSocket peers[4];
+    for (RawSocket& peer : peers) {
+        ASSERT_TRUE(peer.Connect(port, SOCK_DGRAM));
+    }
+    for (int i = 0; i < 5; i++) {
+        for (RawSocket& peer : peers) {
+            peer.Send(MakePacket("x"));
+        }
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 20; }));
+    EXPECT_FALSE(is_overlapped);
+    server.StopServer();
+}
+
+TEST_F(RegressionTest, ServerThreadsClientsComeAndGo) {
+    const int port = FreePort();
+    DisconnectServer test;
+    test.server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        test.recv_cnt++;
+        return test.server.SendData(ctx_ptr, data, len);
+    });
+    ASSERT_TRUE(test.server.SetServerThreadCount(4));
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    std::atomic<bool> is_stop{false};
+    std::thread killer([&] { // sends to and disconnects some of the clients
+        for (size_t i = 0; !is_stop; i++) {
+            uint64_t id = 0;
+            {
+                std::lock_guard<std::mutex> guard(test.lock);
+                if (!test.connected.empty()) {
+                    id = test.connected.back();
+                }
+            }
+            test.server.SendDataById(id, "x", 1);
+            if (i % 3 == 0) {
+                test.server.DisconnectById(id);
+            }
+            SleepMs(1);
+        }
+    });
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 6; t++) {
+        clients.push_back(std::thread([&, t] {
+            for (int i = 0; i < 100; i++) {
+                RawSocket peer;
+                if (peer.Connect(port)) {
+                    peer.Send(MakePacket("hello"));
+                    char buffer[16];
+                    peer.Recv(buffer, sizeof(buffer), 1000);
+                    if ((i + t) % 2 == 0) {
+                        peer.CloseHard();
+                    }
+                }
+            }
+        }));
+    }
+    for (std::thread& client : clients) {
+        client.join();
+    }
+    is_stop = true;
+    killer.join();
+    EXPECT_TRUE(WaitFor([&] { return test.server.GetCountOfClients() == 0; }));
+    EXPECT_TRUE(WaitFor([&] {
+        return test.Count(test.connected) == test.Count(test.disconnected);
+    }));
+    std::sort(test.connected.begin(), test.connected.end());
+    std::sort(test.disconnected.begin(), test.disconnected.end());
+    EXPECT_GT(test.connected.size(), 0u);
+    EXPECT_TRUE(test.connected == test.disconnected); // each of them exactly once
+    test.server.StopServer();
+}
+
+TEST_F(RegressionTest, ServerThreadsStopInCallback) {
+    const int port = FreePort();
+    std::atomic<int> stop_at{0};
+    std::atomic<int> recv_cnt{0};
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        if (++recv_cnt == stop_at) {
+            server.StopServer();
+            EXPECT_FALSE(server.SetServerThreadCount(1));
+        }
+        return true;
+    });
+    ASSERT_TRUE(server.SetServerThreadCount(4));
+    for (int i = 1; i <= 4; i++) { // a different thread stops the server each time
+        recv_cnt = 0;
+        stop_at = i;
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peers[4];
+        for (int p = 0; p < i; p++) {
+            ASSERT_TRUE(peers[p].Connect(port));
+            peers[p].Send(MakePacket("h"));
+            ASSERT_TRUE(WaitFor([&] { return recv_cnt == p + 1; }));
+        }
+        EXPECT_TRUE(WaitFor([&] { return !server.IsServerRunning(); }));
+        server.StopServer();
+        for (int p = 0; p < i; p++) {
+            EXPECT_TRUE(peers[p].IsClosedByPeer(1000));
+        }
+    }
+}
+
+// The server stops while clients are connecting and sending.
+TEST_F(RegressionTest, ServerThreadsStopWhileConnecting) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.server.SetServerThreadCount(4));
+    std::atomic<bool> is_stop{false};
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 4; t++) {
+        clients.push_back(std::thread([&] {
+            while (!is_stop) {
+                RawSocket peer;
+                if (peer.Connect(port)) {
+                    peer.Send(MakePacket("hello"));
+                } else {
+                    SleepMs(1);
+                }
+            }
+        }));
+    }
+    for (int i = 0; i < 10; i++) {
+        EXPECT_TRUE(WaitFor([&] { return echo.Run(port); }));
+        SleepMs(20);
+        EXPECT_LT(ElapsedMs([&] { echo.server.StopServer(); }), 3000);
+        EXPECT_EQ(echo.server.GetCountOfClients(), 0);
+    }
+    is_stop = true;
+    for (std::thread& client : clients) {
+        client.join();
+    }
+}
+
+TEST_F(RegressionTest, ServerThreadsNoHandleLeak) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    ASSERT_TRUE(echo.server.SetServerThreadCount(4));
+    int before = 0;
+    for (int i = 0; i < 12; i++) {
+        ASSERT_TRUE(echo.Run(port));
+        EXPECT_TRUE(IsServing(port));
+        echo.server.StopServer();
+        if (i == 1) {
+            before = CountOpenHandles();
+        }
+    }
+    EXPECT_LE(CountOpenHandles(), before + 5);
+}
+
+#ifndef __APPLE__ // always 1 thread
+// Returns true if the callbacks of 4 clients were running at the same time.
+template <typename SERVER>
+bool AreCallbacksConcurrent(SERVER& server, const std::function<bool()>& run,
+                            const std::function<bool(int)>& send) {
+    std::atomic<int> running_cnt{0};
+    std::atomic<int> max_running_cnt{0};
+    std::atomic<int> done_cnt{0};
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        const int cnt = ++running_cnt;
+        max_running_cnt = (std::max)(max_running_cnt.load(), cnt);
+        WaitFor([&] { return max_running_cnt == 4; }, 300);
+        running_cnt--;
+        done_cnt++;
+        return true;
+    });
+    EXPECT_TRUE(run());
+    for (int i = 0; i < 4; i++) {
+        EXPECT_TRUE(send(i));
+    }
+    EXPECT_TRUE(WaitFor([&] { return done_cnt == 4; }));
+    server.StopServer();
+    return max_running_cnt == 4;
+}
+
+TEST_F(RegressionTest, ServerThreadsRunCallbacksAtTheSameTime) {
+    for (const size_t thread_cnt : {0, 1, 4}) { // 0 : not called
+        const int port = FreePort();
+        ASockTcpServer server;
+        RawSocket peers[4];
+        if (thread_cnt > 0) {
+            ASSERT_TRUE(server.SetServerThreadCount(thread_cnt));
+        } else if (asock::GetCpuCoreCount() < 4) {
+            continue; // not enough cpu cores
+        }
+        EXPECT_EQ(AreCallbacksConcurrent(server,
+            [&] { return server.RunTcpServer(LOCAL_IP, port); },
+            [&](int i) {
+                const bool is_ok = peers[i].Connect(port);
+                peers[i].Send(MakePacket("x"));
+                return is_ok;
+            }), thread_cnt != 1);
+    }
+}
+
+TEST_F(RegressionTest, ServerThreadsIpc) {
+    ASockIpcServer server;
+    ASockIpcClient clients[4];
+    ASSERT_TRUE(server.SetServerThreadCount(4));
+    EXPECT_TRUE(AreCallbacksConcurrent(server,
+        [&] { return server.RunIpcServer(ipc_path_.c_str()); },
+        [&](int i) {
+            clients[i].SetCbOnRecvedCompletePacket(
+                [](Context*, const char*, size_t) { return true; });
+            return clients[i].InitIpcClient(ipc_path_.c_str()) &&
+                   clients[i].SendToServer("x", 1);
+        }));
+    for (ASockIpcClient& client : clients) {
+        client.Disconnect();
+    }
+    EXPECT_FALSE(IpcFileExists());
+}
+
+// The callback of one client takes long : new clients are still accepted and served.
+TEST_F(RegressionTest, ServerThreadsServeOthersWhileOneIsBusy) {
+    for (int busy = 0; busy < 4; busy++) { // on linux, a different thread each time
+        const int port = FreePort();
+        std::atomic<bool> is_busy{false};
+        std::atomic<bool> is_released{false};
+        ASockTcpServer server;
+        server.SetCbOnRecvedCompletePacket(
+            [&](Context* ctx_ptr, const char* data, size_t len) {
+                if (std::string(data, len) == "busy") {
+                    is_busy = true;
+                    WaitFor([&] { return is_released.load(); });
+                }
+                return server.SendData(ctx_ptr, data, len);
+            });
+        ASSERT_TRUE(server.SetServerThreadCount(4));
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peers[4];
+        for (int i = 0; i <= busy; i++) {
+            ASSERT_TRUE(peers[i].Connect(port));
+            ASSERT_TRUE(WaitFor([&] { return server.GetCountOfClients() == i + 1; }));
+        }
+        peers[busy].Send(MakePacket("busy"));
+        ASSERT_TRUE(WaitFor([&] { return is_busy.load(); }));
+        for (int i = 0; i < 3; i++) {
+            EXPECT_TRUE(IsServing(port));
+        }
+        is_released = true;
+        EXPECT_TRUE(RecvAll(peers[busy], MakePacket("busy").length()) == MakePacket("busy"));
+        server.StopServer();
+    }
+}
+#endif
+
+#ifndef _WIN32
+// Programs that do not protect their data rely on this.
+TEST_F(RegressionTest, OneServerThreadRunsCallbacksOneByOne) {
+    const int port = FreePort();
+    ASockTcpServer server;
+    ASSERT_TRUE(server.SetServerThreadCount(1));
+    RawSocket peers[4];
+    std::atomic<int> running_cnt{0};
+    std::atomic<bool> is_overlapped{false};
+    std::atomic<int> done_cnt{0};
+    const auto callback = [&] {
+        if (++running_cnt > 1) {
+            is_overlapped = true;
+        }
+        SleepMs(20);
+        running_cnt--;
+        done_cnt++;
+    };
+    server.SetCbOnClientConnected([&](Context*) { callback(); });
+    server.SetCbOnClientDisconnected([&](Context*) { callback(); });
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        callback();
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    for (RawSocket& peer : peers) {
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send(MakePacket("x"));
+    }
+    ASSERT_TRUE(WaitFor([&] { return done_cnt == 8; }));
+    for (RawSocket& peer : peers) {
+        peer.Close();
+    }
+    EXPECT_TRUE(WaitFor([&] { return done_cnt == 12; }));
+    EXPECT_FALSE(is_overlapped);
+    server.StopServer();
+}
+#endif
+
+////////////////////////////////////////////////////////////////////////////////
 // Sending and receiving without copying
 ////////////////////////////////////////////////////////////////////////////////
 // The bytes must be the same on every platform.

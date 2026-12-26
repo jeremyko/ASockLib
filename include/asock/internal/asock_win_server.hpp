@@ -32,6 +32,7 @@ SOFTWARE.
 #include <chrono>
 #include <unordered_set>
 #include <vector>
+#include <system_error>
 #include "asock_win_base.hpp"
 
 namespace asock {
@@ -112,6 +113,27 @@ public :
         // shutdown does not complete the outstanding recv if the peer does nothing.
         // -> TerminateClient is invoked there.
         CancelIoEx((HANDLE)ctx_ptr->socket, NULL);
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    // How many threads handle the clients? If this is not called, or without an
+    // argument : the number of cpu cores.
+    // The receive callbacks of one client are never invoked at the same time.
+    // The callbacks of different clients are invoked at the same time : protect the data
+    // that they share (std::mutex, std::atomic). This is necessary even with 1, because
+    // one more thread accepts the clients and invokes the connected callback.
+    // Call this before running the server. Returns false if it is running, or if
+    // thread_cnt is 0.
+    bool SetServerThreadCount(size_t thread_cnt = GetCpuCoreCount()) {
+        if (is_server_running_ || IsServerThread()) {
+            err_msg_ = "error [server is already running]";
+            return false;
+        }
+        if (thread_cnt == 0) {
+            err_msg_ = "thread count is invalid";
+            return false;
+        }
+        server_thread_cnt_ = thread_cnt;
         return true;
     }
     //-------------------------------------------------------------------------
@@ -236,7 +258,10 @@ protected :
             return false;
         }
         //--------------------------
-        StartWorkerThreads();
+        if (!StartWorkerThreads()) {
+            StopServer();
+            return false;
+        }
         //--------------------------
         if (!StartServer()) {
             std::string start_err = err_msg_;
@@ -254,6 +279,7 @@ protected :
     std::atomic<bool> is_server_running_  {false};
     SOCKET_T          listen_socket_ {INVALID_SOCKET};
     size_t            max_event_  {0};
+    size_t            server_thread_cnt_ {0}; // 0 : SetServerThreadCount() was not called
     std::vector<std::thread> worker_threads_;
     std::unordered_set<Context*> active_ctxs_; // in use = not in queue_ctx_cache_
     std::string       bound_ipc_path_ ; // the socket file that this server created
@@ -624,15 +650,24 @@ private :
         CloseCtxSocket(ctx_ptr, is_graceful);
     }
     //-------------------------------------------------------------------------
-    void StartWorkerThreads() {
+    bool StartWorkerThreads() {
         SYSTEM_INFO system_info;
         GetSystemInfo(&system_info);
         size_t worker_cnt = system_info.dwNumberOfProcessors ;
-        DBG_LOG("(server) worker cnt = " << worker_cnt);
-        for (size_t i = 0; i < worker_cnt ; i++) {
-            worker_threads_.push_back(
-                std::thread(&ASockServerBase::WorkerThreadRoutine, this, i));
+        if (server_thread_cnt_ > 0) {
+            worker_cnt = server_thread_cnt_;
         }
+        DBG_LOG("(server) worker cnt = " << worker_cnt);
+        try {
+            for (size_t i = 0; i < worker_cnt ; i++) {
+                worker_threads_.push_back(
+                    std::thread(&ASockServerBase::WorkerThreadRoutine, this, i));
+            }
+        } catch (const std::system_error& e) {
+            err_msg_ = "thread create error [" + std::string(e.what()) + "]";
+            return false; // the threads that were created are stopped by the caller
+        }
+        return true;
     }
     //-------------------------------------------------------------------------
     // The caller must hold a reference of ctx.

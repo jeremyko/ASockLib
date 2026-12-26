@@ -14,6 +14,7 @@ int main(int argc, char* argv[]) {
     size_t buffer = args.Num("buffer", 0); // 0 : the default of ASock
     bool nodelay = args.Num("nodelay", 1) != 0;
     bool is_batch = args.Num("batch", 0) != 0; // SetSendBatching()
+    size_t threads = args.Num("threads", 0); // SetServerThreadCount(), 0 : not called
     std::string cpus = args.Str("cpus", "");
     args.RejectUnknown();
     bench::PinProcess(cpus);
@@ -23,6 +24,9 @@ int main(int argc, char* argv[]) {
     }
     asock::ASockTcpServer server;
     server.SetSendBatching(is_batch);
+    if (threads > 0) {
+        server.SetServerThreadCount(threads);
+    }
     server.SetCbOnRecvedCompletePacket(
         [&server](asock::Context* ctx, const char* const data, size_t len) {
             // This fails when the load generator has just disconnected : nothing to do.
@@ -43,13 +47,12 @@ int main(int argc, char* argv[]) {
         std::cerr << "error: " << server.GetLastErrMsg() << "\n";
         return EXIT_FAILURE;
     }
-    // ASock chooses the number of threads itself.
-    size_t threads = 1;
-#if defined(_WIN32)
-    SYSTEM_INFO system_info;
-    GetSystemInfo(&system_info);
-    threads = system_info.dwNumberOfProcessors;
+    if (threads == 0) { // the default of ASock
+        threads = 1;
+#if !defined(__APPLE__)
+        threads = asock::GetCpuCoreCount();
 #endif
+    }
     bench::ServeCommands(is_batch ? "asock_batch" : "asock", threads);
     server.StopServer();
     return EXIT_SUCCESS;

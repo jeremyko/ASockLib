@@ -51,6 +51,7 @@ SOFTWARE.
 
 #if __linux__
 #include <sys/epoll.h>
+#include <sched.h>
 #endif
 
 #endif //__APPLE__ , __linux__
@@ -122,6 +123,19 @@ inline size_t ParseHeader(const char* header) {
 
 const size_t  DEFAULT_BUFFER_SIZE = HEADER_SIZE + 1400 ;
 
+// See SetServerThreadCount().
+inline size_t GetCpuCoreCount() {
+#if defined __linux__ && defined CPU_COUNT
+    // Only the cores that this process may use (taskset, docker --cpuset-cpus)
+    cpu_set_t usable_cores;
+    if (sched_getaffinity(0, sizeof(usable_cores), &usable_cores) == 0) {
+        return CPU_COUNT(&usable_cores);
+    }
+#endif
+    const size_t core_cnt = std::thread::hardware_concurrency();
+    return core_cnt > 0 ? core_cnt : 1; // 0 : unknown
+}
+
 typedef struct _PENDING_SENT_ {
     char*       pending_sent_data ; 
     size_t      pending_sent_len  ;
@@ -145,6 +159,9 @@ typedef         socklen_t   SOCKLEN_T ;
 typedef int SOCKET_T;
 typedef struct _Context_ {
     SOCKET_T        socket  {-1};
+#ifdef __linux__
+    int             ep_fd   {-1}; // server only : epoll of the thread that handles this
+#endif
     CumBuffer* GetBuffer() {
         return & recv_buffer;
     }

@@ -900,7 +900,9 @@ protected :
         ev_client.events     = events ;
         ev_client.data.ptr   = ctx_ptr;
 
-        if(epoll_ctl(ep_fd_, op, ctx_ptr->socket, &ev_client)<0) {
+        // Every server thread has its own epoll. A client has only one.
+        const int ep_fd = ctx_ptr->ep_fd != -1 ? ctx_ptr->ep_fd : ep_fd_;
+        if(epoll_ctl(ep_fd, op, ctx_ptr->socket, &ev_client)<0) {
             err_msg_ = "socket:" + std::to_string(ctx_ptr->socket) 
                     + " / error [" + std::string(strerror(errno)) + "]";
             return false; 

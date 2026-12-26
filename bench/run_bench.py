@@ -32,6 +32,7 @@ def parse_args():
     p.add_argument("--secs", type=int, default=10)
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--port", type=int, default=19990)
+    p.add_argument("--asock-threads", type=int, default=0, help="0 = default of ASock")
     p.add_argument("--asio-threads", type=int, default=0, help="0 = same as ASock")
     p.add_argument("--server-cpus", help='for example "0-3", "" = no restriction')
     p.add_argument("--loadgen-cpus")
@@ -84,6 +85,8 @@ class Server:
             cmd += ["--cpus", args.server_cpus]
         if name.endswith("_batch"):
             cmd += ["--batch", "1"]
+        if name.startswith("asock") and args.asock_threads:
+            cmd += ["--threads", str(args.asock_threads)]
         if name.startswith("asio") and args.asio_threads:
             cmd += ["--threads", str(args.asio_threads)]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

@@ -26,7 +26,12 @@ SOFTWARE.
 #define ASOCKNIXSERVER_HPP
 
 #include <thread>
+#include <vector>
+#include <system_error>
 #include <signal.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 #include "asock_nix_base.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -111,23 +116,48 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // How many threads handle the clients? If this is not called, or without an
+    // argument : the number of cpu cores.
+    // A client is handled by the same thread until it is disconnected, so the callbacks
+    // of one client are never invoked at the same time.
+    // With more than 1, the callbacks of different clients are invoked at the same time :
+    // protect the data that they share (std::mutex, std::atomic).
+    // With 1, all callbacks of this server are invoked one after another.
+    // No effect on UDP and on macOS : they always use 1 thread.
+    // Call this before running the server. Returns false if it is running, or if
+    // thread_cnt is 0.
+    bool SetServerThreadCount(size_t thread_cnt = GetCpuCoreCount()) {
+        if(is_server_running_ || IsServerThread()) {
+            err_msg_ = "error [server is already running]";
+            return false;
+        }
+        if(thread_cnt == 0) {
+            err_msg_ = "thread count is invalid";
+            return false;
+        }
+        server_thread_cnt_ = thread_cnt;
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     bool  IsServerRunning(){
         return is_server_running_;
     }
 
     //-------------------------------------------------------------------------
-    // If this is called within a callback (= server thread), the server thread stops
-    // after the callback returns. The rest is released by the next StopServer() call
+    // If this is called within a callback (= server thread), the server threads stop
+    // after their callbacks return. The rest is released by the next StopServer() call
     // or by the destructor.
     void  StopServer() {
         is_need_server_run_ = false;
-        if(server_thread_id_ == std::this_thread::get_id()) {
+        if(IsServerThread()) {
             return;
         }
         std::lock_guard<std::mutex> lock(stop_lock_);
-        if(server_thread_.joinable()) {
-            server_thread_.join();
+        for (size_t i = 0; i < server_threads_.size(); i++) {
+            server_threads_[i].join();
         }
+        server_threads_.clear();
         ClearServer();
     }
     //-------------------------------------------------------------------------
@@ -140,10 +170,42 @@ public :
     }
 
 private:
+    // What one server thread works with. A client belongs to one ServerLoop until it is
+    // disconnected.
+    struct ServerLoop {
+        std::mutex            lock ;
+        std::vector<SOCKET_T> new_clients ; // accepted by other threads, needs lock
+#ifdef __linux__
+        int     ep_fd   {-1};
+        int     wake_fd {-1};  // signaled if new_clients is not empty
+        Context wake_ctx ;
+        std::vector<struct epoll_event> events ;
+#endif
+        ServerLoop() {}
+        ~ServerLoop() {
+            for (SOCKET_T client_fd : new_clients) {
+                close(client_fd);
+            }
+#ifdef __linux__
+            if (wake_fd != -1) {
+                close(wake_fd);
+            }
+            if (ep_fd != -1) {
+                close(ep_fd);
+            }
+#endif
+        }
+        ServerLoop(const ServerLoop&) = delete;
+        ServerLoop& operator=(const ServerLoop&) = delete;
+    };
+    size_t              server_thread_cnt_ {GetCpuCoreCount()};
+    std::vector<std::unique_ptr<ServerLoop>> loops_ ; // one for each server thread
+    std::atomic<size_t> next_loop_ {0};
+    std::atomic<size_t> running_thread_cnt_ {0};
+    std::mutex          map_lock_ ; // for map_sock_ctx_, while the server is running
     std::atomic<int>  client_cnt_ {0};
     SOCKET_T          listen_socket_ {-1};
-    std::thread       server_thread_ ;
-    std::atomic<std::thread::id> server_thread_id_ {std::thread::id()};
+    std::vector<std::thread> server_threads_ ;
     std::mutex        stop_lock_ ;
     ConnectionTable   connections_ ;
     std::string       bound_ipc_path_ ; // the socket file that this server created
@@ -159,7 +221,17 @@ private:
 #endif
 
     //-------------------------------------------------------------------------
-    // The server thread must not be running.
+    // Is the caller one of the threads of this server? (= called within a callback)
+    bool IsServerThread() {
+        return CurrentServer() == this;
+    }
+    static ASockServerBase*& CurrentServer() {
+        static thread_local ASockServerBase* current_server = nullptr;
+        return current_server;
+    }
+
+    //-------------------------------------------------------------------------
+    // The server threads must not be running.
     void ClearServer(){
         // Other threads may still be sending : they fail from now on.
         for (auto& p : map_sock_ctx_) {
@@ -176,16 +248,8 @@ private:
             close(kq_fd_);
             kq_fd_ = -1;
         }
-#elif __linux__
-        if (ep_events_){
-            delete [] ep_events_;
-            ep_events_=nullptr;
-        }
-        if (ep_fd_ != -1) {
-            close(ep_fd_);
-            ep_fd_ = -1;
-        }
 #endif
+        loops_.clear();
         if (listen_socket_ >= 0) {
             close(listen_socket_);
             listen_socket_ = -1;
@@ -223,7 +287,7 @@ private:
     }
 
     //-------------------------------------------------------------------------
-    bool AcceptNewClient() {
+    bool AcceptNewClient(ServerLoop* loop) {
         while(true) {
             int client_fd = -1;
             if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
@@ -254,49 +318,103 @@ private:
                 } else {
                     err_msg_ = "accept error [" 
                         + std::string(strerror(errno)) + "]";
-                    is_server_running_ = false;
                     return false;
                 }
             }
-            DisableSigPipe(client_fd);
-            if(!SetSocketNonBlocking(client_fd)) {
-                close(client_fd);
-                continue;
-            }
-            Context* client_context_ptr = PopClientContextFromCache();
-            if(client_context_ptr==nullptr) {
-                close(client_fd);
-                continue;
-            }
-            {//lock scope
-                std::lock_guard<std::mutex> lock(client_context_ptr->ctx_lock);
-                client_context_ptr->socket = client_fd;
-                client_context_ptr->is_connected = true;
-            }
-            map_sock_ctx_.insert({client_fd, client_context_ptr});
-
-#ifdef __APPLE__
-            if(!ControlKq(client_context_ptr, EVFILT_READ, EV_ADD )){
-#elif __linux__
-            // AcceptNewClient
-            if(!ControlEpoll(client_context_ptr, EPOLLIN, EPOLL_CTL_ADD)){
-#endif
-                map_sock_ctx_.erase(client_fd);
-                PushClientContextToCache(client_context_ptr);
-                close(client_fd);
-                continue;
-            }
-            ++client_cnt_;
-            connections_.Add(client_context_ptr);
-            // 202501 fix 
-            CallbackScope callback_scope(client_context_ptr);
-            if(cb_on_client_connected_!=nullptr) {
-                cb_on_client_connected_(client_context_ptr);
+            // The clients are distributed evenly, whichever thread accepts them.
+            ServerLoop* target = loops_[next_loop_++ % loops_.size()].get();
+            if(target == loop) {
+                AddNewClient(client_fd, loop);
             } else {
-                OnClientConnected(client_context_ptr);
+                HandOverClient(client_fd, target);
             }
         }//while : accept
         return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // Another thread will handle this client.
+    void HandOverClient(SOCKET_T client_fd, ServerLoop* target) {
+        std::lock_guard<std::mutex> lock(target->lock);
+        target->new_clients.push_back(client_fd);
+#ifdef __linux__
+        const uint64_t one = 1;
+        if(write(target->wake_fd, &one, sizeof(one)) < 0) {
+            err_msg_ = "eventfd write error [" + std::string(strerror(errno)) + "]";
+        }
+#endif
+    }
+
+#ifdef __linux__
+    //-------------------------------------------------------------------------
+    // Clients that were accepted by other threads
+    void AddHandedOverClients(ServerLoop* loop) {
+        std::vector<SOCKET_T> new_clients;
+        {//lock scope
+            std::lock_guard<std::mutex> lock(loop->lock);
+            uint64_t wake_cnt = 0;
+            if(read(loop->wake_fd, &wake_cnt, sizeof(wake_cnt)) < 0) {
+                DBG_LOG("eventfd read error");
+            }
+            new_clients.swap(loop->new_clients);
+        }
+        for (SOCKET_T client_fd : new_clients) {
+            AddNewClient(client_fd, loop);
+        }
+    }
+#endif
+
+    //-------------------------------------------------------------------------
+    // The calling thread handles this client from now on.
+    void AddNewClient(SOCKET_T client_fd, ServerLoop* loop) {
+        DisableSigPipe(client_fd);
+        if(!SetSocketNonBlocking(client_fd)) {
+            close(client_fd);
+            return;
+        }
+        Context* client_context_ptr = PopClientContextFromCache();
+        if(client_context_ptr==nullptr) {
+            close(client_fd);
+            return;
+        }
+        {//lock scope
+            std::lock_guard<std::mutex> lock(client_context_ptr->ctx_lock);
+            client_context_ptr->socket = client_fd;
+#ifdef __linux__
+            client_context_ptr->ep_fd = loop->ep_fd;
+#else
+            (void)loop;
+#endif
+            client_context_ptr->is_connected = true;
+        }
+        {//lock scope
+            std::lock_guard<std::mutex> lock(map_lock_);
+            map_sock_ctx_.insert({client_fd, client_context_ptr});
+        }
+
+#ifdef __APPLE__
+        if(!ControlKq(client_context_ptr, EVFILT_READ, EV_ADD )){
+#elif __linux__
+        // AddNewClient
+        if(!ControlEpoll(client_context_ptr, EPOLLIN, EPOLL_CTL_ADD)){
+#endif
+            {//lock scope
+                std::lock_guard<std::mutex> lock(map_lock_);
+                map_sock_ctx_.erase(client_fd);
+            }
+            PushClientContextToCache(client_context_ptr);
+            close(client_fd);
+            return;
+        }
+        ++client_cnt_;
+        connections_.Add(client_context_ptr);
+        // 202501 fix 
+        CallbackScope callback_scope(client_context_ptr);
+        if(cb_on_client_connected_!=nullptr) {
+            cb_on_client_connected_(client_context_ptr);
+        } else {
+            OnClientConnected(client_context_ptr);
+        }
     }
 
     //-------------------------------------------------------------------------
@@ -334,15 +452,31 @@ private:
             OnClientDisconnected(client_ctx);
         }
         SOCKET_T client_fd = client_ctx->socket;
-        map_sock_ctx_.erase(client_fd);
+        {//lock scope
+            std::lock_guard<std::mutex> lock(map_lock_);
+            map_sock_ctx_.erase(client_fd);
+        }
         connections_.Remove(client_ctx);
         PushClientContextToCache(client_ctx);
         close(client_fd);
     }
 
     //-------------------------------------------------------------------------
-    void ServerThreadRoutine() {
-        server_thread_id_ = std::this_thread::get_id();
+    void ServerThreadMain(ServerLoop* loop) {
+        CurrentServer() = this;
+        if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
+            ServerThreadUdpRoutine(loop);
+        } else {
+            ServerThreadRoutine(loop);
+        }
+        is_need_server_run_ = false; // if this one failed, the others stop too
+        if (--running_thread_cnt_ == 0) {
+            is_server_running_ = false;
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    void ServerThreadRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
         struct timespec ts;
         ts.tv_sec  =0;
@@ -358,13 +492,13 @@ private:
                     continue; // interrupted by a signal
                 }
                 err_msg_ = "kevent error [" + std::string(strerror(errno))+"]";
-                is_server_running_ = false;
                 return;
             }
 #elif __linux__
-            int event_cnt = epoll_wait(ep_fd_,
-                                     ep_events_,
-                                  max_event_,
+            struct epoll_event* ep_events = loop->events.data();
+            int event_cnt = epoll_wait(loop->ep_fd,
+                                     ep_events,
+                                  (int)loop->events.size(),
                                     100 );
             if (event_cnt < 0) {
                 if (errno == EINTR) {
@@ -372,7 +506,6 @@ private:
                 }
                 err_msg_ = "epoll wait error [" 
                      + std::string(strerror(errno)) + "]";
-                is_server_running_ = false;
                 return;
             }
 #endif
@@ -381,11 +514,14 @@ private:
 #ifdef __APPLE__
                 if ((int)kq_events_ptr_[i].ident == listen_socket_) {
 #elif __linux__
-                if (((Context*)ep_events_[i].data.ptr)->socket == listen_socket_){
+                if (ep_events[i].data.ptr == &loop->wake_ctx) {
+                    AddHandedOverClients(loop);
+                    continue;
+                }
+                if (((Context*)ep_events[i].data.ptr)->socket == listen_socket_){
 #endif
-                    if(!AcceptNewClient()) {
+                    if(!AcceptNewClient(loop)) {
                         ELOG(err_msg_);
-                        is_server_running_ = false;
                         return;
                     }
                 } else {
@@ -403,11 +539,11 @@ private:
                     bool is_error    = (kq_events_ptr_[i].flags & EV_ERROR) ||
                                        (is_writable && (kq_events_ptr_[i].flags & EV_EOF));
 #elif __linux__
-                    Context* ctx_ptr = (Context*)ep_events_[i].data.ptr ;
-                    bool is_readable = ep_events_[i].events & EPOLLIN;
-                    bool is_writable = ep_events_[i].events & EPOLLOUT;
+                    Context* ctx_ptr = (Context*)ep_events[i].data.ptr ;
+                    bool is_readable = ep_events[i].events & EPOLLIN;
+                    bool is_writable = ep_events[i].events & EPOLLOUT;
                     bool is_error    = !is_readable &&
-                                       (ep_events_[i].events & (EPOLLERR | EPOLLHUP));
+                                       (ep_events[i].events & (EPOLLERR | EPOLLHUP));
 #endif
                     bool is_ok = !is_error;
                     if (is_ok && is_readable) {
@@ -426,13 +562,12 @@ private:
             }
         } //while
         DBG_LOG("server thread exit");
-        is_server_running_ = false;
     }
 
     //-------------------------------------------------------------------------
-    void ServerThreadUdpRoutine() {
-        server_thread_id_ = std::this_thread::get_id();
+    void ServerThreadUdpRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
+        (void)loop;
         struct timespec ts;
         ts.tv_sec  =0;
         ts.tv_nsec =100000000;
@@ -441,7 +576,6 @@ private:
             listen_context_ptr_->recv_buffer.Init(max_data_len_) ) {
             err_msg_  = "cumBuffer Init error : " +
                     std::string(listen_context_ptr_->recv_buffer.GetErrMsg());
-            is_server_running_ = false;
             return ;
         }
         while(is_need_server_run_) {
@@ -452,13 +586,13 @@ private:
                     continue; // interrupted by a signal
                 }
                 err_msg_ = "kevent error ["  + std::string(strerror(errno)) + "]";
-                is_server_running_ = false;
                 return;
             }
 #elif __linux__
-            int event_cnt = epoll_wait(ep_fd_,
-                                     ep_events_,
-                                  max_event_,
+            struct epoll_event* ep_events = loop->events.data();
+            int event_cnt = epoll_wait(loop->ep_fd,
+                                     ep_events,
+                                  (int)loop->events.size(),
                                     100 );
             if (event_cnt < 0) {
                 if (errno == EINTR) {
@@ -466,7 +600,6 @@ private:
                 }
                 err_msg_ = "epoll wait error [" 
                      + std::string(strerror(errno)) + "]";
-                is_server_running_ = false;
                 return;
             }
 #endif
@@ -475,9 +608,9 @@ private:
                 bool is_readable = (EVFILT_READ == kq_events_ptr_[i].filter);
                 bool is_writable = (EVFILT_WRITE == kq_events_ptr_[i].filter);
 #elif __linux__
-                bool is_readable = ep_events_[i].events & EPOLLIN;
-                bool is_writable = ep_events_[i].events & EPOLLOUT;
-                if (ep_events_[i].events & EPOLLERR) {
+                bool is_readable = ep_events[i].events & EPOLLIN;
+                bool is_writable = ep_events[i].events & EPOLLOUT;
+                if (ep_events[i].events & EPOLLERR) {
                     int sock_err = 0; // clear the pending socket error
                     SOCKLEN_T err_len = sizeof(sock_err);
                     getsockopt(listen_socket_, SOL_SOCKET, SO_ERROR, &sock_err, &err_len);
@@ -488,13 +621,52 @@ private:
                 }
                 if (is_writable && !SendPendingData(listen_context_ptr_)) {
                     ELOG(err_msg_);
-                    is_server_running_ = false;
                     return; //error!
                 }
             }
         }//while
-        is_server_running_ = false;
     }
+
+#ifdef __linux__
+    //-------------------------------------------------------------------------
+    bool CreateServerLoops(size_t loop_cnt) {
+        uint32_t listen_events = EPOLLIN;
+#ifdef EPOLLEXCLUSIVE
+        if(loop_cnt > 1) {
+            listen_events |= EPOLLEXCLUSIVE; // do not wake up all threads for one client
+        }
+#endif
+        for (size_t i = 0; i < loop_cnt; i++) {
+            loops_.push_back(std::unique_ptr<ServerLoop>(new ServerLoop()));
+            ServerLoop* loop = loops_.back().get();
+            loop->events.resize(max_event_);
+            loop->ep_fd = epoll_create1(0);
+            if (loop->ep_fd == -1) {
+                err_msg_ = "epoll create error ["+ std::string(strerror(errno))+"]";
+                return false;
+            }
+            // Every thread accepts : a long callback of one thread does not delay it.
+            listen_context_ptr_->ep_fd = loop->ep_fd;
+            if(!ControlEpoll (listen_context_ptr_, listen_events, EPOLL_CTL_ADD)){
+                return false;
+            }
+            if(loop_cnt == 1) {
+                break; // nobody hands over a client
+            }
+            loop->wake_fd = eventfd(0, EFD_NONBLOCK);
+            if (loop->wake_fd == -1) {
+                err_msg_ = "eventfd error ["+ std::string(strerror(errno))+"]";
+                return false;
+            }
+            loop->wake_ctx.socket = loop->wake_fd;
+            loop->wake_ctx.ep_fd  = loop->ep_fd;
+            if(!ControlEpoll (&loop->wake_ctx, EPOLLIN, EPOLL_CTL_ADD)){
+                return false;
+            }
+        }
+        return true;
+    }
+#endif
 
 protected :
     size_t      max_event_ {0};
@@ -504,13 +676,13 @@ protected :
 
     //-------------------------------------------------------------------------
     bool RunServer() {
-        if(is_server_running_ || server_thread_id_ == std::this_thread::get_id()) {
+        if(is_server_running_ || IsServerThread()) {
             err_msg_ = "error [server is already running]";
             return false;
         }
         StopServer(); // release the resources of a former run
         if(!StartServer()) {
-            ClearServer();
+            StopServer();
             return false;
         }
         return true;
@@ -624,13 +796,7 @@ private:
             return false;
         }
 #elif __linux__
-        ep_fd_ = epoll_create1(0);
-        if (ep_fd_ == -1) {
-            err_msg_ = "epoll create error ["+ std::string(strerror(errno))+"]";
-            return false;
-        }
-        // RunServer
-        if(!ControlEpoll (listen_context_ptr_, EPOLLIN , EPOLL_CTL_ADD)){
+        if(!CreateServerLoops(sock_usage_ == SOCK_USAGE_UDP_SERVER ? 1 : server_thread_cnt_)) {
             return false;
         }
 #endif
@@ -639,14 +805,17 @@ private:
 #ifdef __APPLE__
         kq_events_ptr_ = new struct kevent[max_event_];
         memset(kq_events_ptr_, 0x00, sizeof(struct kevent) * max_event_);
-#elif __linux__
-        ep_events_ = new struct epoll_event[max_event_];
-        memset(ep_events_, 0x00, sizeof(struct epoll_event) * max_event_);
+        loops_.push_back(std::unique_ptr<ServerLoop>(new ServerLoop()));
 #endif
-        if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-            server_thread_ = std::thread(&ASockServerBase::ServerThreadUdpRoutine, this);
-        } else {
-            server_thread_ = std::thread(&ASockServerBase::ServerThreadRoutine, this);
+        running_thread_cnt_ = loops_.size();
+        try {
+            for (size_t i = 0; i < loops_.size(); i++) {
+                server_threads_.push_back(
+                    std::thread(&ASockServerBase::ServerThreadMain, this, loops_[i].get()));
+            }
+        } catch (const std::system_error& e) {
+            err_msg_ = "thread create error [" + std::string(e.what()) + "]";
+            return false; // the threads that were created are stopped by the caller
         }
         return true;
     }

@@ -40,6 +40,8 @@ The expected time is printed first. Every run is also saved to `bench_results.cs
 | `--nodelay` | `1` | `TCP_NODELAY` of the servers. ASock itself does not set it, `echo_asock` does |
 | `--spin` | `1` | 1: the load generator never sleeps and uses its cpus completely, see below |
 | `--warmup` `--secs` `--repeat` | `3` `10` `3` | use `5 30 5` for numbers you want to publish |
+| `--asock-threads` | `0` | `SetServerThreadCount()` of ASock. 0: not called |
+| `--asio-threads` | `0` | threads of Asio. 0: the default of ASock |
 | `--server-cpus` `--loadgen-cpus` | first half / the rest | Windows and Linux only |
 
 ## Run on two PCs
@@ -76,8 +78,9 @@ loadgen --host <ip of the server> --size 1024 --conns 100 --inflight 32
 - `asio_batch` answers all messages that are in the buffer with one send. That is only
   possible because an echo server returns exactly what it received. It shows how much
   could be gained by sending less often.
-- Both use the same number of threads: 1 on Linux and macOS, the number of logical
-  processors on Windows. Use `--asio-threads` to change it for Asio.
+- By default both use the same number of threads: the number of logical processors, 1 on
+  macOS. On Linux, only the processors of `--server-cpus` are counted.
+  Use `--asock-threads` and `--asio-threads` to change it.
 - `asock` and `asio` both send directly from the receive buffer. ASock copies a message only
   if it wraps around the end of the receive buffer, or if it can not be sent immediately.
 - `asock_batch` copies every message once, to collect it. `asio_batch` does not copy : it sends

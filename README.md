@@ -13,6 +13,24 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
 - Using epoll (linux), kqueue (macOS) and winsock (windows).
 - No additional dependencies required.
 
+## Upgrading from 2.x to 3.0.0 (Linux, TCP and IPC server)
+
+**The callbacks of different clients now run at the same time**, because the server uses all
+CPU cores. Before, it used 1 thread and the callbacks ran one after another. If your
+callbacks share data without protecting it, the data is damaged or the program crashes,
+and the compiler does not warn you. Do one of these:
+
+- Protect the shared data, see [Using several CPU cores](#using-several-cpu-cores-tcp-ipc-server).
+- Or keep the former behavior with one line, before running the server:
+
+  ```cpp
+  server.SetServerThreadCount(1);
+  ```
+
+Nothing changes on Windows and macOS: do not add this line there. (On Windows, the server
+already used all CPU cores. With this line it would use fewer threads than before.)
+The wire format is the same as in 2.x.
+
 ## Install and use asock in your project
 
 - ### Option 1: Including the source code directly in your project  
@@ -80,6 +98,50 @@ It is the same on all platforms.
 Update servers and clients together. If only one side is updated, the receiver refuses the
 data and closes the connection (UDP: the packet is dropped).
 
+## Using several CPU cores (TCP, IPC server)
+
+The server uses as many threads as the PC has CPU cores. You do not have to do anything
+for that. To choose the number yourself, call `SetServerThreadCount()` before running the
+server:
+
+```cpp
+asock::ASockTcpServer server;
+server.SetServerThreadCount(4);
+server.RunTcpServer("127.0.0.1", 9990);
+```
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| not called, or `SetServerThreadCount()` | number of CPU cores | number of CPU cores | 1 |
+| `SetServerThreadCount(4)` | 4 | 4 | 1 |
+| `SetServerThreadCount(1)` | 1 | 1 | 1 |
+
+**With more than 1 thread, the callbacks of different clients run at the same time.**
+Protect the data that they share, otherwise it is damaged or the program crashes:
+
+```cpp
+std::atomic<int> total{0};          // not : int total = 0;
+
+std::mutex users_lock;
+std::map<uint64_t, User> users;     // every access : std::lock_guard<std::mutex> lock(users_lock);
+```
+
+- On Linux, `SetServerThreadCount(1)` makes all callbacks run one after another. Then this
+  protection is not necessary, unless your own threads use the data too.
+- On Windows, this protection is always necessary, even with 1 thread: another thread
+  accepts the clients and calls `OnClientConnected()`.
+- The receive callbacks of one client never run at the same time, and its packets stay in
+  order.
+- On Linux, a client is handled by the same thread until it disconnects. If a callback
+  takes long, the other clients of that thread wait, but not the clients of other threads.
+- If your callbacks wait for something (a database, for example), more threads than CPU
+  cores can help. Measure your own case with [bench](bench/README.md).
+- On Linux, only the cores that the process may use are counted (`taskset`,
+  `docker run --cpuset-cpus`). But a limit of the CPU time (`docker run --cpus=2`) is not
+  noticed: the number is that of the whole PC. Choose it yourself: `SetServerThreadCount(2)`.
+- It has no effect on UDP servers: the callbacks run one after another.
+- It returns `false` if the server is already running, or if the number is 0.
+
 ## Sending later or from another thread (TCP, IPC server)
 
 Within a callback, use `SendData(context_ptr, ...)` with the `Context*` you were given.
@@ -133,7 +195,8 @@ if (!server.GetPendingSendSizeById(id, &waiting)) {
 - If nothing is waiting, a packet is always accepted, even if it is larger than the limit.
 - `0` means no limit: the memory grows as long as the peer does not receive.
 - Do not wait within a callback until everything is sent. On Linux and macOS, the
-  same thread sends the waiting data.
+  same thread sends the waiting data. On Windows, this applies if
+  `SetServerThreadCount()` leaves no other thread free.
 
 ## Disconnecting a client (TCP, IPC server)
 

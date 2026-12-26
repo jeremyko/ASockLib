@@ -144,12 +144,7 @@ int main(int argc, char* argv[]) {
     size_t buffer = args.Num("buffer", 0); // 0 : same as the default of ASock
     bool nodelay = args.Num("nodelay", 1) != 0;
     bool is_batch = args.Num("batch", 0) != 0;
-#if defined(_WIN32)
-    size_t default_threads = std::thread::hardware_concurrency(); // same as ASock
-#else
-    size_t default_threads = 1;
-#endif
-    size_t threads = args.Num("threads", default_threads);
+    size_t threads = args.Num("threads", 0); // 0 : same as the default of ASock
     std::string cpus = args.Str("cpus", "");
     args.RejectUnknown();
     bench::PinProcess(cpus);
@@ -160,6 +155,17 @@ int main(int argc, char* argv[]) {
     if (buffer < bench::HEADER_LEN) {
         buffer = bench::HEADER_LEN;
     }
+#if !defined(__APPLE__)
+    if (threads == 0) {
+        threads = std::thread::hardware_concurrency();
+#if defined(__linux__)
+        cpu_set_t usable_cpus; // see PinProcess
+        if (sched_getaffinity(0, sizeof(usable_cpus), &usable_cpus) == 0) {
+            threads = CPU_COUNT(&usable_cpus);
+        }
+#endif
+    }
+#endif
     if (threads == 0) {
         threads = 1;
     }
