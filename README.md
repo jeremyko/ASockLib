@@ -13,23 +13,6 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
 - Using epoll (linux), kqueue (macOS) and winsock (windows).
 - No additional dependencies required.
 
-## Upgrading from 2.x to 3.0.0 (Linux and macOS, TCP and IPC server)
-
-**The callbacks of different clients now run at the same time**, because the server uses all
-CPU cores. Before, it used 1 thread and the callbacks ran one after another. If your
-callbacks share data without protecting it, the data is damaged or the program crashes,
-and the compiler does not warn you. Do one of these:
-
-- Protect the shared data, see [Using several CPU cores](#using-several-cpu-cores-tcp-ipc-server).
-- Or keep the former behavior with one line, before running the server:
-
-  ```cpp
-  server.SetServerThreadCount(1);
-  ```
-
-Nothing changes on Windows: the server already used all CPU cores.
-The wire format is the same as in 2.x.
-
 ## Install and use asock in your project
 
 - ### Option 1: Including the source code directly in your project  
