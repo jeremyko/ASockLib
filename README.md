@@ -215,9 +215,8 @@ within one callback.
 
 **Do not use it if:**
 
-- Your callback sends a packet and then waits, before returning, for the peer to react
-  to it. The packet is not sent until the callback returns, so both sides would wait
-  forever (deadlock).
+- Your callback waits for the peer to react to a packet that it has just sent. The packet
+  is sent only after the callback has returned. (Avoid this even without batching.)
 - You need `SendData()` to report a broken connection immediately.
   It returns `true` when the packet was collected, not when it was sent.
 
