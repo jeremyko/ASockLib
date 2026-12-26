@@ -878,7 +878,12 @@ private :
             if (client_sock == INVALID_SOCKET) {
                 int last_err = WSAGetLastError();
                 if (WSAEWOULDBLOCK == last_err) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    // Returns as soon as a client connects. Sleeping takes about 16 ms
+                    // on windows, even if 1 ms is requested.
+                    WSAPOLLFD fdArray = {};
+                    fdArray.fd = listen_socket_;
+                    fdArray.events = POLLRDNORM;
+                    WSAPoll(&fdArray, 1, 10);
                     continue;
                 }
                 BuildErrMsgString(last_err);
