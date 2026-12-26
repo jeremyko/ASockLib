@@ -33,7 +33,7 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
   fetchcontent_declare(
       asock
       GIT_REPOSITORY https://github.com/jeremyko/ASockLib
-      GIT_TAG        4d32c982ce21db091836bafec2975390879b3591 #2.0.0
+      GIT_TAG        229c574a24a13a1c53e24d2533a7a2ef1874bf65 #2.1.0
   )
   fetchcontent_makeavailable(asock)
   ```
