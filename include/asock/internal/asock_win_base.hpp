@@ -580,7 +580,7 @@ protected :
     }
 
     virtual bool OnRecvedCompleteData(Context* ,const char* const, size_t) {
-        std::cerr << "ERROR! OnRecvedCompleteData not implemented!\n";
+        PrintErrMsg("ERROR! OnRecvedCompleteData not implemented!\n");
         return false;
     }
 

@@ -27,7 +27,10 @@ SOFTWARE.
 
 #include <cstdint>
 #include <deque>
+#include <iostream>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <string.h>
 #include <thread>
 #include <unordered_map>
@@ -254,6 +257,15 @@ const size_t PENDING_SEND_ITEM_SIZE = sizeof(PENDING_SENT) + 32;
 #endif
 
 //-----------------------------------------------------------------------------
+// Several threads may print errors at the same time. One complete message at a time,
+// otherwise the parts of the messages are mixed.
+inline void PrintErrMsg(const std::string& msg) {
+    static std::mutex print_lock;
+    std::lock_guard<std::mutex> lock(print_lock);
+    std::cerr << msg;
+}
+
+//-----------------------------------------------------------------------------
 // Warns if a server calls SendData(Context*) outside of the callbacks of that
 // connection : the Context may already belong to another client.
 // On in debug builds only. To choose it yourself, define this as 0 or 1 for the whole
@@ -291,10 +303,10 @@ class SendDataChecker {
 public :
     void Check(const Context* ctx_ptr) {
         if (CallbackScope::Current() != ctx_ptr && !is_warned_.exchange(true)) {
-            std::cerr << "asock warning : SendData() was called outside of the callbacks "
-                         "of this connection. The data may go to another client if the "
-                         "connection is closed. Keep Context::connection_id and use "
-                         "SendDataById() instead. (reported once per server)\n";
+            PrintErrMsg("asock warning : SendData() was called outside of the callbacks "
+                        "of this connection. The data may go to another client if the "
+                        "connection is closed. Keep Context::connection_id and use "
+                        "SendDataById() instead. (reported once per server)\n");
         }
     }
 private :
@@ -390,11 +402,15 @@ private :
 #define LOG(x)  std::cout<<LOG_WHERE << x << "\n"
 
 #if defined __APPLE__ || defined __linux__ 
-#define ELOG(x) std::cerr<<LOG_WHERE << "error : " << COLOR_RED<< x << COLOR_RESET << "\n"
+#define ELOG(x) do { std::ostringstream elog_stream; \
+    elog_stream<<LOG_WHERE << "error : " << COLOR_RED<< x << COLOR_RESET << "\n"; \
+    asock::PrintErrMsg(elog_stream.str()); } while(0)
 #endif //__APPLE__ , __linux__
 
 #ifdef WIN32
-#define ELOG(x) std::cerr<<LOG_WHERE << x << "\n"
+#define ELOG(x) do { std::ostringstream elog_stream; \
+    elog_stream<<LOG_WHERE << x << "\n"; \
+    asock::PrintErrMsg(elog_stream.str()); } while(0)
 #endif //__APPLE__ , __linux__
 
 } //namespace asock
