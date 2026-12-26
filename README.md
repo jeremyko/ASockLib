@@ -250,6 +250,8 @@ With 64 byte packets, 100 connections and 32 requests in flight, an echo server 
 
 ## Benchmark
 
+**Result: [ASock 2.2.0 and Asio 1.38.2](bench/result/asock-2.2.0-asio-1.38.2.md) on Linux and Windows.**
+
 The [bench](bench/README.md) folder compares ASock with [Asio](https://think-async.com/Asio/)
 using TCP echo servers. It is not built by default, and it is not required to use asock.
 That's why `-DJEREMYKO_ASOCK_BUILD_BENCH=ON` is used.
