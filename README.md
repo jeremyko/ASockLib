@@ -246,7 +246,7 @@ packets, otherwise there is nothing to collect. It is not related to the 64KB li
 The added delay is at most: packets received at once x duration of your callback.
 
 With 64 byte packets, 100 connections and 32 requests in flight, an echo server was
-2.8x (Linux) and 6.8x (Windows) faster. Measure your own case with [bench](bench/README.md).
+8.7x (Linux) and 8.3x (Windows) faster. Measure your own case with [bench](bench/README.md).
 
 ## Benchmark
 
