@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(asock
-        VERSION 2.1.0
+        VERSION 3.0.0
         DESCRIPTION "A C++ header only portable networking library"
         LANGUAGES CXX)
 
