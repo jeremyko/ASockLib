@@ -7,8 +7,8 @@
 #include <cassert>
 #include <mutex> 
 #include <atomic>
+#include <condition_variable>
 #include "asock/asock_tcp_client.hpp"
-#include "condvar.hpp"
 #include "elapsed_time.hpp"
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -16,7 +16,9 @@
 // An example in which the server and the client randomly exchange data with each other.
 ///////////////////////////////////////////////////////////////////////////////
 
-CondVar g_all_done_cond_var;
+std::mutex              g_all_done_lock;
+std::condition_variable g_all_done_cond_var;
+bool                    g_is_all_done = false; // needs g_all_done_lock
 size_t MAX_CLIENTS        = 200;
 size_t THREADS_PER_CLIENT = 10;
 size_t SEND_PER_THREAD    = 10;
@@ -132,7 +134,9 @@ bool Client:: OnRecvedCompleteData(asock::Context* , const char* const data_ptr,
     if( g_server_msg_cnt == TOTAL_EXPECTED_SERVER_MSG_CNT && 
         g_responsed_cnt  == TOTAL_EXPECTED_SERVER_ECHO_CNT) {
         LOG("all done :" << "server_msg_cnt_="<< g_server_msg_cnt <<", responsed_cnt="<< g_responsed_cnt);
-        g_all_done_cond_var.NotifyOne();
+        std::lock_guard<std::mutex> lock(g_all_done_lock);
+        g_is_all_done = true;
+        g_all_done_cond_var.notify_one();
     }
     return true;
 }
@@ -169,7 +173,10 @@ int main(int , char* []) {
     // All send operations are done, 
     // but later server response can be received asynchronously. 
     // --> wait all done
-    g_all_done_cond_var.WaitForSignal();
+    {
+        std::unique_lock<std::mutex> lock(g_all_done_lock);
+        g_all_done_cond_var.wait(lock, []{ return g_is_all_done; });
+    }
 
     size_t elapsed_time =  elapsed.SetEndTime(MILLI_SEC_RESOLUTION) ;
     std::cout << "waiting all clients exit\n";
