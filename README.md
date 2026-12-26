@@ -140,10 +140,12 @@ Usually you do not need another number. Exceptions:
 ## Sending later or from another thread (TCP, IPC server)
 
 Within a callback, use `SendData(context_ptr, ...)` with the `Context*` you were given.
-**Do not keep that pointer.** After a connection is closed, the server uses the same
-`Context` for a new client, and data meant for the old client would go to the new one.
 
-Keep `connection_id` instead. It is unique for every connection and is never used again:
+**Do not store that pointer to send data later, after the callback has returned.** After a
+connection is closed, the server uses the same `Context` for a new client, so your data
+could go to the wrong client.
+
+To send later, store `connection_id` and use `SendDataById()`. The id is unique for every connection and is never used again:
 
 ```cpp
 void OnClientConnected(asock::Context* context_ptr) override {
