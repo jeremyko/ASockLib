@@ -50,7 +50,7 @@ The wire format is the same as in 2.x.
   fetchcontent_declare(
       asock
       GIT_REPOSITORY https://github.com/jeremyko/ASockLib
-      GIT_TAG        229c574a24a13a1c53e24d2533a7a2ef1874bf65 #2.1.0
+      GIT_TAG        920d7b39c662f0149b05fe5b5bf7bc079630812d #3.0.0
   )
   fetchcontent_makeavailable(asock)
   ```
