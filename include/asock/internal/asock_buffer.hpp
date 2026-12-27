@@ -40,17 +40,27 @@
 #endif
 
 namespace cumbuffer {
+// The size of a buffer if Init() is called without an argument.
 static const size_t DEFAULT_BUFFER_LEN = 1024 * 4;
+// Result of the functions of CumBuffer. If it is not OP_RSLT_OK, see GetErrMsg().
 enum OP_RESULT {
     OP_RSLT_OK = 0,
-    OP_RSLT_NO_DATA,
-    OP_RSLT_BUFFER_FULL,
+    OP_RSLT_NO_DATA, // the buffer is empty
+    OP_RSLT_BUFFER_FULL, // not enough free space, nothing was stored
     OP_RSLT_ALLOC_FAILED,
-    OP_RSLT_INVALID_LEN,
-    OP_RSLT_INVALID_USAGE
+    OP_RSLT_INVALID_LEN, // more than the capacity, or more than what is stored
+    OP_RSLT_INVALID_USAGE // not initialized, or a pointer is null
 };
 }
 
+// Ring buffer for received data. Bytes are appended at the end and read from the front.
+// Received data arrives in arbitrary pieces : they are collected here until a packet is complete.
+// There are two ways to store data :
+//  - Append() copies it.
+//  - Without copying, for example with recv : write at most GetLinearFreeSpace() bytes to
+//    GetLinearAppendPtr(), then call IncreaseData() with the length that was written.
+// Init() or InitAutoGrowing() must be called before use.
+// Not thread safe.
 class CumBuffer {
 public:
     CumBuffer() = default;
@@ -68,6 +78,7 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Allocates the buffer, Append() does not enlarge it. Data that is already stored is lost.
     cumbuffer::OP_RESULT Init(size_t max_buffer_len = cumbuffer::DEFAULT_BUFFER_LEN) {
         return Initialize(max_buffer_len, false);
     }
@@ -80,6 +91,8 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Copies len bytes of data to the end : everything or nothing.
+    // data may point into this buffer.
     cumbuffer::OP_RESULT Append(size_t len, char* data) {
         if (len > buffer_len_ && !is_infinite_buffer_) {
             err_msg_ = "invalid length";
@@ -162,6 +175,7 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Copies the first len bytes to out. They remain in the buffer.
     cumbuffer::OP_RESULT PeekData(size_t len, char* out) {
         const cumbuffer::OP_RESULT valid = ValidateBuffer(len);
         if (valid != cumbuffer::OP_RSLT_OK) {
@@ -185,6 +199,7 @@ public:
 
     //-------------------------------------------------------------------------
     //버퍼내 cur_read_ 만 이동.
+    // Removes the first len bytes without copying them.
     cumbuffer::OP_RESULT ConsumeData(size_t len) {
         const cumbuffer::OP_RESULT valid = ValidateBuffer(len);
         if (valid != cumbuffer::OP_RSLT_OK) {
@@ -199,6 +214,7 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Copies the first len bytes to out and removes them.
     cumbuffer::OP_RESULT GetData(size_t len, char* out) {
         const cumbuffer::OP_RESULT valid = ValidateBuffer(len);
         if (valid != cumbuffer::OP_RSLT_OK) {
@@ -212,6 +228,7 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Are at least len bytes stored?
     cumbuffer::OP_RESULT ValidateBuffer(size_t len) {
         if (cumulated_len_ == 0) {
             err_msg_ = "no data";
@@ -225,13 +242,17 @@ public:
     }
 
     //-------------------------------------------------------------------------
-    size_t GetCumulatedLen() const { return cumulated_len_; }
-    size_t GetCapacity() const { return buffer_len_; }
+    size_t GetCumulatedLen() const { return cumulated_len_; } // length of the unread data
+    size_t GetCapacity() const { return buffer_len_; } // size of the buffer
+    // May consist of two parts, see GetLinearFreeSpace().
     size_t GetTotalFreeSpace() const { return buffer_len_ - cumulated_len_; }
+    // Positions in the buffer, for tests and debugging.
     uint64_t GetCurReadPos() const { return cur_read_; }
     uint64_t GetCurWritePos() const { return cur_write_; }
 
     //-------------------------------------------------------------------------
+    // Start of the unread data. It may wrap around the end : use GetContiguousData() to be sure.
+    // nullptr if not initialized.
     char* GetUnReadDataPtr() {
         if (!IsInitialized()) {
             return nullptr;
@@ -257,6 +278,8 @@ public:
     }
     //-------------------------------------------------------------------------
     //for direct buffer write
+    // Free space that is available in one piece, starting at GetLinearAppendPtr().
+    // It can be smaller than GetTotalFreeSpace().
     uint64_t GetLinearFreeSpace() const {
         if (cumulated_len_ == buffer_len_) {
             return 0; //full (cur_read_ == cur_write_ is possible in the middle)
@@ -276,6 +299,7 @@ public:
 
     //-------------------------------------------------------------------------
     //for direct buffer write
+    // Where the next data must be written. nullptr if not initialized.
     char* GetLinearAppendPtr() {
         if (!IsInitialized()) {
             return nullptr;
@@ -292,6 +316,8 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // Call this after writing len bytes to GetLinearAppendPtr() : they belong to the data now.
+    // len must not exceed GetLinearFreeSpace().
     void IncreaseData(size_t len) {
         assert(IsInitialized());
         assert(len <= buffer_len_ - cumulated_len_);
@@ -305,6 +331,7 @@ public:
     }
 
 #ifdef CUMBUFFER_DEBUG
+    // Prints the state of the buffer.
     void    DebugPos(int line) {
         std::cout <<"line [" <<line
             <<"] cur_read_=" << cur_read_  
@@ -318,6 +345,7 @@ public:
 #endif
 
     //-------------------------------------------------------------------------
+    // Removes all data. The size of the buffer does not change.
     void ReSet() {
         cumulated_len_ = 0;
         cur_read_ = 0;
@@ -326,7 +354,9 @@ public:
     }
 
     //-------------------------------------------------------------------------
-    // Increases the buffer size by the specified size and then copies existing data.
+    // Increases the buffer size to new_capacity and then copies existing data.
+    // returns false if new_capacity is smaller than now, or if there is not enough memory :
+    // the buffer is unchanged then.
     bool IncreaseBufferAndCopyExisting(size_t new_capacity) {
         if (!IsInitialized() || new_capacity < buffer_len_ || new_capacity == 0) {
             err_msg_ = "invalid capacity";
@@ -372,10 +402,12 @@ public:
     }
 
     //-------------------------------------------------------------------------
+    // The reason of the last failure.
     const char* GetErrMsg() const { return err_msg_.c_str(); }
 
 private:
     //-------------------------------------------------------------------------
+    // other becomes uninitialized.
     void MoveFrom(CumBuffer& other) noexcept {
         err_msg_ = std::move(other.err_msg_);
         storage_ = std::move(other.storage_);
@@ -395,6 +427,7 @@ private:
     bool IsInitialized() const { return buffer_len_ != 0 && storage_.size() == buffer_len_; }
 
     //-------------------------------------------------------------------------
+    // If the allocation fails, the former buffer is unchanged.
     cumbuffer::OP_RESULT Initialize(size_t capacity, bool auto_grow) {
         if (capacity == 0) {
             err_msg_ = "invalid length";
@@ -420,6 +453,9 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // For InitAutoGrowing() only : doubles the size until data fits, and appends it.
+    // normalize : moves the unread data to the front. Necessary if it wraps around the end, or if
+    // the buffer is full. Otherwise the positions stay the same.
     cumbuffer::OP_RESULT GrowAndAppend(char* data, size_t len, bool normalize) {
         const size_t max_size = SIZE_MAX;
         if (len > max_size - cumulated_len_ || buffer_len_ > max_size / 2) {
@@ -476,11 +512,13 @@ private:
 
     std::string err_msg_;
     std::vector<char> storage_;
-    size_t buffer_len_ {0};
-    size_t cumulated_len_ {0};
-    uint64_t cur_read_ {0};
-    uint64_t cur_write_ {0};
-    bool is_infinite_buffer_ {false};
+    size_t buffer_len_ {0}; // capacity, 0 : not initialized
+    size_t cumulated_len_ {0}; // length of the unread data
+    // 0 ~ buffer_len_. At buffer_len_, the next byte is at position 0.
+    // If both are equal, the buffer is empty or full : cumulated_len_ tells which.
+    uint64_t cur_read_ {0}; // the next byte to read
+    uint64_t cur_write_ {0}; // where the next byte is stored
+    bool is_infinite_buffer_ {false}; // InitAutoGrowing() was called
 };
 
 #endif // CUMBUFFER_HPP

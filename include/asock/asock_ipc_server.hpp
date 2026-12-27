@@ -8,12 +8,25 @@
 #endif
 
 namespace asock {
+/// Server for clients on the same computer (unix domain socket).
 class ASockIpcServer: public ASockServerBase {
 public :
-    // - If you know the maximum data size you will be sending and receiving in advance, 
-    //   it is better to allocate a buffer large enough to match that.
-    // - If you do not know the size in advance or if it exceeds the buffer, 
-    //   dynamic memory allocation occurs internally. 
+    /// Starts the server and returns, the callbacks are invoked by its own threads.
+    /// Set the callbacks and the options before.
+    /// Linux, macOS : SIGPIPE is ignored in the whole process from now on.
+    ///  - If you know the maximum data size you will be sending and receiving in advance,
+    ///    it is better to allocate a buffer large enough to match that.
+    ///  - If you do not know the size in advance or if it exceeds the buffer,
+    ///    dynamic memory allocation occurs internally.
+    ///
+    /// @param sock_path     path of the socket file. The server creates it, and removes it when it
+    ///        stops. A file left by a crashed server is replaced.
+    /// @param max_data_len  initial size of the receive buffer of each connection, including
+    ///        the 4 byte header
+    /// @param max_event     Linux, macOS : how many events a server thread takes from the
+    ///        system at once. Windows : how many connections are prepared in advance.
+    ///        This does not limit the number of clients.
+    /// @return false if it is already running or can not listen, see GetLastErrMsg()
     bool RunIpcServer (const char* sock_path, 
                        size_t max_data_len=asock::DEFAULT_BUFFER_SIZE,
                        size_t max_event=asock::DEFAULT_MAX_EVENT){
@@ -30,9 +43,11 @@ public :
         return RunServer();
     }
 
+    /// @cond INTERNAL
     void SetUsage() override {
         sock_usage_ = SOCK_USAGE_IPC_SERVER;
     }
+    /// @endcond
 };
 } //namespace
 #endif

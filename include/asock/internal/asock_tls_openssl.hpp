@@ -44,24 +44,28 @@ SOFTWARE.
 
 namespace asock {
 
+/// See ASockTlsServer::RunTlsServer().
 typedef struct _TLS_SERVER_OPTIONS_ {
-    // PEM file : the certificate of the server first, then the intermediate ones.
-    // (certbot : fullchain.pem)
+    /// PEM file : the certificate of the server first, then the intermediate ones.
+    /// (certbot : fullchain.pem)
     std::string cert_file;
-    // PEM file : the private key of the certificate, without a passphrase.
+    /// PEM file : the private key of the certificate, without a passphrase.
     std::string key_file;
-    // A client that does not complete the handshake within this time is disconnected.
+    /// A client that does not complete the handshake within this time is disconnected.
     int handshake_timeout_secs {10};
 } TlsServerOptions;
 
+/// See ASockTlsClient::InitTlsClient().
 typedef struct _TLS_CLIENT_OPTIONS_ {
-    // PEM file : the CA certificates to trust. Empty : the ones that the system trusts.
+    /// PEM file : the CA certificates to trust, instead of the ones that the system trusts.
+    /// Empty : the ones that the system trusts.
     std::string ca_file;
-    // The host name or ip address that the certificate of the server must contain.
+    /// The host name or ip address that the certificate of the server must contain.
     std::string server_name;
-    // false : anyone can pretend to be the server. Only for tests.
+    /// false : anyone can pretend to be the server. Only for tests.
     bool is_verify_server {true};
 } TlsClientOptions;
+/// @cond INTERNAL
 
 //-----------------------------------------------------------------------------
 // The errors of OpenSSL in this thread. They are removed from its queue.
@@ -77,6 +81,9 @@ inline std::string TakeOpenSslErrors() {
 }
 
 //-----------------------------------------------------------------------------
+// The TLS part of one connection. See TlsSession for what the functions do.
+// OpenSSL gets two memory BIOs instead of the socket : it reads the data of the peer from one,
+// and writes the data for the peer to the other one.
 class OpenSslSession : public TlsSession {
 public :
     // Takes the ownership of ssl.
@@ -165,12 +172,14 @@ public :
     }
 
 private :
+    // If more than this was taken at once, the memory of the BIO is released.
     static const size_t MAX_BIO_LEN = 128 * 1024;
     SSL*        ssl_;
-    bool        is_failed_ {false};
+    bool        is_failed_ {false}; // SSL_shutdown() is not allowed any more
     std::string err_msg_;
 
     //-------------------------------------------------------------------------
+    // Appends data to a memory BIO.
     bool Put(BIO* bio, const char* data, size_t len) {
         size_t written_len = 0;
         if (len > 0 && (BIO_write_ex(bio, data, len, &written_len) != 1 || written_len != len)) {
@@ -181,6 +190,8 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // Finds out why an OpenSSL function did not succeed. result : what that function returned.
+    // Sets err_msg_ only if it is a real error. what : the beginning of that message.
     EnumTlsResult HandleError(int result, const char* what) {
         const int err = SSL_get_error(ssl_, result);
         if (err == SSL_ERROR_WANT_READ) {
@@ -212,6 +223,8 @@ public :
     OpenSslContext& operator=(const OpenSslContext&) = delete;
 
     //-------------------------------------------------------------------------
+    // Loads the certificate and the key. returns false if they are not usable, see GetErrMsg().
+    // Can be called again : sessions that already exist keep the former settings.
     bool InitServer(const TlsServerOptions& options) {
         if (!Create(TLS_server_method())) {
             return false;
@@ -233,6 +246,8 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // Loads the CA certificates to trust. returns false if it failed, see GetErrMsg().
+    // Nothing is loaded if is_verify_server is false.
     bool InitClient(const TlsClientOptions& options) {
         if (options.is_verify_server && options.server_name.empty()) {
             err_msg_ = "tls error [server_name is empty]";
@@ -287,17 +302,19 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    // The reason why InitServer() or InitClient() failed.
     std::string GetErrMsg() const {
         return err_msg_;
     }
 
 private :
-    SSL_CTX*    ssl_ctx_ {nullptr};
+    SSL_CTX*    ssl_ctx_ {nullptr}; // nullptr : not initialized, or it failed
     bool        is_server_ {false};
-    std::string server_name_;
+    std::string server_name_; // client only
     std::string err_msg_;
 
     //-------------------------------------------------------------------------
+    // The settings that servers and clients have in common.
     bool Create(const SSL_METHOD* method) {
         ERR_clear_error();
         SSL_CTX_free(ssl_ctx_);
@@ -316,6 +333,7 @@ private :
 
     //-------------------------------------------------------------------------
     // returns 1 if ok, like OpenSSL
+    // Trusts the CA certificates that the system trusts.
     int LoadSystemCa() {
 #ifdef WIN32
         // OpenSSL does not know the certificates of windows.
@@ -342,11 +360,14 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // OpenSSL calls this if the private key has a passphrase. -1 : there is none -> error
     static int NoPassphrase(char*, int, int, void*) {
         return -1;
     }
 
     //-------------------------------------------------------------------------
+    // Sets the error message and releases the context. Always returns false.
+    // what : the beginning of the message, "[" must be open
     bool Fail(const std::string& what) {
         err_msg_ = what + TakeOpenSslErrors() + "]";
         SSL_CTX_free(ssl_ctx_);
@@ -357,6 +378,7 @@ private :
     //-------------------------------------------------------------------------
     // The name that the certificate must contain. It is also sent to the server, which
     // may have several certificates.
+    // returns false if OpenSSL does not accept the name.
     bool SetServerName(SSL* ssl) const {
         if (server_name_.empty()) {
             return true; // not verified
@@ -370,5 +392,6 @@ private :
                SSL_set_tlsext_host_name(ssl, server_name_.c_str()) == 1;
     }
 };
+/// @endcond
 } //namespace asock
 #endif

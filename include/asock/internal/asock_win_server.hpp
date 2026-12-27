@@ -37,20 +37,32 @@ SOFTWARE.
 
 namespace asock {
 ////////////////////////////////////////////////////////////////////////////////
+/// The functions that all servers have. Use one of the derived classes.
 class ASockServerBase : public ASockWinBase {
 public :
-    // In case of inheritance usage, call StopServer() before your object is
-    // destroyed : your overrides are already gone when this is executed.
+    /// Stops the server.
+    /// In case of inheritance usage, call StopServer() before your object is destroyed : your
+    /// overrides are already gone when this is executed.
     virtual ~ASockServerBase() {
         StopServer();
         ReleaseWinsock();
     }
 
+    /// @cond INTERNAL
     virtual void SetUsage()=0;
+    /// @endcond
     //-------------------------------------------------------------------------
-    // Use this within the callbacks of the same connection. A server uses a Context
-    // again for a new client after the connection is closed. To send later or from
-    // another thread, keep ctx_ptr->connection_id and use SendDataById() of the server.
+    /// Sends one packet to the peer whose callback is running.
+    /// Use this within the callbacks of the same connection. A server uses a Context
+    /// again for a new client after the connection is closed. To send later or from
+    /// another thread, keep ctx_ptr->connection_id and use SendDataById() of the server.
+    /// Does not wait : what the system can not take now is sent later, in the same order.
+    /// @param ctx_ptr   the Context that the callback was given
+    /// @param data_ptr  your data, it is copied if necessary
+    /// @param len       length of your data, without the header
+    /// @return false if the connection is closed, if the packet is larger than
+    ///         SetMaxPacketLen(), or if too much data is waiting (see SetMaxPendingSendSize()).
+    ///         true does not mean that the peer received it.
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
         // 서버에서만 사용
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
@@ -63,9 +75,13 @@ public :
         return SendDataLocked(ctx_ptr, data_ptr, len);
     }
     //-------------------------------------------------------------------------
-    // TCP, IPC only. Can be called by any thread at any time while this object exists.
-    // connection_id : Context::connection_id, read it within a callback.
-    // Returns false if that connection is closed. The data never goes to another client.
+    /// Sends one packet to a client, from anywhere.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// The data never goes to another client.
+    /// @param connection_id  Context::connection_id, read it within a callback
+    /// @param data_ptr       your data, it is copied if necessary
+    /// @param len            length of your data, without the header
+    /// @return false if that connection is closed, and in the same cases as SendData()
     bool SendDataById(uint64_t connection_id, const char* data_ptr, size_t len) {
         if (!IsValidSendLen(data_ptr, len)) {
             return false;
@@ -79,9 +95,11 @@ public :
         return SendDataLocked(ctx_ptr, data_ptr, len);
     }
     //-------------------------------------------------------------------------
-    // How much memory does the data use that waits to be sent to this client?
-    // See SetMaxPendingSendSize(). 0 : everything was given to the system.
-    // Returns false if that connection is closed.
+    /// How much memory does the data use that waits to be sent to this client?
+    /// See SetMaxPendingSendSize(). Can be called by any thread.
+    /// @param      connection_id  Context::connection_id
+    /// @param[out] pending_size   bytes. 0 : everything was given to the system
+    /// @return false if that connection is closed
     bool GetPendingSendSizeById(uint64_t connection_id, size_t* pending_size) {
         std::unique_lock<std::mutex> ctx_guard;
         Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
@@ -93,13 +111,15 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
-    // TCP, IPC only. Can be called by any thread at any time while this object exists.
-    // Requests to close that connection and returns without waiting. The server thread
-    // closes it, as soon as a running callback of this connection has returned, and
-    // invokes the disconnected callback. From now on, SendData() fails and no more
-    // packets of this client are given to you.
-    // Data that is still waiting to be sent is dropped, see GetPendingSendSizeById().
-    // Returns false if that connection is already closed.
+    /// Closes the connection of a client.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// Requests to close that connection and returns without waiting. The server thread
+    /// closes it, as soon as a running callback of this connection has returned, and
+    /// invokes the disconnected callback. From now on, SendData() fails and no more
+    /// packets of this client are given to you.
+    /// Data that is still waiting to be sent is dropped, see GetPendingSendSizeById().
+    /// @param connection_id  Context::connection_id
+    /// @return false if that connection is already closed
     bool DisconnectById(uint64_t connection_id) {
         std::unique_lock<std::mutex> ctx_guard;
         Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
@@ -117,14 +137,15 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
-    // How many threads handle the clients? If this is not called, or without an
-    // argument : the number of cpu cores.
-    // The receive callbacks of one client are never invoked at the same time.
-    // With more than 1, the callbacks of different clients are invoked at the same time :
-    // protect the data that they share (std::mutex, std::atomic).
-    // With 1, all callbacks of this server are invoked one after another.
-    // Call this before running the server. Returns false if it is running, or if
-    // thread_cnt is 0.
+    /// How many threads handle the clients?
+    /// If this is not called, or without an argument : the number of cpu cores.
+    /// The receive callbacks of one client are never invoked at the same time.
+    /// With more than 1, the callbacks of different clients are invoked at the same time :
+    /// protect the data that they share (std::mutex, std::atomic).
+    /// With 1, all callbacks of this server are invoked one after another.
+    /// UDP : they always are, whatever is set here.
+    /// Call this before running the server.
+    /// @return false if the server is running, or if thread_cnt is 0
     bool SetServerThreadCount(size_t thread_cnt = GetCpuCoreCount()) {
         if (is_server_running_ || IsServerThread()) {
             err_msg_ = "error [server is already running]";
@@ -138,14 +159,17 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
+    /// Is the server running?
+    /// It also becomes false if the server had to stop because of an error, see GetLastErrMsg().
     bool IsServerRunning(){
         return is_server_running_;
     }
     //-------------------------------------------------------------------------
-    // Closes all connections and waits for all threads to terminate.
-    // If this is called within a callback, only the stop request is made :
-    // IsServerRunning() returns false, and the rest is released by the next
-    // StopServer() call or by the destructor.
+    /// Closes all connections and waits for all threads to terminate.
+    /// The disconnected callback is not invoked. The server can be run again afterwards.
+    /// If this is called within a callback (= server thread), it does not wait : the server stops
+    /// after the callbacks have returned, and the rest is released by the next StopServer() call
+    /// or by the destructor.
     void StopServer() {
         DBG_LOG("stop server invoked");
         if (IsServerThread()) {
@@ -209,20 +233,29 @@ public :
         is_stopping_ = false;
     }
     //-------------------------------------------------------------------------
+    /// The max_event that was given when the server was run.
     size_t GetMaxEventCount(){
         return max_event_ ; 
     }
     //-------------------------------------------------------------------------
+    /// The number of connected clients. Always 0 for UDP.
+    /// TLS : without the ones whose handshake is not completed.
     int GetCountOfClients(){ 
         return client_cnt_ ; 
     }
     //-------------------------------------------------------------------------
+    /// @cond INTERNAL
+    // The number of Contexts that are ready for new clients, for tests and debugging.
     size_t GetCountOfContextQueue(){ 
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         return queue_ctx_cache_.size(); 
     }
+    /// @endcond
     //-------------------------------------------------------------------------
-    //for composition : Assign yours to these callbacks 
+    /// Composition usage : sets the callback for new clients.
+    /// It is invoked instead of OnClientConnected(), see there for the details.
+    /// Call this before running the server.
+    /// @return false if cb is null
     bool SetCbOnClientConnected(std::function<void(Context*)> cb) {
         if (cb != nullptr) {
             cb_on_client_connected_ = cb;
@@ -233,6 +266,10 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for closed connections.
+    /// It is invoked instead of OnClientDisconnected(), see there for the details.
+    /// Call this before running the server.
+    /// @return false if cb is null
     bool SetCbOnClientDisconnected(std::function<void(Context*)> cb) {
         if(cb != nullptr) {
             cb_on_client_disconnected_ = cb;
@@ -244,7 +281,10 @@ public :
     }
 
 protected :
+    /// @cond INTERNAL
     //-------------------------------------------------------------------------
+    // Starts the server. The derived class has set the address and the options before.
+    // If it fails, everything is released again, and err_msg_ is set.
     bool RunServer() {
         if(is_server_running_ || IsServerThread()) {
             err_msg_ = "error [server is already running]";
@@ -277,33 +317,40 @@ protected :
         return true;
     }
 
+    // TCP, UDP : ip and port. IPC : path
     std::string       server_ip_ ;
     std::string       server_ipc_socket_path_ = "";
     int               server_port_ {-1};
+    // see GetCountOfClients()
     std::atomic<int>  client_cnt_ {0}; 
     std::atomic<bool> is_server_running_  {false};
+    // TCP, IPC only. UDP : the socket belongs to udp_server_ctx_ptr.
     SOCKET_T          listen_socket_ {INVALID_SOCKET};
+    // Contexts are created in groups of this size, see BuildClientContextCache().
     size_t            max_event_  {0};
     size_t            server_thread_cnt_ {0}; // 0 : SetServerThreadCount() was not called
     std::mutex        callback_lock_ ; // see LockCallback()
-    std::vector<std::thread> worker_threads_;
+    std::vector<std::thread> worker_threads_; // see WorkerThreadRoutine()
     std::unordered_set<Context*> active_ctxs_; // in use = not in queue_ctx_cache_
     std::string       bound_ipc_path_ ; // the socket file that this server created
-    std::mutex        stop_lock_ ;
-    ConnectionTable   connections_ ;
-    TlsHandshakeTable tls_handshakes_ ;
-    int               tls_handshake_timeout_secs_ {10};
+    std::mutex        stop_lock_ ; // several threads may call StopServer() at once
+    ConnectionTable   connections_ ; // for the functions that need a connection_id
+    TlsHandshakeTable tls_handshakes_ ; // TLS only : the user does not know these yet
+    int               tls_handshake_timeout_secs_ {10}; // see TlsServerOptions
     SendDataChecker   send_data_checker_ ;
-    std::atomic<bool> is_stopping_{false};
-    std::queue<Context*> queue_ctx_cache_;
-    std::queue<PER_IO_DATA*> queue_per_io_data_cache_;
-    std::mutex per_io_data_cache_lock_ ; 
-    std::mutex ctx_cache_lock_ ; 
-    std::thread accept_thread_;
-    std::atomic<bool> is_need_accept_{false};
+    std::atomic<bool> is_stopping_{false}; // StopServer() is running : no disconnected callback
+    std::queue<Context*> queue_ctx_cache_; // ready for new clients
+    std::queue<PER_IO_DATA*> queue_per_io_data_cache_; // ready for sending
+    std::mutex per_io_data_cache_lock_ ; // for queue_per_io_data_cache_
+    std::mutex ctx_cache_lock_ ; // for queue_ctx_cache_ and active_ctxs_
+    std::thread accept_thread_; // see AcceptThreadRoutine()
+    std::atomic<bool> is_need_accept_{false}; // false : the accept thread must end
 
 private :
     //-------------------------------------------------------------------------
+    // Creates the socket, then starts the accept thread (UDP : starts receiving).
+    // The worker threads are running already.
+    // returns false if it failed : the caller releases everything.
     bool StartServer() {
         if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             listen_socket_ = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
@@ -434,6 +481,7 @@ private :
                  NULL, 0, &bytes_returned, NULL, NULL);
     }
     //-------------------------------------------------------------------------
+    // From now on, the completed operations of this socket are given to the worker threads.
     bool AssociateWithPort(Context* ctx_ptr) {
         if (NULL == CreateIoCompletionPort((HANDLE)ctx_ptr->socket, handle_completion_port_,
                                            (ULONG_PTR)ctx_ptr, 0)) {
@@ -447,6 +495,7 @@ private :
     bool IsServerThread() {
         return CurrentServer() == this;
     }
+    // The server that this thread belongs to. nullptr : not a thread of a server
     static ASockServerBase*& CurrentServer() {
         static thread_local ASockServerBase* current_server = nullptr;
         return current_server;
@@ -461,12 +510,15 @@ private :
         return std::unique_lock<std::mutex>();
     }
     //-------------------------------------------------------------------------
+    // 0 : all operations are completed, the memory can be released.
     size_t GetCountOfActiveCtx() {
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         return active_ctxs_.size();
     }
     //-------------------------------------------------------------------------
     // All outstanding operations complete with an error.
+    // The Context stays in use until they are handled, see ReleaseCtx().
+    // is_graceful false : the peer gets an error (RST) instead of a normal end.
     void CloseCtxSocket(Context* ctx_ptr, bool is_graceful = true) {
         std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
         ctx_ptr->is_connected = false;
@@ -511,6 +563,8 @@ private :
     }
     //-------------------------------------------------------------------------
     // ctx_lock must be held. The length was already checked.
+    // All packets are sent by this function. Adds the header, encrypts it for TLS, and sends it
+    // now or later. returns false if the packet is not accepted, err_msg_ is set.
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected ||
             ctx_ptr->is_disconnect_requested || ctx_ptr->is_tls_handshaking) {
@@ -561,6 +615,8 @@ private :
     //-------------------------------------------------------------------------
     // ctx_lock must be held. send_buffer is released when it was sent.
     // The first already_sent bytes of send_buffer are skipped.
+    // Starts an overlapped send. send_buffer : new[], with the header.
+    // returns false if it failed (send_buffer is released too), err_msg_ is set.
     bool SendBuffer(Context* ctx_ptr, char* send_buffer, size_t total_len,
                     size_t already_sent = 0) {
         //ex)multi thread 가 동일한 소켓에 대해 각각 보내는 경우...
@@ -582,6 +638,7 @@ private :
     }
     //-------------------------------------------------------------------------
     // ctx_lock must be held
+    // data is copied if the socket can not take it now.
     bool SendBatch(Context* ctx_ptr, const char* data, size_t len) override {
         if (!ctx_ptr->is_connected || ctx_ptr->socket == INVALID_SOCKET) {
             return false;
@@ -613,6 +670,8 @@ private :
     }
     //-------------------------------------------------------------------------
     // ctx_lock must be held
+    // Starts sending what wsabuf describes. OnSendCompleted() is invoked when it was sent.
+    // If it fails, per_io_ctx is released already.
     bool IssueSend(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
         SecureZeroMemory((PVOID)&per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
         per_io_ctx->io_type = EnumIOType::IO_SEND;
@@ -647,6 +706,9 @@ private :
     }
     //-------------------------------------------------------------------------
     // Only the first call for a connection has an effect.
+    // Closes the connection and invokes the disconnected callback. Several threads may call this
+    // at once. ctx_lock must not be held.
+    // is_graceful false : the peer gets an error (RST) instead of a normal end.
     void TerminateClient(Context* ctx_ptr, bool is_graceful = true) {
         bool is_notified = true;
         { //lock scope
@@ -685,6 +747,8 @@ private :
         CloseCtxSocket(ctx_ptr, is_graceful);
     }
     //-------------------------------------------------------------------------
+    // Starts as many as SetServerThreadCount() has set, by default one for each cpu core.
+    // returns false if it failed, err_msg_ is set.
     bool StartWorkerThreads() {
         SYSTEM_INFO system_info;
         GetSystemInfo(&system_info);
@@ -706,6 +770,9 @@ private :
     }
     //-------------------------------------------------------------------------
     // The caller must hold a reference of ctx.
+    // Starts receiving, OnRecvCompleted() is invoked when data has arrived. There is only one
+    // outstanding recv for each connection : its packets are handled one after another.
+    // returns false if the connection must be closed
     bool IssueRecv(Context* ctx) {
         std::lock_guard<std::mutex> lock(ctx->ctx_lock);
         PER_IO_DATA* per_io_ctx = ctx->per_recv_io_ctx;
@@ -771,6 +838,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // ctx_cache_lock_ must be held. Creates max_event_ Contexts.
     bool BuildClientContextCache() {
         Context* ctx_ptr = nullptr;
         for (size_t i = 0; i < max_event_; i++) {
@@ -801,6 +869,8 @@ private :
         return true;
     }
     //-------------------------------------------------------------------------
+    // The connection is closed, and nothing refers to the Context any more, see ReleaseCtx().
+    // It is kept for a new client.
     void PushClientContextToCache(Context* ctx_ptr) {
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         ReSetCtxPtr(ctx_ptr);
@@ -810,6 +880,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // Deletes the Contexts. All of them must be in the cache : no connection exists any more.
     void ClearClientCache() {
         DBG_LOG("======= clear all ctx cache ======== : " << queue_ctx_cache_.size());
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
@@ -827,6 +898,7 @@ private :
         }
     }
     //-------------------------------------------------------------------------
+    // Prepares the Context for a new client. The socket is already closed.
     void ReSetCtxPtr(Context* ctx_ptr) {
         // The user may still call SendData() with the context of a closed connection.
         std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
@@ -859,6 +931,8 @@ private :
         }
     }
     //-------------------------------------------------------------------------
+    // A Context for a new client. If the cache is empty, new ones are created.
+    // returns nullptr if there is not enough memory
     Context* PopClientContextFromCache() {
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         if (queue_ctx_cache_.empty() && !BuildClientContextCache()) {
@@ -873,6 +947,7 @@ private :
 
     //-------------------------------------------------------------------------
     // SendData 에서만 사용함
+    // per_io_data_cache_lock_ must be held. Creates max_event_ * 2 objects.
     bool BuildPerIoDataCache() {
         DBG_LOG("queue_per_io_data_cache_ alloc ");
         PER_IO_DATA* per_io_data_ptr = nullptr;
@@ -899,6 +974,7 @@ private :
     }
     //-------------------------------------------------------------------------
     // SendData 에서만 사용함
+    // If the cache is empty, new ones are created. returns nullptr if there is not enough memory
     PER_IO_DATA* PopPerIoDataFromCache() {
         PER_IO_DATA* per_io_data_ptr = nullptr;
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
@@ -919,6 +995,7 @@ private :
 
     //-------------------------------------------------------------------------
     // SendData 에서만 사용함
+    // Releases the data that was sent, and keeps the object for another send.
     void PushPerIoDataToCache(PER_IO_DATA* per_io_data_ptr) {
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
         delete [] per_io_data_ptr->send_buffer; // not wsabuf.buf : it moves if partially sent
@@ -937,6 +1014,7 @@ private :
 
     //-------------------------------------------------------------------------
     // SendData 에서만 사용함
+    // Deletes all objects of the cache.
     void ClearPerIoDataCache() {
         //LOG("~~~~ clear: queue_per_io_data_cache_ size =" << queue_per_io_data_cache_.size());
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
@@ -948,6 +1026,9 @@ private :
         }
     }
     //-------------------------------------------------------------------------
+    // The accept thread. TCP, IPC only. Accepts clients, invokes the connected callback (TLS : not
+    // yet) and starts receiving. The worker threads do the rest.
+    // It also disconnects clients that do not complete the TLS handshake in time.
     void AcceptThreadRoutine() {
         CurrentServer() = this;
         while(is_need_accept_) {
@@ -1100,6 +1181,8 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // A recv is completed : handles the data and starts the next recv.
+    // err : 0, or the windows error code
     void OnRecvCompleted(size_t worker_index, Context* ctx_ptr,
                          DWORD bytes_transferred, int err) {
         if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
@@ -1137,6 +1220,8 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // A send is completed : sends the rest if there is any, otherwise releases the data.
+    // err : 0, or the windows error code
     void OnSendCompleted(Context* ctx_ptr, PER_IO_DATA* per_io_ctx,
                          DWORD bytes_transferred, int err) {
         if (err != 0) {
@@ -1180,11 +1265,21 @@ private :
     }
 
 private :
+    // nullptr : OnClientConnected(), OnClientDisconnected() are invoked instead.
     std::function<void(Context*)> cb_on_client_connected_ {nullptr} ;
     std::function<void(Context*)> cb_on_client_disconnected_ {nullptr};
 
-    //for inheritance : Implement these virtual functions.
+    /// @endcond
+    /// Inheritance usage : override this to be notified of new clients.
+    /// TCP, TLS, IPC only. Invoked before the first packet of this client, for TLS after the
+    /// handshake is completed. You can already send with SendData(). To send later, keep
+    /// Context::connection_id.
     virtual void    OnClientConnected(Context* /*ctx_ptr*/) {}
+    /// Inheritance usage : override this to be notified of closed connections.
+    /// TCP, TLS, IPC only. Invoked once, whoever closed the connection, but not by StopServer().
+    /// Sending fails already. The Context is used for another client afterwards : forget it.
+    /// On windows, a receive callback of the same client may still be running in another thread
+    /// if sending to it has failed.
     virtual void    OnClientDisconnected(Context* /*ctx_ptr*/) {}
 };
 } //namaspace

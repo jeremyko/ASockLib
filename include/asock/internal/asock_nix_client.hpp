@@ -42,16 +42,21 @@ SOFTWARE.
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
 
+/// The functions that all clients have. Use one of the derived classes.
 class ASockClientBase : public ASockNixBase{
 public :
-    // In case of inheritance usage, call Disconnect() before your object is
-    // destroyed : your overrides are already gone when this is executed.
+    /// Disconnects from the server.
+    /// In case of inheritance usage, call Disconnect() before your object is destroyed : your
+    /// overrides are already gone when this is executed.
     virtual ~ASockClientBase() {
         Disconnect();
     }
 
     //-------------------------------------------------------------------------
-    //for composition : Assign yours to these callbacks 
+    /// Composition usage : sets the callback for the end of the connection.
+    /// It is invoked instead of OnDisconnectedFromServer(), see there for the details.
+    /// Call this before connecting.
+    /// @return false if cb is null
     bool SetCbOnDisconnectedFromServer(std::function<void()> cb) {
         //for composition usage 
         if(cb != nullptr) {
@@ -64,6 +69,14 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Sends one packet to the server.
+    /// Can be called by any thread, also within the callbacks. Does not wait : what the system
+    /// can not take now is sent later, in the same order.
+    /// @param data  your data, it is copied if necessary
+    /// @param len   length of your data, without the header
+    /// @return false if not connected, if the packet is larger than SetMaxPacketLen(), or if too
+    ///         much data is waiting (see SetMaxPendingSendSize()).
+    ///         true does not mean that the server received it.
     bool SendToServer (const char* data, size_t len) {
         if ( !is_connected_ ) {
             err_msg_ = "not connected";
@@ -73,18 +86,21 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
-    // 0 : everything was given to the system.
+    /// Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
+    /// @return bytes. 0 : everything was given to the system
     size_t GetPendingSendSize() {
         return client_ctx_.pending_send_size;
     }
 
     //-------------------------------------------------------------------------
+    /// The socket of this client, for example to set an option.
+    /// Do not close it, and do not send or receive with it.
     SOCKET_T  GetSocket () {
         return  client_ctx_.socket ; 
     }
 
     //-------------------------------------------------------------------------
+    /// Is the client connected?
     bool IsConnected() {
         if (is_connected_ && is_client_thread_running_) {
             return true;
@@ -93,9 +109,11 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // Disconnects from the server and waits for the client thread to terminate.
-    // If this is called within a callback (= client thread), the thread exits
-    // after the callback returns.
+    /// Disconnects from the server and waits for the client thread to terminate.
+    /// Data that is still waiting to be sent is dropped. OnDisconnectedFromServer() is not
+    /// invoked. The client can connect again afterwards.
+    /// If this is called within a callback (= client thread), the thread exits
+    /// after the callback returns.
     void Disconnect() {
         is_connected_ = false;
         client_ctx_.is_connected = false;
@@ -110,11 +128,19 @@ public :
     }
 
 private :
+    /// @cond INTERNAL
+    // nullptr : OnDisconnectedFromServer() is invoked instead.
     std::function<void()> cb_on_disconnected_from_server_ {nullptr} ;
-    //for inheritance : Implement these virtual functions.
+    /// @endcond
+    /// Inheritance usage : override this to be notified if the connection is lost.
+    /// Invoked by the client thread if the server closed the connection or an error occurred,
+    /// but not if you called Disconnect(). To connect again, use another thread : this one ends
+    /// after the callback has returned.
     virtual void  OnDisconnectedFromServer() {}
+    /// @cond INTERNAL
 
     //-------------------------------------------------------------------------
+    // Closes the socket and drops the data that is waiting. Has no effect if it is closed already.
     void CloseSocket() {
         std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
         client_ctx_.is_connected = false;
@@ -130,6 +156,7 @@ private :
 
     //-------------------------------------------------------------------------
     // The client thread must not be running.
+    // Releases everything that belongs to the connection.
     void CloseClient() {
         CloseSocket();
 #ifdef __APPLE__
@@ -152,6 +179,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // The connection is established : starts the thread that receives, and sends what is waiting.
     bool RunClientThread(){
 #ifdef __APPLE__
         kq_events_ptr_ = new struct kevent;
@@ -186,6 +214,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // The client thread. It ends if the connection is lost, or if Disconnect() was called.
     void ClientThreadRoutine(){
         client_thread_id_ = std::this_thread::get_id();
         // Data that arrived together with the end of the handshake : no event reports it.
@@ -206,6 +235,8 @@ private :
 
     //-------------------------------------------------------------------------
     // returns false if the connection is closed or broken
+    // Waits for an event for 10 ms (at most) and handles it. The time is short, because the thread
+    // must notice that Disconnect() was called.
     bool ProcessEvent() {
 #ifdef __APPLE__
         struct timespec ts;
@@ -263,6 +294,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // The connection was lost. Not invoked if the user called Disconnect().
     void InvokeServerDisconnectedHandler() {
         if(cb_on_disconnected_from_server_!=nullptr) {
             cb_on_disconnected_from_server_();
@@ -274,18 +306,20 @@ private :
 protected :
     std::string server_ipc_socket_path_ ="";
 
-    std::atomic<bool> is_connected_ {false};
+    std::atomic<bool> is_connected_ {false}; // false : the client thread must end
     Context     client_ctx_;
-    SOCKADDR_IN tcp_server_addr_ ;
+    SOCKADDR_IN tcp_server_addr_ ; // one of these three is used
     SOCKADDR_IN udp_server_addr_ ;
     SOCKADDR_UN ipc_conn_addr_   ;
-    std::atomic<bool> is_client_thread_running_ {false};
+    std::atomic<bool> is_client_thread_running_ {false}; // see IsConnected()
     std::thread client_thread_ ;
+    // To find out if a function is called within a callback. Empty : no thread
     std::atomic<std::thread::id> client_thread_id_ {std::thread::id()};
-    std::mutex  disconnect_lock_ ;
+    std::mutex  disconnect_lock_ ; // several threads may call Disconnect() at once
 
     //-------------------------------------------------------------------------
     // Must be called before a new socket is created : release the former connection.
+    // returns false if this is called within a callback
     bool PrepareConnect() {
         if(client_thread_id_ == std::this_thread::get_id()) {
             err_msg_ = "error : can not reconnect within a callback" ;
@@ -296,6 +330,8 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // Connects to the address that the derived class has prepared, and starts the client thread.
+    // If it fails, everything is released again. client_ctx_.socket must be created before.
     bool ConnectToServer() {
         if(!TryConnect()) {
             CloseClient();
@@ -307,6 +343,7 @@ protected :
 
 private :
     //-------------------------------------------------------------------------
+    // returns false if it failed : the caller releases everything.
     bool TryConnect() {
         if( client_ctx_.socket < 0 ) {
             err_msg_ = "error : server socket is invalid" ;
@@ -379,6 +416,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // The timeout for poll. 0 if the deadline is over
     static int GetRemainedMs(const std::chrono::steady_clock::time_point& deadline) {
         long long remained_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             deadline - std::chrono::steady_clock::now()).count();
@@ -441,6 +479,8 @@ private :
 
     //-------------------------------------------------------------------------
     // send or recv has just failed : errno is its result.
+    // Waits until the socket is readable or writable (events).
+    // returns false if the time is over or the connection is broken, otherwise try again
     bool WaitForHandshake(short events, const std::chrono::steady_clock::time_point& deadline,
                           const char* what) {
         if (errno == EINTR) {
@@ -460,6 +500,7 @@ private :
         }
         return true;
     }
+    /// @endcond
 };
 } //namespace
 #endif

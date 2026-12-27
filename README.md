@@ -14,6 +14,9 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
 - Using epoll (linux), kqueue (macOS) and winsock (windows).
 - No additional dependencies required (except for TLS).
 
+The functions are described in the headers, and [docs/internals.md](docs/internals.md)
+explains how asock works inside. `doxygen docs/Doxyfile` creates HTML pages in `out/docs/html`.
+
 ## Install and use asock in your project
 
 - ### Option 1: Including the source code directly in your project  
@@ -81,7 +84,7 @@ It is the same on all platforms.
 
 `ASockTlsServer` and `ASockTlsClient` work like the TCP classes, but encrypt everything,
 and the client verifies that it is connected to the right server. They need
-[OpenSSL](https://www.openssl.org) 3.0 or later.
+[OpenSSL](https://www.openssl.org) 3.0 or later, see [Building with TLS](#building-with-tls).
 
 ```cpp
 #include "asock/asock_tls_server.hpp"
@@ -110,6 +113,7 @@ if (!client.InitTlsClient("10.0.0.5", 9990, tls)) {
 ```
 
 Sending, the callbacks and all other functions are the same as for TCP.
+Complete programs: [server_tls_inh.cpp](sample/server_tls_inh.cpp), [client_tls_inh.cpp](sample/client_tls_inh.cpp).
 
 - `InitTlsClient()` returns `true` after the certificate was verified. There is no fallback
   to unencrypted data.
@@ -124,7 +128,21 @@ Sending, the callbacks and all other functions are the same as for TCP.
 
 ### Building with TLS
 
-With an installed asock (option 3, 4):
+**1. Install OpenSSL 3.0 or later** (headers and libraries)
+
+| OS | Command | CMake option |
+|---|---|---|
+| Ubuntu 22.04+, Debian 12+ | `sudo apt install libssl-dev` | |
+| Fedora, RHEL 9+ | `sudo dnf install openssl-devel` | |
+| macOS | `brew install openssl` | `-DOPENSSL_ROOT_DIR="$(brew --prefix openssl)"` |
+| Windows | `vcpkg install openssl:x64-windows` | `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake` |
+
+If CMake prints `Could NOT find OpenSSL`, check the option in the last column.
+Older systems such as Ubuntu 20.04 only have OpenSSL 1.1.1, which is not supported.
+
+**2. Link `asock::tls`**, it also links OpenSSL
+
+With an installed asock (option 4):
 
 ```
 find_package(asock CONFIG REQUIRED COMPONENTS tls)
@@ -137,6 +155,8 @@ With FetchContent (option 2):
 set(JEREMYKO_ASOCK_TLS ON CACHE BOOL "" FORCE) # before fetchcontent_makeavailable
 target_link_libraries(yours PRIVATE asock::tls)
 ```
+
+If you copied the headers (option 1), link OpenSSL yourself: `-lssl -lcrypto`
 
 ### Certificates
 

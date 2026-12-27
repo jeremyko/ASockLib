@@ -1,0 +1,39 @@
+# Fails if a public function has no comment, or if a comment is wrong.
+name: Docs
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            options: ""
+          - name: windows
+            options: |
+              EXCLUDE_PATTERNS = */asock_nix_* */asock_buffer.hpp
+              PREDEFINED = WIN32=1 _WIN32=1
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install doxygen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends doxygen
+      - name: Check the comments
+        env:
+          OPTIONS: ${{ matrix.options }}
+        run: |
+          mkdir -p out/docs
+          { cat docs/Doxyfile; echo "$OPTIONS"; } | doxygen - 2>&1 | tee warnings.log
+          test ! -s warnings.log

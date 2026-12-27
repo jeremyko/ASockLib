@@ -45,16 +45,20 @@ SOFTWARE.
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
 
+/// @cond INTERNAL
 // macOS has no MSG_NOSIGNAL : SO_NOSIGPIPE is set on the socket instead.
 #ifdef MSG_NOSIGNAL
 const int SEND_FLAGS = MSG_NOSIGNAL;
 #else
 const int SEND_FLAGS = 0;
 #endif
-// The biggest value that SetMaxPacketLen() accepts. It fits into the 4 byte header.
+/// @endcond
+/// The biggest value that SetMaxPacketLen() accepts. It fits into the 4 byte header.
 const size_t MAX_PROTOCOL_DATA_LEN  = 999999999;
-// Packets larger than this are refused, see SetMaxPacketLen().
+/// Packets larger than this are refused, see SetMaxPacketLen().
 const size_t DEFAULT_MAX_PACKET_LEN = 64 * 1024 * 1024;
+/// @cond INTERNAL
+// OnCalculateDataLen() returns this if the connection must be closed.
 const size_t INVALID_PACKET_LEN     = static_cast<size_t>(-1);
 
 // The last error message is written by several threads.
@@ -77,12 +81,17 @@ inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
     return os << static_cast<std::string>(msg);
 }
 
+/// @endcond
+/// The functions that all servers and clients have.
 class ASockNixBase {
 public :
+    /// @cond INTERNAL
     virtual ~ASockNixBase() {};
 
+    // Sets sock_usage_. The public classes override it.
     virtual void SetUsage()=0;
     //-------------------------------------------------------------------------
+    // No function of the socket waits from now on.
     bool SetSocketNonBlocking(int sock_fd) {
         int oldflags  ;
         if ((oldflags = fcntl( sock_fd,F_GETFL, 0)) < 0 ) {
@@ -96,11 +105,20 @@ public :
         }
         return true;
     }
+    /// @endcond
 
     //-------------------------------------------------------------------------
-    // Use this within the callbacks of the same connection. A server uses a Context
-    // again for a new client after the connection is closed. To send later or from
-    // another thread, keep ctx_ptr->connection_id and use SendDataById() of the server.
+    /// Sends one packet to the peer whose callback is running.
+    /// Use this within the callbacks of the same connection. A server uses a Context
+    /// again for a new client after the connection is closed. To send later or from
+    /// another thread, keep ctx_ptr->connection_id and use SendDataById() of the server.
+    /// Does not wait : what the system can not take now is sent later, in the same order.
+    /// @param ctx_ptr   the Context that the callback was given
+    /// @param data_ptr  your data, it is copied if necessary
+    /// @param len       length of your data, without the header
+    /// @return false if the connection is closed, if the packet is larger than
+    ///         SetMaxPacketLen(), or if too much data is waiting (see SetMaxPendingSendSize()).
+    ///         true does not mean that the peer received it.
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if(sock_usage_ == SOCK_USAGE_TCP_SERVER || sock_usage_ == SOCK_USAGE_IPC_SERVER) {
             send_data_checker_.Check(ctx_ptr);
@@ -110,6 +128,8 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// @cond INTERNAL
+    // Sets max_data_len_, before the server is run / the client is connected.
     bool SetBufferCapacity(size_t max_data_len) {
         if(max_data_len<=0) {
             err_msg_ = " length is invalid";
@@ -119,11 +139,14 @@ public :
         max_data_len_ = max_data_len < HEADER_SIZE ? HEADER_SIZE : max_data_len;
         return true;
     }
+    /// @endcond
 
     //-------------------------------------------------------------------------
-    // Upper limit of the user data length of one packet, for send and receive.
-    // A peer announcing a larger packet is disconnected.
-    // Call this before running the server / connecting the client.
+    /// Upper limit of the user data length of one packet, for send and receive.
+    /// A peer announcing a larger packet is disconnected.
+    /// Call this before running the server / connecting the client.
+    /// @param max_packet_len  1 ~ MAX_PROTOCOL_DATA_LEN. Default : DEFAULT_MAX_PACKET_LEN
+    /// @return false if max_packet_len is invalid
     bool SetMaxPacketLen(size_t max_packet_len) {
         if(max_packet_len == 0 || max_packet_len > MAX_PROTOCOL_DATA_LEN) {
             err_msg_ = "max packet length is invalid";
@@ -134,48 +157,59 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // Upper limit of the memory for data that waits to be sent, for each connection.
-    // Data waits if the peer receives more slowly than you send.
-    // If a packet does not fit, SendData(), SendDataById() and SendToServer() return
-    // false and nothing of this packet is sent. The connection stays open : try again
-    // later, drop the packet or close the connection.
-    // If nothing is waiting, a packet is always accepted, even if it is larger.
-    // 0 : no limit. The memory grows as long as the peer does not receive.
-    // Call this before running the server / connecting the client.
+    /// Upper limit of the memory for data that waits to be sent, for each connection.
+    /// Data waits if the peer receives more slowly than you send.
+    /// If a packet does not fit, SendData(), SendDataById() and SendToServer() return
+    /// false and nothing of this packet is sent. The connection stays open : try again
+    /// later, drop the packet or close the connection.
+    /// If nothing is waiting, a packet is always accepted, even if it is larger.
+    /// Call this before running the server / connecting the client.
+    /// @param max_pending_send_size  bytes. Default : DEFAULT_MAX_PENDING_SEND_SIZE.
+    ///        0 : no limit. The memory grows as long as the peer does not receive.
     void SetMaxPendingSendSize(size_t max_pending_send_size) {
         max_pending_send_size_ = max_pending_send_size;
     }
 
     //-------------------------------------------------------------------------
-    // Collects the packets sent within the receive callback, and sends them at once.
-    // TCP, IPC only. Off by default.
-    // Turn it on only if all of these are true :
-    //  - you answer within the receive callback, on the same connection
-    //  - the peer sends many small packets without waiting for each answer
-    //    (so one recv can return several packets at once),
-    //    or you send several small packets within one callback
-    //  - the callback is short, and does not wait for anything (especially the peer)
-    // The collected packets are sent as soon as your callback has returned for every
-    // packet that arrived together (in one recv). ASock does not wait for more packets
-    // to arrive, and it does not wait until 64KB are collected.
-    // They are sent before that if the next packet would make the collected data larger
-    // than 64KB (MAX_SEND_BATCH_LEN, including the headers).
-    // A packet larger than 64KB is not collected, it is sent immediately.
-    // Packets sent by other threads or outside of the callback are sent immediately.
-    // The order of the packets does not change.
-    // SendData() returns true for a collected packet. If sending fails later, the
-    // connection is closed and the disconnected callback is invoked.
-    // Call this before running the server / connecting the client.
+    /// Collects the packets sent within the receive callback, and sends them at once.
+    /// TCP, TLS, IPC only. Off by default.
+    /// Turn it on only if all of these are true :
+    ///  - you answer within the receive callback, on the same connection
+    ///  - the peer sends many small packets without waiting for each answer
+    ///    (so one recv can return several packets at once),
+    ///    or you send several small packets within one callback
+    ///  - the callback is short, and does not wait for anything (especially the peer)
+    ///
+    /// The collected packets are sent as soon as your callback has returned for every
+    /// packet that arrived together (in one recv). ASock does not wait for more packets
+    /// to arrive, and it does not wait until 64KB are collected.
+    /// They are sent before that if the next packet would make the collected data larger
+    /// than 64KB (MAX_SEND_BATCH_LEN, including the headers).
+    /// A packet larger than 64KB is not collected, it is sent immediately.
+    /// Packets sent by other threads or outside of the callback are sent immediately.
+    /// The order of the packets does not change.
+    /// SendData() returns true for a collected packet. If sending fails later, the
+    /// connection is closed and the disconnected callback is invoked.
+    /// Call this before running the server / connecting the client.
+    /// @param is_use  true : on
     void SetSendBatching(bool is_use) {
         is_send_batching_ = is_use;
     }
 
     //-----------------------------------------------------
+    /// The reason of the last error of this object.
+    /// Another thread may have replaced it since your call failed.
+    /// @return empty if there was no error
     std::string GetLastErrMsg(){
         return err_msg_;
     }
 
     //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for received packets.
+    /// It is invoked instead of OnRecvedCompleteData(), see there for the details.
+    /// Call this before running the server / connecting the client.
+    /// @param cb  (context, data, length of the data). Its return value is ignored.
+    /// @return false if cb is null
     bool SetCbOnRecvedCompletePacket(std::function<bool(Context*,const char* const,size_t)> cb ) {
         //for composition usage
         if(cb != nullptr) {
@@ -188,10 +222,13 @@ public :
     }
 
 private:
+    /// @cond INTERNAL
     //size_t            max_event_  {0};
+    // Contexts of closed connections. They are used again for new clients (server only).
     std::queue<Context*> queue_ctx_cache_;
-    std::mutex           ctx_cache_lock_ ;
-    SendDataChecker      send_data_checker_;
+    std::mutex           ctx_cache_lock_ ; // for queue_ctx_cache_
+    SendDataChecker      send_data_checker_; // server only
+    // nullptr : OnRecvedCompleteData() is invoked instead.
     std::function<bool(Context*,const char* const,size_t)> cb_on_recved_complete_packet_{nullptr};
 
     //-------------------------------------------------------------------------
@@ -219,6 +256,8 @@ private:
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held. Sends now, or later if the socket buffer is full.
+    // data_buffer : with the header. It is copied if it must wait.
+    // returns false if it failed, err_msg_ is set.
     bool SendBuffer(Context* ctx_ptr, const char* data_buffer, size_t total_len) {
         //if sent is pending, just push to queue. 
         if(ctx_ptr->is_sent_pending){  
@@ -307,6 +346,8 @@ private:
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held
+    // Sends data that can not be refused any more (collected packets, encrypted data) : if it
+    // fails, the connection is closed, and this returns false.
     bool SendBatch(Context* ctx_ptr, const char* data, size_t len) {
         if(ctx_ptr->socket < 0) {
             return false;
@@ -322,6 +363,7 @@ private:
 
     //-------------------------------------------------------------------------
     // Collects the packets that are sent while this object exists.
+    // Does nothing if SetSendBatching() is off.
     class SendBatchScope {
     public :
         SendBatchScope(ASockNixBase* owner, Context* ctx_ptr)
@@ -351,6 +393,7 @@ private:
     // ctx_lock must be held
     // is_batched : true if there is nothing more to do for this packet
     // returns false if the connection is broken
+    // Adds the packet to the collected ones, if this thread is collecting (see SendBatchScope).
     bool AddToSendBatch(Context* ctx_ptr, const ST_HEADER& header,
                         const char* data_ptr, size_t len, bool* is_batched) {
         *is_batched = false;
@@ -381,6 +424,7 @@ private:
     //-------------------------------------------------------------------------
     // ctx_lock must be held
     // returns false if the connection is broken
+    // Sends the collected packets now.
     bool FlushSendBatch(Context* ctx_ptr) {
         std::vector<char>* batch = ctx_ptr->send_batch;
         if (batch == nullptr || batch->empty()) {
@@ -394,6 +438,10 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // Reads the header at the front of the receive buffer. The buffer is enlarged if the packet
+    // does not fit.
+    // returns the length of the packet with the header, MORE_TO_COME if the header is incomplete,
+    // or INVALID_PACKET_LEN if the packet is too large or there is not enough memory.
     size_t  OnCalculateDataLen(Context* ctx_ptr) {
         // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
         //  " / capacity : " << ctx_ptr->recv_buffer.GetCapacity() <<
@@ -438,26 +486,42 @@ private:
         return supposed_total_len ;
     }
 
+    /// @endcond
+    /// Inheritance usage : override this to get the received packets.
+    /// Invoked once for every complete packet, in the order the peer sent them.
+    /// Parameters : the connection, the data, and its length (without the header).
+    /// The data is valid only until this returns : copy it if you need it later.
+    /// Do not wait here : other clients of the same thread are not handled meanwhile.
+    /// @return ignored. To close the connection, use DisconnectById() (server) or
+    ///         Disconnect() (client).
     virtual bool OnRecvedCompleteData(Context* , const char* const , size_t ) {
         ELOG("OnRecvedCompleteData not implemented");
         return false;
     }
 
 protected :
+    /// @cond INTERNAL
+    // Server only : the connected clients. Needs map_lock_ of the server while it is running.
     std::unordered_map<SOCKET_T, Context*> map_sock_ctx_;
+    // TCP, UDP or IPC, server or client. TLS uses the values of TCP.
     ENUM_SOCK_USAGE sock_usage_ {asock::SOCK_USAGE_UNKNOWN};
+    // The initial size of the receive buffers, it grows if a packet is larger.
+    // UDP : it does not grow, this is the maximum size of a datagram with the header.
     size_t  max_data_len_ {0};
-    size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN};
-    size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE};
-    bool    is_send_batching_ {false};
-    LastErrMsg  err_msg_ ;
+    size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN}; // see SetMaxPacketLen()
+    size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
+    bool    is_send_batching_ {false}; // see SetSendBatching()
+    LastErrMsg  err_msg_ ; // see GetLastErrMsg()
+    // client only : for connecting, and the handshake of TLS
     int         connect_timeout_secs_ {10};
-    std::atomic<bool> is_server_running_  {false};
+    std::atomic<bool> is_server_running_  {false}; // server only
 
 #ifdef __APPLE__
+    // client only : one event is enough. The server has one kqueue for each thread, see ServerLoop.
     struct  kevent* kq_events_ptr_ {nullptr};
     int     kq_fd_ {-1};
 #elif __linux__
+    // client only : one event is enough. The server has one epoll for each thread, see ServerLoop.
     struct  epoll_event* ep_events_{nullptr};
     int     ep_fd_ {-1};
 #endif
@@ -465,14 +529,17 @@ protected :
     //-------------------------------------------------------------------------
     // Overridden by the TLS classes.
     // Prepares the certificates. No other thread is running.
+    // returns false if it failed, err_msg_ is set.
     virtual bool InitTls() {
         return true;
     }
     // tls stays nullptr without TLS. Called by several threads at once.
+    // returns false if it failed, err_msg_ is set.
     virtual bool CreateTlsSession(std::unique_ptr<TlsSession>* /*tls*/) {
         return true;
     }
     // Server only. ctx_lock is not held.
+    // Called once by the thread that handles this connection : the user is notified now.
     virtual void OnTlsHandshakeCompleted(Context* /*ctx_ptr*/) {}
 
     //-------------------------------------------------------------------------
@@ -519,6 +586,8 @@ protected :
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held. Must be checked before a packet is accepted.
+    // Would a packet of this length exceed the limit of SetMaxPendingSendSize()?
+    // Never if nothing is waiting.
     bool IsPendingSendFull(Context* ctx_ptr, size_t len) {
         const size_t pending_size = ctx_ptr->pending_send_size;
         if (max_pending_send_size_ == 0 || pending_size == 0) {
@@ -545,6 +614,8 @@ protected :
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held
+    // All packets are sent by this function. Adds the header, encrypts it for TLS, and sends it
+    // now or later. returns false if the packet is not accepted, err_msg_ is set.
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if(len > max_packet_len_ || (data_ptr == nullptr && len > 0)) {
             err_msg_ = "send error [invalid data or length : " + std::to_string(len) + "]";
@@ -600,6 +671,7 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // returns false if path is empty or too long
     static bool BuildUnixAddr(const std::string& path, SOCKADDR_UN* addr) {
         memset((void *)addr, 0x00, sizeof(*addr));
         addr->sun_family = AF_UNIX;
@@ -611,12 +683,14 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // inet_addr() returns the same value for an error and for 255.255.255.255.
     static bool IsValidIp(const std::string& ip) {
         return inet_addr(ip.c_str()) != INADDR_NONE || ip == "255.255.255.255";
     }
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held (or no other thread is using the context)
+    // Drops the data that is waiting to be sent.
     static void ClearPendingSend(Context* ctx_ptr) {
         while(!ctx_ptr->pending_send_deque.empty() ) {
             delete [] ctx_ptr->pending_send_deque.front().pending_sent_data;
@@ -628,6 +702,7 @@ protected :
 
     //-------------------------------------------------------------------------
     //udp server, client
+    // Enlarges the buffers of the socket if they are smaller than max_data_len_.
     bool SetSockoptSndRcvBufUdp(SOCKET_T socket){
         int opt_cur = 0;
         int opt_val=max_data_len_ ; 
@@ -666,6 +741,8 @@ protected :
     //-------------------------------------------------------------------------
     // returns false if this connection is broken : the caller must close it.
     // (never invoke user callbacks here, ctx_lock is held)
+    // Sends the data that is waiting, as much as the socket takes. Invoked if the socket is
+    // writable. If everything was sent, the event for writing is switched off.
     bool SendPendingData(Context* ctx_ptr) {
         std::lock_guard<std::mutex> guard(ctx_ptr->ctx_lock);
         //LOG("lock !!\n");
@@ -918,6 +995,7 @@ protected :
 
     //-------------------------------------------------------------------------
     // TLS only
+    // Receives once and handles the data. returns false if this connection must be closed
     bool RecvEncryptedData(Context* ctx_ptr) {
         char encrypted[TLS_RECV_LEN];
         const ssize_t recved_len = recv(ctx_ptr->socket, encrypted, sizeof(encrypted), 0);
@@ -937,6 +1015,8 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // TCP, IPC only. Invoked if the socket is readable. Receives once, and invokes the callback
+    // for every complete packet. returns false if this connection must be closed
     bool RecvData(Context* ctx_ptr){
         if(ctx_ptr->is_disconnect_requested) {
             return false; // DisconnectById() was called
@@ -984,6 +1064,8 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // UDP only. Invoked if the socket is readable. Receives one datagram and invokes the callback.
+    // An invalid datagram is dropped, it must not affect the others.
     bool RecvfromData(Context* ctx_ptr) {
 
         // udp 인 경우에는 미리 최대 수신가능한 크기를 알아서 버퍼를 할당해야함.
@@ -1055,6 +1137,8 @@ protected :
     } //udp
 
 #ifdef __APPLE__
+    // Adds or removes an event of the socket.
+    // events : EVFILT_READ or EVFILT_WRITE. fflags : EV_ADD, EV_DELETE...
     bool ControlKq(Context* ctx_ptr,uint32_t events,uint32_t fflags) {
         struct  kevent kq_event;
         memset(&kq_event, 0, sizeof(struct kevent));
@@ -1073,6 +1157,7 @@ protected :
         //    original event, and not result in a duplicate entry.
     }
 #elif __linux__
+    // Sets the events to wait for. op : EPOLL_CTL_ADD, EPOLL_CTL_MOD or EPOLL_CTL_DEL
     bool ControlEpoll(Context* ctx_ptr , uint32_t events, int op) {
         struct  epoll_event ev_client{};
         ev_client.data.fd    = ctx_ptr->socket;
@@ -1091,6 +1176,8 @@ protected :
 #endif
 
     //-------------------------------------------------------------------------
+    // A Context for a new client : a used one from the cache, or a new one.
+    // returns nullptr if there is not enough memory
     Context* PopClientContextFromCache() {
         Context* ctx_ptr = nullptr;
         {//lock scope
@@ -1115,6 +1202,8 @@ protected :
         return ctx_ptr ;
     }
     //-------------------------------------------------------------------------
+    // The connection is closed : resets the Context and keeps it for a new client.
+    // The caller closes the socket.
     void PushClientContextToCache(Context* ctx_ptr) {
         //reset
         {//lock scope
@@ -1138,6 +1227,8 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // The server threads must not be running. Closes the connections that still exist, and deletes
+    // all Contexts.
     void ClearClientCache() {
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         while(!queue_ctx_cache_.empty() ) {
@@ -1156,6 +1247,7 @@ protected :
         }
         map_sock_ctx_.clear(); // 소멸자에서 다시 호출된다
     }
+    /// @endcond
 };
 } //namespace
 #endif

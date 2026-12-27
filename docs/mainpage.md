@@ -1,0 +1,42 @@
+# ASock API
+
+How to install and use asock, with examples: see `README.md` of the repository.
+How it works inside: @ref internals.
+
+| Transport | Server | Client | Header |
+|---|---|---|---|
+| TCP | asock::ASockTcpServer | asock::ASockTcpClient | `asock/asock_tcp_server.hpp`, `asock/asock_tcp_client.hpp` |
+| TLS (needs OpenSSL) | asock::ASockTlsServer | asock::ASockTlsClient | `asock/asock_tls_server.hpp`, `asock/asock_tls_client.hpp` |
+| UDP | asock::ASockUdpServer | asock::ASockUdpClient | `asock/asock_udp_server.hpp`, `asock/asock_udp_client.hpp` |
+| IPC (unix domain socket) | asock::ASockIpcServer | asock::ASockIpcClient | `asock/asock_ipc_server.hpp`, `asock/asock_ipc_client.hpp` |
+
+## Callbacks
+
+Derive from a class and override the function, or keep the object as a member and set the
+callback. If both are there, only the callback that was set is invoked.
+
+| Override | Or set with | Invoked |
+|---|---|---|
+| `OnRecvedCompleteData()` | `SetCbOnRecvedCompletePacket()` | for every packet |
+| `OnClientConnected()` | `SetCbOnClientConnected()` | server: new client |
+| `OnClientDisconnected()` | `SetCbOnClientDisconnected()` | server: a connection was closed |
+| `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
+
+They are invoked by the threads of asock, for different clients at the same time. See
+asock::ASockServerBase::SetServerThreadCount().
+
+## Which function sends?
+
+| Where | Function |
+|---|---|
+| server, within a callback of this client | `SendData()` |
+| server, later or in another thread | `SendDataById()` |
+| client | `SendToServer()` |
+
+## Errors
+
+Functions return `false` and `GetLastErrMsg()` tells the reason. asock does not throw its own
+exceptions, and it does not catch the ones of your callbacks.
+
+@namespace asock
+Everything of the library is in this namespace.

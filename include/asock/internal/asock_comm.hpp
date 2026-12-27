@@ -83,11 +83,17 @@ SOFTWARE.
 #include "asock_buffer.hpp"
 
 namespace asock {
+/// @cond INTERNAL
 typedef struct  sockaddr_in SOCKADDR_IN ;
 typedef struct  sockaddr    SOCKADDR ;
+/// @endcond
+/// See the max_event argument of the servers.
 const size_t  DEFAULT_MAX_EVENT =100;
+/// @cond INTERNAL
+// OnCalculateDataLen() returns this if the header has not arrived completely yet.
 const size_t  MORE_TO_COME        =0;
 
+// What kind of server or client an object is. SetUsage() of the public classes sets it.
 typedef enum _ENUM_SOCK_USAGE_ {
     SOCK_USAGE_UNKNOWN = 0 ,
     SOCK_USAGE_TCP_SERVER ,
@@ -128,9 +134,11 @@ inline size_t ParseHeader(const char* header) {
             static_cast<uint32_t>(bytes[3]);
 }
 
+/// @endcond
+/// The default of the max_data_len arguments : 1400 bytes of your data and the header.
 const size_t  DEFAULT_BUFFER_SIZE = HEADER_SIZE + 1400 ;
 
-// See SetServerThreadCount().
+/// The number of cpu cores that this process may use, see SetServerThreadCount().
 inline size_t GetCpuCoreCount() {
 #if defined __linux__ && defined CPU_COUNT
     // Only the cores that this process may use (taskset, docker --cpuset-cpus)
@@ -143,14 +151,19 @@ inline size_t GetCpuCoreCount() {
     return core_cnt > 0 ? core_cnt : 1; // 0 : unknown
 }
 
+/// @cond INTERNAL
+// Data that the socket could not take, it is sent later. Used on linux and macOS, and by the
+// client on windows. The windows server uses PER_IO_DATA instead.
 typedef struct _PENDING_SENT_ {
-    char*       pending_sent_data ; 
-    size_t      pending_sent_len  ;
+    char*       pending_sent_data ; // new[]. With the header, for TLS encrypted
+    size_t      pending_sent_len  ; // what is still to be sent
     SOCKADDR_IN udp_remote_addr   ; //for udp pending sent 
 } PENDING_SENT ;
 
-// See SetSendBatching(). Collected packets are sent when they exceed this size.
+/// @endcond
+/// See SetSendBatching(). Collected packets are sent when they exceed this size.
 const size_t MAX_SEND_BATCH_LEN = 64 * 1024;
+/// @cond INTERNAL
 
 // A thread handles the received data of one connection at a time,
 // so one buffer per thread is enough.
@@ -161,10 +174,10 @@ inline std::vector<char>& GetSendBatchBuffer() {
 
 //-----------------------------------------------------------------------------
 enum class EnumTlsResult {
-    TLS_OK,
+    TLS_OK,        // done. Decrypt() : there may be more
     TLS_NEED_MORE, // more data of the peer is necessary
     TLS_CLOSED,    // the peer closed the connection properly
-    TLS_FAILED
+    TLS_FAILED     // the connection is not usable any more, see GetErrMsg()
 };
 
 // Encrypts and decrypts the data of one connection.
@@ -177,14 +190,19 @@ public :
     // TLS_OK : the handshake is completed (and the certificate of the server is valid).
     virtual EnumTlsResult Handshake() = 0;
     // Hands over data that was received from the socket.
+    // It is only stored : call Handshake() or Decrypt() afterwards.
+    // Returns false if it failed, see GetErrMsg().
     virtual bool PutEncrypted(const char* data, size_t len) = 0;
     // Call this until it does not return TLS_OK : nobody reports the rest.
+    // decrypted_len : the number of bytes written to buffer, 0 if the result is not TLS_OK.
     virtual EnumTlsResult Decrypt(char* buffer, size_t buffer_len, size_t* decrypted_len) = 0;
+    // Returns false if it failed : the connection is not usable any more.
     virtual bool Encrypt(const char* data, size_t len) = 0;
     // Appends the data that must be sent to the peer, in this order.
     virtual bool TakeEncrypted(std::vector<char>* encrypted) = 0;
     // Tells the peer that no more data follows.
     virtual void Close() = 0;
+    // The reason of the last failure.
     virtual std::string GetErrMsg() const = 0;
 };
 
@@ -196,24 +214,38 @@ const size_t TLS_RECV_LEN = 16 * 1024;
 typedef struct  sockaddr_un SOCKADDR_UN ;
 typedef         socklen_t   SOCKLEN_T ;
 typedef int SOCKET_T;
+/// @endcond
+/// One connection, given to the callbacks of a server or client.
+/// Only the members described here are for you, the rest is used by asock. Do not change them.
+/// Do not store the pointer : after the connection is closed, it is used for a new client.
+/// Store connection_id instead.
 typedef struct _Context_ {
+    /// The socket of this connection. Do not close it.
     SOCKET_T        socket  {-1};
+    /// @cond INTERNAL
 #ifdef __linux__
     int             ep_fd   {-1}; // server only : epoll of the thread that handles this
 #else
     int             kq_fd   {-1}; // server only : kqueue of the thread that handles this
 #endif
+    // The receive buffer. The same function exists on windows.
     CumBuffer* GetBuffer() {
         return & recv_buffer;
     }
+    // Only the thread that handles this connection uses it : no lock is necessary.
     CumBuffer       recv_buffer;
+    // Protects the socket, tls and everything that is necessary for sending.
+    // It is never held while a callback is running : callbacks may send.
     std::mutex      ctx_lock ; 
-    bool            is_packet_len_calculated {false};
-    size_t          complete_packet_len {0} ;
-    std::deque<PENDING_SENT> pending_send_deque ; 
-    bool            is_sent_pending {false}; 
+    bool            is_packet_len_calculated {false}; // complete_packet_len is valid
+    size_t          complete_packet_len {0} ; // of the packet being received, with the header
+    std::deque<PENDING_SENT> pending_send_deque ; // oldest first
+    bool            is_sent_pending {false}; // new data must wait too : keep the order
     std::atomic<bool> is_connected {false}; // read by user threads
+    /// @endcond
+    /// UDP server only : the address of the peer that sent this packet.
     SOCKADDR_IN     udp_remote_addr {}; //for udp
+    /// @cond INTERNAL
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
     std::thread::id    send_batch_thread_id;
@@ -221,14 +253,18 @@ typedef struct _Context_ {
     std::atomic<size_t> pending_send_size {0};
     // See DisconnectById(). The server thread closes the connection as soon as it can.
     std::atomic<bool> is_disconnect_requested {false};
-    // Set for each client connection of a TCP, IPC server. It is never used again, not
-    // even by another server of this process. 0 : no connection. See SendDataById().
+    /// @endcond
+    /// Set for each client connection of a TCP, IPC server. It is never used again, not
+    /// even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t        connection_id {0};
+    /// @cond INTERNAL
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
     // Server only : the user does not know this connection until the handshake is completed.
     bool is_tls_handshaking {false};
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
+    /// @endcond
 } Context ;
+/// @cond INTERNAL
 #endif //__APPLE__ , __linux__
 
 //-----------------------------------------------------------------------------
@@ -236,41 +272,61 @@ typedef struct _Context_ {
 typedef int SOCKLEN_T ;
 typedef     SOCKET SOCKET_T;
 
+// What an overlapped operation does.
 enum class EnumIOType {
-    IO_ACCEPT,
+    IO_ACCEPT, // not used
     IO_SEND,
     IO_RECV,
-    IO_QUIT,
-    IO_UNKNOWN
+    IO_QUIT, // not used
+    IO_UNKNOWN // no operation is running
 };
 
+// One overlapped operation of a server. It must stay in memory until the operation completes.
+// Every Context has one for receiving, every overlapped send uses one of its own.
+// The client only uses the members for receiving, without overlapped operations.
 typedef struct _PER_IO_DATA_ {
-    OVERLAPPED  overlapped ;
-    WSABUF      wsabuf;
+    OVERLAPPED  overlapped ; // must be the first member, see WorkerThreadRoutine()
+    WSABUF      wsabuf; // what the system reads or writes
     EnumIOType  io_type;
     char*       send_buffer {NULL}; // allocated address. wsabuf.buf moves if partially sent
-    CumBuffer   cum_buffer;
-    size_t      total_send_len {0} ;
-    size_t      complete_recv_len {0} ;
+    CumBuffer   cum_buffer; // recv : the receive buffer. send : not used
+    size_t      total_send_len {0} ; // send : the length of the data to send
+    size_t      complete_recv_len {0} ; // recv : of the packet being received, with the header
+    // send : how much of total_send_len was already sent
     size_t      sent_len {0} ; //XXX
-    bool        is_packet_len_calculated {false};
+    bool        is_packet_len_calculated {false}; // recv : complete_recv_len is valid
 } PER_IO_DATA; //XXX 1200 bytes.... 
 
+/// @endcond
+/// One connection, given to the callbacks of a server or client.
+/// Only the members described here are for you, the rest is used by asock. Do not change them.
+/// Do not store the pointer : after the connection is closed, it is used for a new client.
+/// Store connection_id instead.
 typedef struct _Context_ {
+    /// The socket of this connection. Do not close it.
     SOCKET_T  socket{INVALID_SOCKET};
-    SOCKET_T  sock_id_copy{INVALID_SOCKET};
-    PER_IO_DATA* per_recv_io_ctx { NULL }; 
+    /// @cond INTERNAL
+    SOCKET_T  sock_id_copy{INVALID_SOCKET}; // for log messages : socket is reset when it is closed
+    PER_IO_DATA* per_recv_io_ctx { NULL }; // for receiving, with the receive buffer
+    // Protects the socket, tls and everything that is necessary for sending.
+    // It is never held while a callback is running : callbacks may send.
     std::mutex   ctx_lock ; 
+    // Server only : outstanding operations. The Context must not be used for another client
+    // until both are 0, see ReleaseCtx().
     std::atomic<int>  recv_ref_cnt{ 0 }; 
     std::atomic<int>  send_ref_cnt{ 0 }; 
+    // The receive buffer. Only the thread that handles the received data uses it.
     CumBuffer* GetBuffer() {
         return & (per_recv_io_ctx->cum_buffer);
     }
     std::atomic<bool> is_connected {false}; // read by user threads
+    /// @endcond
+    /// UDP server only : the address of the peer that sent this packet.
     SOCKADDR_IN  udp_remote_addr {}; //for udp
+    /// @cond INTERNAL
     SOCKLEN_T    udp_remote_addr_len {sizeof(SOCKADDR_IN)}; //must be valid until WSARecvFrom completes
-    std::deque<PENDING_SENT> pending_send_deque ; //client¸¸ »ç¿ë
-    bool         is_sent_pending {false}; 
+    std::deque<PENDING_SENT> pending_send_deque ; // client only : oldest first
+    bool         is_sent_pending {false}; // client only : new data must wait too, keep the order
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
     std::thread::id    send_batch_thread_id;
@@ -278,21 +334,27 @@ typedef struct _Context_ {
     std::atomic<size_t> pending_send_size {0};
     // See DisconnectById(). The server thread closes the connection as soon as it can.
     std::atomic<bool> is_disconnect_requested {false};
-    // Set for each client connection of a TCP, IPC server. It is never used again, not
-    // even by another server of this process. 0 : no connection. See SendDataById().
+    /// @endcond
+    /// Set for each client connection of a TCP, IPC server. It is never used again, not
+    /// even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t     connection_id {0};
+    /// @cond INTERNAL
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
     // Server only : the user does not know this connection until the handshake is completed.
     bool is_tls_handshaking {false};
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     std::vector<char> tls_recv_buffer; //must be valid until WSARecv completes
+    /// @endcond
 } Context ;
+/// @cond INTERNAL
 
 #endif //WIN32
+/// @endcond
 
 //-----------------------------------------------------------------------------
-// See SetMaxPendingSendSize().
+/// The default of SetMaxPendingSendSize().
 const size_t DEFAULT_MAX_PENDING_SEND_SIZE = 64 * 1024 * 1024;
+/// @cond INTERNAL
 // Every waiting packet needs this much memory in addition to its data (about).
 // Without counting it, many tiny packets would use far more memory than the limit.
 #ifdef WIN32
@@ -327,6 +389,8 @@ inline void PrintErrMsg(const std::string& msg) {
 // The connection whose callback is running in this thread.
 class CallbackScope {
 public :
+    // A callback may be invoked within another one, for example by another asock object :
+    // the former connection is restored at the end.
     explicit CallbackScope(const Context* ctx_ptr) : former_(Current()) {
         Current() = ctx_ptr;
     }
@@ -335,6 +399,7 @@ public :
     }
     CallbackScope(const CallbackScope&) = delete;
     CallbackScope& operator=(const CallbackScope&) = delete;
+    // nullptr : no callback is running in this thread.
     static const Context*& Current() {
         static thread_local const Context* current = nullptr;
         return current;
@@ -346,6 +411,7 @@ private :
 // Once per server object, otherwise every packet would print it.
 class SendDataChecker {
 public :
+    // Prints the warning if ctx_ptr is not the connection whose callback is running.
     void Check(const Context* ctx_ptr) {
         if (CallbackScope::Current() != ctx_ptr && !is_warned_.exchange(true)) {
             PrintErrMsg("asock warning : SendData() was called outside of the callbacks "
@@ -358,6 +424,7 @@ private :
     std::atomic<bool> is_warned_{false};
 };
 #else
+// The check is off : these do nothing.
 class CallbackScope {
 public :
     explicit CallbackScope(const Context*) {}
@@ -375,6 +442,7 @@ public :
 class ConnectionTable {
 public :
     // The Context must be ready for sending.
+    // Gives the connection a new id. It can be found from now on.
     void Add(Context* ctx_ptr) {
         static std::atomic<uint64_t> last_id{0}; // shared by all servers
         std::lock_guard<std::mutex> lock(table_lock_);
@@ -402,6 +470,7 @@ public :
         return found->second;
     }
 private :
+    // Lock order : table_lock_ first, then ctx_lock.
     std::mutex table_lock_;
     std::unordered_map<uint64_t, Context*> table_;
 };
@@ -412,6 +481,7 @@ private :
 class TlsHandshakeTable {
 public :
     // Never call these while holding a ctx_lock (deadlock).
+    // The time limit starts now.
     void Add(Context* ctx_ptr, int timeout_secs) {
         std::lock_guard<std::mutex> lock(table_lock_);
         ctx_ptr->tls_deadline =
@@ -425,6 +495,7 @@ public :
         table_.erase(std::make_pair(ctx_ptr->tls_deadline, ctx_ptr));
         count_ = table_.size();
     }
+    // The server has stopped.
     void Clear() {
         std::lock_guard<std::mutex> lock(table_lock_);
         table_.clear();
@@ -445,12 +516,14 @@ public :
         count_ = table_.size();
     }
 private :
+    // Lock order : table_lock_ first, then ctx_lock.
     std::mutex table_lock_;
-    std::atomic<size_t> count_ {0};
+    std::atomic<size_t> count_ {0}; // avoids the lock if the table is empty
     std::set<std::pair<std::chrono::steady_clock::time_point, Context*>> table_; // oldest first
 };
 
 //-----------------------------------------------------------------------------
+// (file:function:line) of the log message
 #define LOG_WHERE "("<<__FILE__<<":"<<__func__<<":"<<__LINE__<<") "
 
 #if defined __APPLE__ || defined __linux__ 
@@ -461,6 +534,7 @@ private :
 #endif //__APPLE__ , __linux__
 
 //-----------------------------------------------------------------------------
+// Messages for debugging asock. They are printed only if DEBUG_PRINT is defined.
 #ifdef DEBUG_PRINT
 #if defined __APPLE__ || defined __linux__ 
 #define DBG_LOG(x) std::cout<<LOG_WHERE << COLOR_BLUE<< x << COLOR_RESET << "\n"
@@ -488,6 +562,7 @@ private :
 #endif //DEBUG_PRINT
 
 //-----------------------------------------------------------------------------
+// These are always printed. LOG : stdout, ELOG : stderr (see PrintErrMsg()).
 #define LOG(x)  std::cout<<LOG_WHERE << x << "\n"
 
 #if defined __APPLE__ || defined __linux__ 
@@ -502,6 +577,7 @@ private :
     asock::PrintErrMsg(elog_stream.str()); } while(0)
 #endif //__APPLE__ , __linux__
 
+/// @endcond
 } //namespace asock
 #endif
 

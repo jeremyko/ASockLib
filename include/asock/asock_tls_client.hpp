@@ -6,17 +6,25 @@
 
 namespace asock {
 ////////////////////////////////////////////////////////////////////////////////
-// A TCP client that encrypts everything. Needs OpenSSL 3.0 or later.
+/// A TCP client that encrypts everything. Needs OpenSSL 3.0 or later.
 class ASockTlsClient: public ASockTcpClient {
 public :
-    // In case of inheritance usage, call Disconnect() before your object is destroyed.
+    /// Disconnects from the server.
+    /// In case of inheritance usage, call Disconnect() before your object is destroyed : your
+    /// overrides are already gone when this is executed.
     virtual ~ASockTlsClient() {
         Disconnect(); // the thread uses the members of this class
     }
     //-------------------------------------------------------------------------
-    // See InitTcpClient() of ASockTcpClient for max_data_len.
-    // Returns true after the TLS handshake is completed and the certificate of the server
-    // was verified. connect_timeout_secs includes the handshake.
+    /// Connects like ASockTcpClient::InitTcpClient(), then performs the TLS handshake.
+    /// Returns true after the TLS handshake is completed and the certificate of the server
+    /// was verified. There is no fallback to unencrypted data.
+    /// @param server_ip             IPv4 address, host names are not resolved
+    /// @param server_port           port of the server
+    /// @param options               how the server is verified
+    /// @param connect_timeout_secs  give up after this time, includes the handshake
+    /// @param max_data_len          initial size of the receive buffer, including the 4 byte header
+    /// @return true if connected, also if it already was. Otherwise see GetLastErrMsg().
     bool InitTlsClient(const char* server_ip, unsigned short server_port,
                        const TlsClientOptions& options,
                        int connect_timeout_secs=10,
@@ -29,6 +37,7 @@ public :
     }
 
 private :
+    /// @cond INTERNAL
     using ASockTcpClient::InitTcpClient; // use InitTlsClient()
 
     TlsClientOptions tls_options_;
@@ -52,6 +61,7 @@ private :
         }
         return true;
     }
+    /// @endcond
 };
 } //namespace
 #endif

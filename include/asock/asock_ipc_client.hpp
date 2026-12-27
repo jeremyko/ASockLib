@@ -8,13 +8,21 @@
 #endif
 
 namespace asock {
+/// Client of a server on the same computer (unix domain socket).
 class ASockIpcClient: public ASockClientBase {
 public :
 #if defined __APPLE__ || defined __linux__
-    // - If you know the maximum data size you will be sending and receiving in advance, 
-    //   it is better to allocate a buffer large enough to match that.
-    // - If you do not know the size in advance or if it exceeds the buffer, 
-    //   dynamic memory allocation occurs internally. 
+    /// Connects to the server, waits until it is connected.
+    /// Set the callbacks and the options before.
+    ///  - If you know the maximum data size you will be sending and receiving in advance,
+    ///    it is better to allocate a buffer large enough to match that.
+    ///  - If you do not know the size in advance or if it exceeds the buffer,
+    ///    dynamic memory allocation occurs internally.
+    ///
+    /// @param sock_path             path of the socket file of the server
+    /// @param connect_timeout_secs  give up after this time
+    /// @param max_data_len          initial size of the receive buffer, including the 4 byte header
+    /// @return true if connected, also if it already was. Otherwise see GetLastErrMsg().
     bool InitIpcClient(const char* sock_path,
                        int connect_timeout_secs=10,
                        size_t max_data_len=asock::DEFAULT_BUFFER_SIZE) {
@@ -38,10 +46,23 @@ public :
         return ConnectToServer();
     }
 
+    /// @cond INTERNAL
     void SetUsage() override {
         sock_usage_ = SOCK_USAGE_IPC_CLIENT;
     }
+    /// @endcond
 #elif WIN32
+    /// Connects to the server, waits until it is connected.
+    /// Set the callbacks and the options before.
+    ///  - If you know the maximum data size you will be sending and receiving in advance,
+    ///    it is better to allocate a buffer large enough to match that.
+    ///  - If you do not know the size in advance or if it exceeds the buffer,
+    ///    dynamic memory allocation occurs internally.
+    ///
+    /// @param sock_path             path of the socket file of the server
+    /// @param connect_timeout_secs  give up after this time
+    /// @param max_data_len          initial size of the receive buffer, including the 4 byte header
+    /// @return true if connected, also if it already was. Otherwise see GetLastErrMsg().
     bool InitIpcClient(const char* sock_path,
                        int connect_timeout_secs=10,
                        size_t max_data_len=asock::DEFAULT_BUFFER_SIZE) {
@@ -80,9 +101,11 @@ public :
         return ConnectToServer();
     }
 
+    /// @cond INTERNAL
     void SetUsage() override {
         sock_usage_ = SOCK_USAGE_IPC_CLIENT;
     }
+    /// @endcond
 #endif
 };
 } //namespace

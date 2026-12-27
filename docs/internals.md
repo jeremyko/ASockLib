@@ -1,0 +1,98 @@
+# Internals {#internals}
+
+For those who change asock itself. Users of the library do not need this.
+
+## Files
+
+| File in `include/asock` | Content |
+|---|---|
+| `asock_*_server.hpp`, `asock_*_client.hpp` | the public classes: check the arguments, choose the transport |
+| `internal/asock_comm.hpp` | `Context`, packet header, `ConnectionTable`, `TlsHandshakeTable`, `TlsSession`, log macros |
+| `internal/asock_buffer.hpp` | `CumBuffer`, the circular receive buffer |
+| `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
+| `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
+| `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
+
+`ASockServerBase` and `ASockClientBase` exist twice, for nix and for windows, with the same
+public functions. Change both, and keep their comments equal. The `asock_win_*` files must
+have CRLF line endings.
+
+## Threads
+
+| | Threads |
+|---|---|
+| Server, Linux and macOS | `SetServerThreadCount()` threads, each with its own epoll/kqueue (`ServerLoop`). Every thread accepts, and the clients are distributed evenly. A client stays with one thread. |
+| Server, Windows | one accept thread and the worker threads of one completion port. Only one receive per connection is outstanding, so its packets are handled in order, by any worker. |
+| UDP server | one datagram after another |
+| Client | one thread |
+
+User callbacks run in these threads. asock never holds a `ctx_lock` while it invokes one.
+With `SetServerThreadCount(1)` on windows, `LockCallback()` keeps the accept thread and the
+worker from invoking callbacks at the same time.
+
+## Locks
+
+`Context::ctx_lock` protects the socket, the waiting data, the send batch and the TLS session
+of one connection. It is held during the system call that sends.
+
+Take the locks in this order, never the other way round:
+
+1. the lock inside `ConnectionTable` or `TlsHandshakeTable`
+2. `ctx_lock`
+
+So never call a function of these tables while holding a `ctx_lock`.
+
+## Lifetime of a Context
+
+A server uses a `Context` again for a new client. Its address therefore does not identify a
+connection. `connection_id` does: it is unique in the process, and `ConnectionTable` finds
+the `Context` of a living connection and locks it.
+
+On windows, the system uses the memory of a `Context` until every outstanding operation has
+completed. `recv_ref_cnt` and `send_ref_cnt` count them, and the `Context` is reused only when
+both are 0. `StopServer()` closes the sockets and waits for that.
+
+## Receiving
+
+1. The data is received into the `CumBuffer` of the connection.
+2. `OnCalculateDataLen()` reads the 4 byte header. A length above `SetMaxPacketLen()` closes
+   the connection, before any memory is allocated. A too small buffer is enlarged.
+3. The callback gets every complete packet, usually directly from the receive buffer. A
+   packet that wraps around the end of the buffer is copied first.
+4. The rest stays in the buffer until more data arrives.
+
+## Sending
+
+1. `IsPendingSendFull()` refuses the packet if too much data is waiting.
+2. With `SetSendBatching(true)`, packets sent within the receive callback are collected.
+   `SendBatchScope` sends them when all received packets are handled.
+3. Otherwise header and data are sent immediately, without copying them.
+4. What the system does not take is copied and sent later: by the thread that handles the
+   connection (Linux, macOS, all clients), or by an overlapped send (windows server).
+
+As soon as data waits, later packets wait behind it, so the order never changes.
+
+## TLS
+
+OpenSSL never touches the socket. It reads and writes memory (`BIO_s_mem`), and asock receives
+and sends the encrypted data in the same way as unencrypted data.
+
+- **Receiving:** encrypted data goes to `HandleEncryptedData()`, which decrypts it into the
+  `CumBuffer`. From there on, everything is as without TLS. It decrypts until OpenSSL needs
+  more: the system does not report data that is already inside OpenSSL.
+- **Sending:** the check of the limit comes before the encryption. Encrypted data must not be
+  dropped, the peer could not decrypt what follows. If sending it fails, the connection is
+  closed.
+- **Server handshake:** the client is in `TlsHandshakeTable`, and the user does not know it.
+  After the handshake, it gets its `connection_id` and `OnClientConnected()` is invoked.
+  Clients that take too long are disconnected.
+- **Client handshake:** done by the thread that called `InitTlsClient()`, before the client
+  thread starts.
+
+`InitTls()`, `CreateTlsSession()` and `OnTlsHandshakeCompleted()` are the only connection
+between the base classes and TLS. Without TLS, `Context::tls` is null.
+
+## Documentation
+
+The public functions are described by `///` comments. Everything else is inside `cond INTERNAL` sections, which are left out.
+The CI fails if a public function has no comment, on nix or windows.

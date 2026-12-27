@@ -37,15 +37,21 @@ SOFTWARE.
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
 
+/// The functions that all servers have. Use one of the derived classes.
 class ASockServerBase : public ASockNixBase{
 public :
-    // In case of inheritance usage, call StopServer() before your object is
-    // destroyed : your overrides are already gone when this is executed.
+    /// Stops the server.
+    /// In case of inheritance usage, call StopServer() before your object is destroyed : your
+    /// overrides are already gone when this is executed.
     virtual ~ASockServerBase() {
         StopServer();
     }
 
     //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for new clients.
+    /// It is invoked instead of OnClientConnected(), see there for the details.
+    /// Call this before running the server.
+    /// @return false if cb is null
     bool  SetCbOnClientConnected(std::function<void(Context*)> cb) {
         if (cb != nullptr) {
             cb_on_client_connected_ = cb;
@@ -57,6 +63,10 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for closed connections.
+    /// It is invoked instead of OnClientDisconnected(), see there for the details.
+    /// Call this before running the server.
+    /// @return false if cb is null
     bool  SetCbOnClientDisconnected(std::function<void(Context*)> cb) {
         if(cb != nullptr) {
             cb_on_client_disconnected_ = cb;
@@ -68,9 +78,13 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // TCP, IPC only. Can be called by any thread at any time while this object exists.
-    // connection_id : Context::connection_id, read it within a callback.
-    // Returns false if that connection is closed. The data never goes to another client.
+    /// Sends one packet to a client, from anywhere.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// The data never goes to another client.
+    /// @param connection_id  Context::connection_id, read it within a callback
+    /// @param data_ptr       your data, it is copied if necessary
+    /// @param len            length of your data, without the header
+    /// @return false if that connection is closed, and in the same cases as SendData()
     bool SendDataById(uint64_t connection_id, const char* data_ptr, size_t len) {
         std::unique_lock<std::mutex> ctx_guard;
         Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
@@ -82,9 +96,11 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // How much memory does the data use that waits to be sent to this client?
-    // See SetMaxPendingSendSize(). 0 : everything was given to the system.
-    // Returns false if that connection is closed.
+    /// How much memory does the data use that waits to be sent to this client?
+    /// See SetMaxPendingSendSize(). Can be called by any thread.
+    /// @param      connection_id  Context::connection_id
+    /// @param[out] pending_size   bytes. 0 : everything was given to the system
+    /// @return false if that connection is closed
     bool GetPendingSendSizeById(uint64_t connection_id, size_t* pending_size) {
         std::unique_lock<std::mutex> ctx_guard;
         Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
@@ -97,13 +113,15 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // TCP, IPC only. Can be called by any thread at any time while this object exists.
-    // Requests to close that connection and returns without waiting. The server thread
-    // closes it, as soon as a running callback of this connection has returned, and
-    // invokes the disconnected callback. From now on, SendData() fails and no more
-    // packets of this client are given to you.
-    // Data that is still waiting to be sent is dropped, see GetPendingSendSizeById().
-    // Returns false if that connection is already closed.
+    /// Closes the connection of a client.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// Requests to close that connection and returns without waiting. The server thread
+    /// closes it, as soon as a running callback of this connection has returned, and
+    /// invokes the disconnected callback. From now on, SendData() fails and no more
+    /// packets of this client are given to you.
+    /// Data that is still waiting to be sent is dropped, see GetPendingSendSizeById().
+    /// @param connection_id  Context::connection_id
+    /// @return false if that connection is already closed
     bool DisconnectById(uint64_t connection_id) {
         std::unique_lock<std::mutex> ctx_guard;
         Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
@@ -116,16 +134,15 @@ public :
     }
 
     //-------------------------------------------------------------------------
-    // How many threads handle the clients? If this is not called, or without an
-    // argument : the number of cpu cores.
-    // A client is handled by the same thread until it is disconnected, so the callbacks
-    // of one client are never invoked at the same time.
-    // With more than 1, the callbacks of different clients are invoked at the same time :
-    // protect the data that they share (std::mutex, std::atomic).
-    // With 1, all callbacks of this server are invoked one after another.
-    // No effect on UDP : it always uses 1 thread.
-    // Call this before running the server. Returns false if it is running, or if
-    // thread_cnt is 0.
+    /// How many threads handle the clients?
+    /// If this is not called, or without an argument : the number of cpu cores.
+    /// The receive callbacks of one client are never invoked at the same time.
+    /// With more than 1, the callbacks of different clients are invoked at the same time :
+    /// protect the data that they share (std::mutex, std::atomic).
+    /// With 1, all callbacks of this server are invoked one after another.
+    /// UDP : they always are, whatever is set here.
+    /// Call this before running the server.
+    /// @return false if the server is running, or if thread_cnt is 0
     bool SetServerThreadCount(size_t thread_cnt = GetCpuCoreCount()) {
         if(is_server_running_ || IsServerThread()) {
             err_msg_ = "error [server is already running]";
@@ -140,14 +157,18 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Is the server running?
+    /// It also becomes false if the server had to stop because of an error, see GetLastErrMsg().
     bool  IsServerRunning(){
         return is_server_running_;
     }
 
     //-------------------------------------------------------------------------
-    // If this is called within a callback (= server thread), the server threads stop
-    // after their callbacks return. The rest is released by the next StopServer() call
-    // or by the destructor.
+    /// Closes all connections and waits for all threads to terminate.
+    /// The disconnected callback is not invoked. The server can be run again afterwards.
+    /// If this is called within a callback (= server thread), it does not wait : the server stops
+    /// after the callbacks have returned, and the rest is released by the next StopServer() call
+    /// or by the destructor.
     void  StopServer() {
         is_need_server_run_ = false;
         if(IsServerThread()) {
@@ -161,30 +182,35 @@ public :
         ClearServer();
     }
     //-------------------------------------------------------------------------
+    /// The max_event that was given when the server was run.
     size_t GetMaxEventCount(){
         return max_event_ ;
     }
     //-------------------------------------------------------------------------
+    /// The number of connected clients. Always 0 for UDP.
+    /// TLS : without the ones whose handshake is not completed.
     int GetCountOfClients(){
         return client_cnt_;
     }
 
 private:
+    /// @cond INTERNAL
     // What one server thread works with. A client belongs to one ServerLoop until it is
     // disconnected.
     struct ServerLoop {
         std::mutex            lock ;
         std::vector<SOCKET_T> new_clients ; // accepted by other threads, needs lock
 #ifdef __linux__
-        int     ep_fd   {-1};
+        int     ep_fd   {-1}; // the listening socket and the clients of this thread
         int     wake_fd {-1};  // signaled if new_clients is not empty
-        Context wake_ctx ;
-        std::vector<struct epoll_event> events ;
+        Context wake_ctx ; // represents wake_fd in the events
+        std::vector<struct epoll_event> events ; // max_event_ elements : result of epoll_wait
 #else
-        int     kq_fd   {-1};
-        std::vector<struct kevent> events ;
+        int     kq_fd   {-1}; // the listening socket and the clients of this thread
+        std::vector<struct kevent> events ; // max_event_ elements : result of kevent
 #endif
         ServerLoop() {}
+        // Clients in new_clients have no Context yet : nobody else closes them.
         ~ServerLoop() {
             for (SOCKET_T client_fd : new_clients) {
                 close(client_fd);
@@ -205,27 +231,39 @@ private:
         ServerLoop(const ServerLoop&) = delete;
         ServerLoop& operator=(const ServerLoop&) = delete;
     };
-    size_t              server_thread_cnt_ {GetCpuCoreCount()};
+    size_t              server_thread_cnt_ {GetCpuCoreCount()}; // see SetServerThreadCount()
     std::vector<std::unique_ptr<ServerLoop>> loops_ ; // one for each server thread
-    std::atomic<size_t> next_loop_ {0};
-    std::atomic<size_t> running_thread_cnt_ {0};
+    std::atomic<size_t> next_loop_ {0}; // the next client goes to this one, modulo the count
+    std::atomic<size_t> running_thread_cnt_ {0}; // the last thread resets is_server_running_
     std::mutex          map_lock_ ; // for map_sock_ctx_, while the server is running
+    // see GetCountOfClients()
     std::atomic<int>  client_cnt_ {0};
-    SOCKET_T          listen_socket_ {-1};
-    std::vector<std::thread> server_threads_ ;
-    std::mutex        stop_lock_ ;
-    ConnectionTable   connections_ ;
-    TlsHandshakeTable tls_handshakes_ ;
+    SOCKET_T          listen_socket_ {-1}; // UDP : the socket for receiving and sending
+    std::vector<std::thread> server_threads_ ; // one for each element of loops_
+    std::mutex        stop_lock_ ; // several threads may call StopServer() at once
+    ConnectionTable   connections_ ; // for the functions that need a connection_id
+    TlsHandshakeTable tls_handshakes_ ; // TLS only : the user does not know these yet
     std::string       bound_ipc_path_ ; // the socket file that this server created
-    std::atomic<bool> is_need_server_run_ {true};
+    std::atomic<bool> is_need_server_run_ {true}; // false : the server threads must end
 #if defined __APPLE__ || defined __linux__
-    Context*  listen_context_ptr_ {nullptr};
+    Context*  listen_context_ptr_ {nullptr}; // for listen_socket_
 
+    // nullptr : OnClientConnected(), OnClientDisconnected() are invoked instead.
     std::function<void(Context*)> cb_on_client_connected_ {nullptr};
     std::function<void(Context*)> cb_on_client_disconnected_ {nullptr};
-    //for inheritance : Implement these virtual functions.
+    /// @endcond
+    /// Inheritance usage : override this to be notified of new clients.
+    /// TCP, TLS, IPC only. Invoked before the first packet of this client, for TLS after the
+    /// handshake is completed. You can already send with SendData(). To send later, keep
+    /// Context::connection_id.
     virtual void OnClientConnected(Context*) {};
+    /// Inheritance usage : override this to be notified of closed connections.
+    /// TCP, TLS, IPC only. Invoked once, whoever closed the connection, but not by StopServer().
+    /// Sending fails already. The Context is used for another client afterwards : forget it.
+    /// On windows, a receive callback of the same client may still be running in another thread
+    /// if sending to it has failed.
     virtual void OnClientDisconnected(Context*) {};
+    /// @cond INTERNAL
 #endif
 
     //-------------------------------------------------------------------------
@@ -233,6 +271,7 @@ private:
     bool IsServerThread() {
         return CurrentServer() == this;
     }
+    // The server that this thread belongs to. nullptr : not a thread of a server
     static ASockServerBase*& CurrentServer() {
         static thread_local ASockServerBase* current_server = nullptr;
         return current_server;
@@ -240,6 +279,7 @@ private:
 
     //-------------------------------------------------------------------------
     // The server threads must not be running.
+    // Closes everything and releases the memory.
     void ClearServer(){
         // Other threads may still be sending : they fail from now on.
         for (auto& p : map_sock_ctx_) {
@@ -286,6 +326,8 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // Accepts all clients that are waiting. loop : the one of the calling thread
+    // returns false if the server can not accept any more
     bool AcceptNewClient(ServerLoop* loop) {
         while(true) {
             int client_fd = -1;
@@ -371,6 +413,7 @@ private:
 
     //-------------------------------------------------------------------------
     // The calling thread handles this client from now on.
+    // If it fails, only this client is closed.
     void AddNewClient(SOCKET_T client_fd, ServerLoop* loop) {
         DisableSigPipe(client_fd);
         if(!SetSocketNonBlocking(client_fd)) {
@@ -428,12 +471,14 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // Invoked by the thread that handles this client.
     void OnTlsHandshakeCompleted(Context* client_context_ptr) override {
         tls_handshakes_.Remove(client_context_ptr);
         NotifyClientConnected(client_context_ptr);
     }
 
     //-------------------------------------------------------------------------
+    // From now on the user knows this client : it has a connection_id.
     void NotifyClientConnected(Context* client_context_ptr) {
         ++client_cnt_;
         connections_.Add(client_context_ptr);
@@ -447,6 +492,9 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // Closes the connection and invokes the disconnected callback. Only the thread that handles
+    // this client may call this. The Context must not be used afterwards.
+    // is_graceful false : the peer gets an error (RST) instead of a normal end.
     void TerminateClient(Context* client_ctx, bool is_graceful=true) {
         {//lock scope
             // from now on SendData() of other threads fails
@@ -499,6 +547,7 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // A server thread starts and ends here.
     void ServerThreadMain(ServerLoop* loop) {
         CurrentServer() = this;
         if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
@@ -513,6 +562,8 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // TCP, IPC : handles the events until the server is stopped. It wakes up at least every
+    // 100 ms to check that, and to disconnect clients that do not complete the TLS handshake.
     void ServerThreadRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
         struct timespec ts;
@@ -619,6 +670,7 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // UDP : the same for the only socket. There are no connections, one thread handles everything.
     void ServerThreadUdpRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
         struct timespec ts;
@@ -684,6 +736,7 @@ private:
 
 #ifdef __linux__
     //-------------------------------------------------------------------------
+    // Creates what the threads need, one ServerLoop for each. The threads are not running yet.
     bool CreateServerLoops(size_t loop_cnt) {
         uint32_t listen_events = EPOLLIN;
 #ifdef EPOLLEXCLUSIVE
@@ -723,6 +776,7 @@ private:
     }
 #else
     //-------------------------------------------------------------------------
+    // Creates what the threads need, one ServerLoop for each. The threads are not running yet.
     bool CreateServerLoops(size_t loop_cnt) {
         for (size_t i = 0; i < loop_cnt; i++) {
             loops_.push_back(std::unique_ptr<ServerLoop>(new ServerLoop()));
@@ -751,13 +805,16 @@ private:
 #endif
 
 protected :
-    size_t      max_event_ {0};
+    size_t      max_event_ {0}; // events that one thread gets at once
+    // TCP, UDP : ip and port. IPC : path
     std::string server_ip_ ;
     std::string server_ipc_socket_path_ ="";
     int         server_port_ {-1};
-    int         tls_handshake_timeout_secs_ {10};
+    int         tls_handshake_timeout_secs_ {10}; // see TlsServerOptions
 
     //-------------------------------------------------------------------------
+    // Starts the server. The derived class has set the address and the options before.
+    // If it fails, everything is released again, and err_msg_ is set.
     bool RunServer() {
         if(is_server_running_ || IsServerThread()) {
             err_msg_ = "error [server is already running]";
@@ -776,6 +833,8 @@ protected :
 
 private:
     //-------------------------------------------------------------------------
+    // Creates the listening socket and starts the threads.
+    // returns false if it failed : the caller releases everything.
     bool StartServer() {
         if( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             listen_socket_ = socket(AF_UNIX,SOCK_STREAM,0) ;
@@ -889,6 +948,7 @@ private:
         }
         return true;
     }
+    /// @endcond
 };
 } //namespace
 #endif

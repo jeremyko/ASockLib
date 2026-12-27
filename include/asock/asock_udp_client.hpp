@@ -8,10 +8,21 @@
 #endif
 
 namespace asock {
+/// UDP client.
 class ASockUdpClient: public ASockClientBase {
 public :
+    /// @cond INTERNAL
     virtual ~ASockUdpClient(){}
-    // In case of UDP, you need to know the maximum receivable size in advance and allocate a buffer.
+    /// @endcond
+    /// Prepares sending to and receiving from the server.
+    /// Set the callbacks and the options before.
+    /// UDP has no connection : this also succeeds if no server is there.
+    /// In case of UDP, you need to know the maximum receivable size in advance and allocate a buffer.
+    /// @param server_ip     IPv4 address, host names are not resolved
+    /// @param server_port   port of the server
+    /// @param max_data_len  the largest datagram that can be received : your data and the 4 byte
+    ///        header. Larger ones are dropped.
+    /// @return false if it failed, see GetLastErrMsg()
     bool InitUdpClient(const char* server_ip, unsigned short server_port, size_t  max_data_len) {
 
 #if defined __APPLE__ || defined __linux__
@@ -70,9 +81,11 @@ public :
 #endif
     }
 
+    /// @cond INTERNAL
     void SetUsage() override {
         sock_usage_ = SOCK_USAGE_UDP_CLIENT;
     }
+    /// @endcond
 };
 } //namespace
 #endif

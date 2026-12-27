@@ -6,19 +6,30 @@
 
 namespace asock {
 ////////////////////////////////////////////////////////////////////////////////
-// A TCP server that encrypts everything. Needs OpenSSL 3.0 or later.
-// OnClientConnected() is invoked after the TLS handshake is completed. The callbacks are
-// never invoked for a client that does not complete it.
+/// A TCP server that encrypts everything. Needs OpenSSL 3.0 or later.
+/// OnClientConnected() is invoked after the TLS handshake is completed. The callbacks are
+/// never invoked for a client that does not complete it.
 class ASockTlsServer: public ASockTcpServer {
 public :
-    // In case of inheritance usage, call StopServer() before your object is destroyed.
+    /// Stops the server.
+    /// In case of inheritance usage, call StopServer() before your object is destroyed : your
+    /// overrides are already gone when this is executed.
     virtual ~ASockTlsServer() {
         StopServer(); // the threads use the members of this class
     }
     //-------------------------------------------------------------------------
-    // See RunTcpServer() of ASockTcpServer for max_data_len.
-    // Returns false if the certificate or the private key is not usable, too.
-    // The files are read only here : run the server again to use a new certificate.
+    /// Starts the server like ASockTcpServer::RunTcpServer(), see there for the other parameters.
+    /// Returns false if the certificate or the private key is not usable, too.
+    /// The files are read only here : run the server again to use a new certificate.
+    /// @param bind_ip       IPv4 address, for example "127.0.0.1". "0.0.0.0" : all interfaces
+    /// @param bind_port     port to listen on
+    /// @param options       the certificate of the server
+    /// @param max_data_len  initial size of the receive buffer of each connection, including
+    ///        the 4 byte header
+    /// @param max_event     Linux, macOS : how many events a server thread takes from the
+    ///        system at once. Windows : how many connections are prepared in advance.
+    ///        This does not limit the number of clients.
+    /// @return false if it is already running or can not be started, see GetLastErrMsg()
     bool  RunTlsServer(const char* bind_ip, int bind_port,
                        const TlsServerOptions& options,
                        size_t max_data_len=asock::DEFAULT_BUFFER_SIZE,
@@ -36,6 +47,7 @@ public :
     }
 
 private :
+    /// @cond INTERNAL
     using ASockTcpServer::RunTcpServer; // use RunTlsServer()
 
     TlsServerOptions tls_options_;
@@ -60,6 +72,7 @@ private :
         }
         return true;
     }
+    /// @endcond
 };
 } //namespace
 #endif

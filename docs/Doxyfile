@@ -1,0 +1,44 @@
+# Run this in the root folder of the repository : doxygen docs/Doxyfile
+# The pages are created in out/docs/html.
+
+PROJECT_NAME            = ASock
+PROJECT_BRIEF           = "TCP, TLS, UDP and unix domain socket library for C++11"
+OUTPUT_DIRECTORY        = out/docs
+CREATE_SUBDIRS          = NO
+GENERATE_LATEX          = NO
+
+INPUT                   = docs include/asock
+FILE_PATTERNS           = *.hpp *.md
+RECURSIVE               = YES
+USE_MDFILE_AS_MAINPAGE  = docs/mainpage.md
+STRIP_FROM_PATH         = . include
+STRIP_FROM_INC_PATH     = include
+
+# Linux/macOS and windows have their own classes with the same names and the same
+# comments : only one of them can be shown. The CI also checks the windows files.
+EXCLUDE_PATTERNS        = */asock_win_* */asock_buffer.hpp
+PREDEFINED              = __linux__=1
+
+# Everything between "@cond INTERNAL" and "@endcond" is left out.
+ENABLED_SECTIONS        =
+
+JAVADOC_AUTOBRIEF       = YES
+BUILTIN_STL_SUPPORT     = YES
+TYPEDEF_HIDES_STRUCT    = YES
+# The callbacks to override are private.
+EXTRACT_PRIV_VIRTUAL    = YES
+# Every class shows all functions that can be used with it.
+INLINE_INHERITED_MEMB   = YES
+SORT_MEMBER_DOCS        = NO
+HIDE_UNDOC_MEMBERS      = NO
+HIDE_UNDOC_CLASSES      = NO
+SOURCE_BROWSER          = NO
+VERBATIM_HEADERS        = NO
+SHOW_INCLUDE_FILES      = NO
+GENERATE_TREEVIEW       = YES
+HAVE_DOT                = NO
+
+QUIET                   = YES
+WARN_IF_UNDOCUMENTED    = YES
+WARN_IF_DOC_ERROR       = YES
+WARN_NO_PARAMDOC        = NO
