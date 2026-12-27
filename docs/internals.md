@@ -97,8 +97,3 @@ and sends the encrypted data in the same way as unencrypted data.
 
 `InitTls()`, `CreateTlsSession()` and `OnTlsHandshakeCompleted()` are the only connection
 between the base classes and TLS. Without TLS, `Context::tls` is null.
-
-## Documentation
-
-The public functions are described by `///` comments. Everything else is inside `cond INTERNAL` sections, which are left out.
-The CI fails if a public function has no comment, on nix or windows.
