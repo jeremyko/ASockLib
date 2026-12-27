@@ -30,11 +30,11 @@ jobs:
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v5
-      - name: Install googletest
-        run: brew install googletest
+      - name: Install googletest and OpenSSL
+        run: brew install googletest openssl@3
       - name: Build
         run: |
-          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DJEREMYKO_ASOCK_TLS=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
           cmake --build out -j 3 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
       - name: Test
@@ -42,6 +42,7 @@ jobs:
           set -o pipefail
           ./out/test/buffertest 2>&1 | tee test.log
           ./out/test/asocktest 2>&1 | tee -a test.log
+          ./out/test/tlstest 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="${{ matrix.filter }}" 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
       # Shown on the summary page of the run.

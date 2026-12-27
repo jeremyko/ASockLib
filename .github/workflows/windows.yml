@@ -12,7 +12,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -23,12 +23,18 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
-      - name: Install googletest
-        run: vcpkg install gtest:x64-windows
+      # Building OpenSSL takes several minutes.
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-gtest-openssl-${{ matrix.config }}-${{ github.run_id }}
+          restore-keys: vcpkg-gtest-openssl-
+      - name: Install googletest and OpenSSL
+        run: vcpkg install gtest:x64-windows openssl:x64-windows
       # Without the toolchain file, the Debug tests may get the Release gtest.dll and crash.
       - name: Build
         run: |
-          cmake -S . -B out -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+          cmake -S . -B out -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DJEREMYKO_ASOCK_TLS=ON
           cmake --build out --config ${{ matrix.config }} --parallel 4 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
       - name: Test
@@ -36,6 +42,7 @@ jobs:
           set -o pipefail
           ./out/test/${{ matrix.config }}/buffertest 2>&1 | tee test.log
           ./out/test/${{ matrix.config }}/asocktest 2>&1 | tee -a test.log
+          ./out/test/${{ matrix.config }}/tlstest 2>&1 | tee -a test.log
           ./out/test/${{ matrix.config }}/regressiontest 2>&1 | tee -a test.log
           ./out/test/${{ matrix.config }}/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
       # Shown on the summary page of the run.

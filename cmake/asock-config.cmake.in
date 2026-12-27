@@ -4,3 +4,14 @@ if (NOT TARGET asock::asock)
 endif ()
 
 set(ASOCK_LIBRARIES asock::asock)
+
+# find_package(asock CONFIG REQUIRED COMPONENTS tls) : only this needs OpenSSL.
+if ("tls" IN_LIST asock_FIND_COMPONENTS)
+  include(CMakeFindDependencyMacro)
+  find_dependency(OpenSSL 3.0)
+  if (NOT TARGET asock::tls)
+    add_library(asock::tls INTERFACE IMPORTED)
+    set_target_properties(asock::tls PROPERTIES INTERFACE_LINK_LIBRARIES
+      "asock::asock;OpenSSL::SSL;OpenSSL::Crypto;$<$<PLATFORM_ID:Windows>:crypt32>")
+  endif ()
+endif ()

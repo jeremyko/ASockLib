@@ -5,13 +5,14 @@
 **A C++11 header-only, simple and easy cross-platform socket library.**
 
 - Supports TCP, UDP and Unix Domain Socket(UDS).
+- Supports TLS for TCP (optional, needs OpenSSL).
 - It performs buffering internally(TCP,UDS).
 - When all user data is received, the user-specified callback is called.
 - No repeat send calls until all are sent. When send returns
 WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent later.
 - Composition or Inheritance class usage.
 - Using epoll (linux), kqueue (macOS) and winsock (windows).
-- No additional dependencies required.
+- No additional dependencies required (except for TLS).
 
 ## Install and use asock in your project
 
@@ -48,7 +49,7 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
 
   The test code has a [googletest](https://github.com/google/googletest) dependency.
   If you are simply installing asock, no test code compilation is required.
-  The sample code has no dependencies, but is not required for asock installation.
+  The sample code has no dependencies (except for TLS), but is not required for asock installation.
   That's why `DJEREMYKO_ASOCK_BUILD_TESTS=OFF`
   and `-DJEREMYKO_ASOCK_BUILD_SAMPLES=OFF` are used.
 
@@ -75,6 +76,74 @@ It is the same on all platforms.
 ```
 "hello"  ->  00 00 00 05  68 65 6c 6c 6f
 ```
+
+## Encryption (TLS)
+
+`ASockTlsServer` and `ASockTlsClient` work like the TCP classes, but encrypt everything,
+and the client verifies that it is connected to the right server. They need
+[OpenSSL](https://www.openssl.org) 3.0 or later.
+
+```cpp
+#include "asock/asock_tls_server.hpp"
+
+asock::TlsServerOptions tls;
+tls.cert_file = "cert.pem"; // the certificate, followed by the intermediate ones
+tls.key_file  = "key.pem";  // its private key, without a passphrase
+
+asock::ASockTlsServer server;
+if (!server.RunTlsServer("0.0.0.0", 9990, tls)) {
+    std::cerr << server.GetLastErrMsg() << "\n"; // for example : the key is not usable
+}
+```
+
+```cpp
+#include "asock/asock_tls_client.hpp"
+
+asock::TlsClientOptions tls;
+tls.ca_file     = "ca.pem";           // leave it empty to use the CAs that the system trusts
+tls.server_name = "chat.example.com"; // the certificate of the server must contain it
+
+asock::ASockTlsClient client;
+if (!client.InitTlsClient("10.0.0.5", 9990, tls)) {
+    std::cerr << client.GetLastErrMsg() << "\n"; // for example : hostname mismatch
+}
+```
+
+Sending, the callbacks and all other functions are the same as for TCP.
+
+- `InitTlsClient()` returns `true` after the certificate was verified. There is no fallback
+  to unencrypted data.
+- `OnClientConnected()` is called after the TLS handshake is completed. Clients that do not
+  complete it within 10 seconds (`tls.handshake_timeout_secs`) are disconnected, and no
+  callback is called for them.
+- TLS 1.2 and 1.3 are supported. Client certificates (mTLS) are not.
+- The files are read by `RunTlsServer()`. To use a renewed certificate, stop the server and
+  run it again.
+- `tls.is_verify_server = false` turns the verification off. Anyone can then pretend to be
+  your server: use it only for tests.
+
+### Building with TLS
+
+With an installed asock (option 3, 4):
+
+```
+find_package(asock CONFIG REQUIRED COMPONENTS tls)
+target_link_libraries(yours PRIVATE asock::tls)
+```
+
+With FetchContent (option 2):
+
+```
+set(JEREMYKO_ASOCK_TLS ON CACHE BOOL "" FORCE) # before fetchcontent_makeavailable
+target_link_libraries(yours PRIVATE asock::tls)
+```
+
+### Certificates
+
+- All files are PEM. `cert_file` must contain the full chain (certbot: `fullchain.pem`).
+- `ca_file` empty: the trust store of the system is used. Set it only for a private CA, it
+  then replaces the trust store.
+- `server_name` is required : the DNS name or IP address in the certificate of the server.
 
 ## Using several CPU cores (TCP, IPC server)
 

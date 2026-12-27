@@ -38,3 +38,10 @@ foreach(samplefile ${SAMPLE_FILES})
   target_link_libraries(${exename} PRIVATE asock)
 endforeach()
 
+
+if(TARGET asock::tls)
+  foreach(exename client_tls_inh server_tls_inh)
+    add_executable(${exename} ${exename}.cpp)
+    target_link_libraries(${exename} PRIVATE asock::tls)
+  endforeach()
+endif()

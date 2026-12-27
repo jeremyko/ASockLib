@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(asock
-        VERSION 2.2.0
+        VERSION 2.3.0
         DESCRIPTION "A C++ header only portable networking library"
         LANGUAGES CXX)
 
@@ -21,13 +21,15 @@ add_library(asock INTERFACE)
 add_library(asock::asock ALIAS asock)
 
 # ------------------------------------------------------------------------- tls
-# off by default : needs OpenSSL
+# off by default : needs OpenSSL. This is for add_subdirectory and FetchContent.
+# If asock is installed : find_package(asock CONFIG REQUIRED COMPONENTS tls)
 option(JEREMYKO_ASOCK_TLS "Add the target asock::tls" OFF)
 if(JEREMYKO_ASOCK_TLS)
   find_package(OpenSSL 3.0 REQUIRED)
   add_library(asock_tls INTERFACE)
   add_library(asock::tls ALIAS asock_tls)
-  target_link_libraries(asock_tls INTERFACE asock OpenSSL::SSL OpenSSL::Crypto)
+  target_link_libraries(asock_tls INTERFACE asock OpenSSL::SSL OpenSSL::Crypto
+                        $<$<PLATFORM_ID:Windows>:crypt32>)
 endif()
 
 # --------------------------------------------------------------------- testing

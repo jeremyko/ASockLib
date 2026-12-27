@@ -484,9 +484,10 @@ class TlsSocketTest : public TlsTest {
     static unsigned short FreePort() {
         return SilentListener().port;
     }
-    void Run(EchoServer& echo, int handshake_timeout_secs = 10) {
+    void Run(EchoServer& echo, int handshake_timeout_secs = 10,
+             const std::string& cert = "cert") {
         port_ = FreePort();
-        asock::TlsServerOptions options = ServerOptions();
+        asock::TlsServerOptions options = ServerOptions(cert);
         options.handshake_timeout_secs = handshake_timeout_secs;
         ASSERT_TRUE(echo.server.RunTlsServer(LOCAL_IP, port_, options))
             << echo.server.GetLastErrMsg();
@@ -703,6 +704,19 @@ TEST_F(TlsSocketTest, ClientRefusesServer) {
     EXPECT_TRUE(IsServing());
     EXPECT_TRUE(WaitFor([&] { return echo.disconnected_cnt == 2; }));
     EXPECT_EQ(echo.connected_cnt, 2); // only the ones that completed the handshake
+}
+
+TEST_F(TlsSocketTest, ClientRefusesExpiredCertificate) {
+    EchoServer echo;
+    Run(echo, 10, "expired");
+    asock::ASockTlsClient client;
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    EXPECT_NE(client.GetLastErrMsg().find("expired"), std::string::npos)
+        << client.GetLastErrMsg();
+    asock::TlsClientOptions options;
+    options.is_verify_server = false;
+    EXPECT_TRUE(client.InitTlsClient(LOCAL_IP, port_, options)) << client.GetLastErrMsg();
+    client.Disconnect();
 }
 
 TEST_F(TlsSocketTest, PlainClientIsDisconnected) {

@@ -30,16 +30,16 @@ jobs:
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v5
-      - name: Install googletest
+      - name: Install googletest and OpenSSL
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtest-dev
+          sudo apt-get install -y libgtest-dev libssl-dev
       # The thread sanitizer does not start if the addresses are too random.
       - name: Reduce address randomization
         run: sudo sysctl vm.mmap_rnd_bits=28
       - name: Build
         run: |
-          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DJEREMYKO_ASOCK_TLS=ON -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
           cmake --build out -j 4 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
       - name: Test
@@ -47,6 +47,7 @@ jobs:
           set -o pipefail
           ./out/test/buffertest 2>&1 | tee test.log
           ./out/test/asocktest 2>&1 | tee -a test.log
+          ./out/test/tlstest 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="${{ matrix.filter }}" 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
       # Shown on the summary page of the run.
