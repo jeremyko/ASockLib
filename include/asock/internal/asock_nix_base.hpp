@@ -690,6 +690,87 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // Invokes the callback for every complete packet in the receive buffer.
+    // returns false if this connection must be closed
+    bool HandleRecvedPackets(Context* ctx_ptr) {
+        SendBatchScope send_batch_scope(this, ctx_ptr);
+        CallbackScope callback_scope(ctx_ptr);
+        while(ctx_ptr->recv_buffer.GetCumulatedLen()) {
+            //invoke user specific implementation
+            if(!ctx_ptr->is_packet_len_calculated ) {
+                //only when calculation is necessary
+                ctx_ptr->complete_packet_len = OnCalculateDataLen( ctx_ptr );
+                if(ctx_ptr->complete_packet_len == INVALID_PACKET_LEN) {
+                    return false; // protocol error : close this connection
+                }
+                ctx_ptr->is_packet_len_calculated = true;
+            }
+            if(ctx_ptr->complete_packet_len == asock::MORE_TO_COME) {
+                ctx_ptr->is_packet_len_calculated = false;
+                return true; //need to recv more
+            } else if(ctx_ptr->complete_packet_len > ctx_ptr->recv_buffer.GetCumulatedLen()) {
+                // 이미 recv 한 이후 임. 만약 OnCalculateDataLen 에서 버퍼 증가 재할당이 발생했다면,
+                // 한번더 recv 가 수행될것이다.
+                // DBG_GREEN_LOG("(usg:" << this->sock_usage_ << ")sock:"
+                //     << ctx_ptr->socket << " / need to recv more, buffer cumulated : "
+                //     << ctx_ptr->recv_buffer.GetCumulatedLen() ) ;
+                return true; //need to recv more
+            } else {
+                //got complete packet 
+                // Usually the user gets the data in the receive buffer directly.
+                // Nothing is received into it until the callback returns.
+                std::unique_ptr<char[]> copied_packet;
+                const char* complete_packet_data =
+                    ctx_ptr->recv_buffer.GetContiguousData(ctx_ptr->complete_packet_len);
+                if(complete_packet_data != nullptr) {
+                    ctx_ptr->recv_buffer.ConsumeData(ctx_ptr->complete_packet_len);
+                } else {
+                    // It wraps around the end of the buffer : copy it.
+                    copied_packet.reset(new (std::nothrow) char [ctx_ptr->complete_packet_len]);
+                    if(copied_packet == nullptr) {
+                        err_msg_ = "memory alloc failed!";
+                        return false;
+                    }
+                    if(cumbuffer::OP_RSLT_OK!= ctx_ptr->recv_buffer.GetData(
+                        ctx_ptr->complete_packet_len, copied_packet.get() )) {
+                        //error !
+                        err_msg_ = ctx_ptr->recv_buffer.GetErrMsg();
+                        ctx_ptr->is_packet_len_calculated = false;
+                        return false;
+                    }
+                    complete_packet_data = copied_packet.get();
+                }
+
+                if(cb_on_recved_complete_packet_!=nullptr) {
+                    //invoke user specific callback
+                    cb_on_recved_complete_packet_ (ctx_ptr,
+                              complete_packet_data + HEADER_SIZE ,
+                              ctx_ptr->complete_packet_len - HEADER_SIZE );
+                } else {
+                    //invoke user specific implementation
+                    OnRecvedCompleteData(ctx_ptr,
+                               complete_packet_data + HEADER_SIZE , 
+                               ctx_ptr->complete_packet_len - HEADER_SIZE );
+                }
+                // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
+                //    << " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()
+                //    << " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace()
+                //    << " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace()
+                //    << " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
+
+                ctx_ptr->is_packet_len_calculated = false;
+                if(ctx_ptr->is_disconnect_requested) {
+                    return false; // DisconnectById() was called
+                }
+                if(!ctx_ptr->is_connected) {
+                    return true; // Disconnect() was called in the callback
+                }
+            }
+        } //while
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     bool RecvData(Context* ctx_ptr){
         if(ctx_ptr->is_disconnect_requested) {
             return false; // DisconnectById() was called
@@ -720,80 +801,7 @@ protected :
             //    << " / actual recved :" << recved_len );
 
             ctx_ptr->recv_buffer.IncreaseData(recved_len);
-            SendBatchScope send_batch_scope(this, ctx_ptr);
-            CallbackScope callback_scope(ctx_ptr);
-            while(ctx_ptr->recv_buffer.GetCumulatedLen()) {
-                //invoke user specific implementation
-                if(!ctx_ptr->is_packet_len_calculated ) {
-                    //only when calculation is necessary
-                    ctx_ptr->complete_packet_len = OnCalculateDataLen( ctx_ptr );
-                    if(ctx_ptr->complete_packet_len == INVALID_PACKET_LEN) {
-                        return false; // protocol error : close this connection
-                    }
-                    ctx_ptr->is_packet_len_calculated = true;
-                }
-                if(ctx_ptr->complete_packet_len == asock::MORE_TO_COME) {
-                    ctx_ptr->is_packet_len_calculated = false;
-                    return true; //need to recv more
-                } else if(ctx_ptr->complete_packet_len > ctx_ptr->recv_buffer.GetCumulatedLen()) {
-                    // 이미 recv 한 이후 임. 만약 OnCalculateDataLen 에서 버퍼 증가 재할당이 발생했다면,
-                    // 한번더 recv 가 수행될것이다.
-                    // DBG_GREEN_LOG("(usg:" << this->sock_usage_ << ")sock:"
-                    //     << ctx_ptr->socket << " / need to recv more, buffer cumulated : "
-                    //     << ctx_ptr->recv_buffer.GetCumulatedLen() ) ;
-                    return true; //need to recv more
-                } else {
-                    //got complete packet 
-                    // Usually the user gets the data in the receive buffer directly.
-                    // Nothing is received into it until the callback returns.
-                    std::unique_ptr<char[]> copied_packet;
-                    const char* complete_packet_data =
-                        ctx_ptr->recv_buffer.GetContiguousData(ctx_ptr->complete_packet_len);
-                    if(complete_packet_data != nullptr) {
-                        ctx_ptr->recv_buffer.ConsumeData(ctx_ptr->complete_packet_len);
-                    } else {
-                        // It wraps around the end of the buffer : copy it.
-                        copied_packet.reset(new (std::nothrow) char [ctx_ptr->complete_packet_len]);
-                        if(copied_packet == nullptr) {
-                            err_msg_ = "memory alloc failed!";
-                            return false;
-                        }
-                        if(cumbuffer::OP_RSLT_OK!= ctx_ptr->recv_buffer.GetData(
-                            ctx_ptr->complete_packet_len, copied_packet.get() )) {
-                            //error !
-                            err_msg_ = ctx_ptr->recv_buffer.GetErrMsg();
-                            ctx_ptr->is_packet_len_calculated = false;
-                            return false;
-                        }
-                        complete_packet_data = copied_packet.get();
-                    }
-
-                    if(cb_on_recved_complete_packet_!=nullptr) {
-                        //invoke user specific callback
-                        cb_on_recved_complete_packet_ (ctx_ptr,
-                                  complete_packet_data + HEADER_SIZE ,
-                                  ctx_ptr->complete_packet_len - HEADER_SIZE );
-                    } else {
-                        //invoke user specific implementation
-                        OnRecvedCompleteData(ctx_ptr,
-                                   complete_packet_data + HEADER_SIZE , 
-                                   ctx_ptr->complete_packet_len - HEADER_SIZE );
-                    }
-                    // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
-                    //    << " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()
-                    //    << " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace()
-                    //    << " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace()
-                    //    << " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
-
-                    ctx_ptr->is_packet_len_calculated = false;
-                    if(ctx_ptr->is_disconnect_requested) {
-                        return false; // DisconnectById() was called
-                    }
-                    if(!ctx_ptr->is_connected) {
-                        return true; // Disconnect() was called in the callback
-                    }
-                }
-            } //while
+            return HandleRecvedPackets(ctx_ptr);
         } else if( recved_len == 0 ) {
             err_msg_ = "recv 0, client disconnected , fd:"
                     + std::to_string(ctx_ptr->socket);

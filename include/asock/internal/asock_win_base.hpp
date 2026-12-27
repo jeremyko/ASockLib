@@ -407,6 +407,13 @@ protected :
 		//  " / cumulated : " << ctx_ptr->GetBuffer()->GetCumulatedLen());
 
         ctx_ptr->GetBuffer()->IncreaseData(bytes_transferred);
+        return HandleRecvedPackets(ctx_ptr);
+    }
+
+    //-------------------------------------------------------------------------
+    // Invokes the callback for every complete packet in the receive buffer.
+    // returns false if this connection must be closed
+    bool HandleRecvedPackets(Context* ctx_ptr) {
         SendBatchScope send_batch_scope(this, ctx_ptr);
         CallbackScope callback_scope(ctx_ptr);
         while (ctx_ptr->per_recv_io_ctx->cum_buffer.GetCumulatedLen()) {
