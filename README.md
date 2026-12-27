@@ -236,26 +236,36 @@ The limit is **64MB per connection** by default. If a packet does not fit, `Send
 `SendDataById()` and `SendToServer()` return `false` and nothing of this packet is sent.
 The connection stays open, so you decide: try again later, drop the packet, or give up.
 
+Usually you only have to check the return value:
+
+```cpp
+if (!server.SendDataById(id, data_ptr, len)) {
+    // not sent : the client receives too slowly, or the connection is closed
+}
+```
+
+Optional: change the limit, or react before it is reached.
+
 ```cpp
 server.SetMaxPendingSendSize(4 * 1024 * 1024); // before RunTcpServer()
 
 size_t waiting = 0;
-if (!server.GetPendingSendSizeById(id, &waiting)) {
-    // the connection is closed
-} else if (waiting > 1024 * 1024) {
-    // the client is slow : send less
+if (server.GetPendingSendSizeById(id, &waiting) && waiting > 1024 * 1024) {
+    // more than 1MB is waiting : for example, skip data that is not important
 }
 ```
 
 - Choose a lower limit if you have many clients: the limit applies to each of them.
 - Clients use `client.SetMaxPendingSendSize()` and `client.GetPendingSendSize()`.
-- The size is the memory in use, so every waiting packet counts a little more than its
-  data (up to a few hundred bytes).
+- The size is not only your data: ASock adds the memory that it needs to manage each
+  waiting packet (up to a few hundred bytes). With many tiny packets, the limit is
+  therefore reached long before your data alone is that large.
 - If nothing is waiting, a packet is always accepted, even if it is larger than the limit.
 - `0` means no limit: the memory grows as long as the peer does not receive.
-- Do not wait within a callback until everything is sent. On Linux and macOS, the
-  same thread sends the waiting data. On Windows, this applies if
-  `SetServerThreadCount()` leaves no other thread free.
+- Never wait within a callback until the waiting data is sent, it may wait forever: the
+  thread that runs your callback usually also has to send this data, and it can only do
+  so after your callback has returned. Return from the callback, and check the size
+  later, for example in your own thread.
 
 ## Disconnecting a client (TCP, IPC server)
 
