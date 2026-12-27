@@ -37,7 +37,7 @@ explains how asock works inside. `doxygen docs/Doxyfile` creates HTML pages in `
   fetchcontent_declare(
       asock
       GIT_REPOSITORY https://github.com/jeremyko/ASockLib
-      GIT_TAG        e3a2b0f47671c6a1a8200a4741c300cdee5d4d09 #2.2.0
+      GIT_TAG        6a7c1a5f8ce5785e20edf608b56a976352a29eb9 #2.3.0
   )
   fetchcontent_makeavailable(asock)
   ```
