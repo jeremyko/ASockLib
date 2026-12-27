@@ -251,6 +251,10 @@ typedef struct _Context_ {
     std::thread::id    send_batch_thread_id;
     // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
     std::atomic<size_t> pending_send_size {0};
+    // A packet was refused, and OnSendReady() was not invoked for it yet. It is invoked when
+    // not more than send_ready_size is waiting. Both need ctx_lock.
+    bool   is_send_refused {false};
+    size_t send_ready_size {0};
     // See DisconnectById(). The server thread closes the connection as soon as it can.
     std::atomic<bool> is_disconnect_requested {false};
     /// @endcond
@@ -311,6 +315,8 @@ typedef struct _Context_ {
     // Protects the socket, tls and everything that is necessary for sending.
     // It is never held while a callback is running : callbacks may send.
     std::mutex   ctx_lock ; 
+    // Server only : held while a callback of this connection is running, see LockCallback().
+    std::mutex   callback_lock ;
     // Server only : outstanding operations. The Context must not be used for another client
     // until both are 0, see ReleaseCtx().
     std::atomic<int>  recv_ref_cnt{ 0 }; 
@@ -332,6 +338,10 @@ typedef struct _Context_ {
     std::thread::id    send_batch_thread_id;
     // Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
     std::atomic<size_t> pending_send_size {0};
+    // A packet was refused, and OnSendReady() was not invoked for it yet. It is invoked when
+    // not more than send_ready_size is waiting. Both need ctx_lock.
+    bool   is_send_refused {false};
+    size_t send_ready_size {0};
     // See DisconnectById(). The server thread closes the connection as soon as it can.
     std::atomic<bool> is_disconnect_requested {false};
     /// @endcond

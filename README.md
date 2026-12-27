@@ -178,8 +178,7 @@ std::mutex users_lock;
 std::map<uint64_t, User> users;     // every access : std::lock_guard<std::mutex> lock(users_lock);
 ```
 
-- The receive callbacks of one client never run at the same time, and its packets stay in
-  order.
+- The callbacks of one client never run at the same time, and its packets stay in order.
 - UDP servers always call the callbacks one after another.
 
 **Calling `SetServerThreadCount(n)` is usually unnecessary and not recommended.** (Except in
@@ -234,7 +233,8 @@ disconnects or the server stops at the same moment.
 Data that the system can not take immediately waits in memory, for each connection.
 The limit is **64MB per connection** by default. If a packet does not fit, `SendData()`,
 `SendDataById()` and `SendToServer()` return `false` and nothing of this packet is sent.
-The connection stays open, so you decide: try again later, drop the packet, or give up.
+The connection stays open, so you decide: try again in `OnSendReady()`, drop the packet, or
+give up.
 
 Usually you only have to check the return value:
 
@@ -255,6 +255,25 @@ if (server.GetPendingSendSizeById(id, &waiting) && waiting > 1024 * 1024) {
 }
 ```
 
+To send more than fits, for example a video or the result of a large query, send until a packet
+is refused, and go on in `OnSendReady()`. The memory stays below the limit.
+
+```cpp
+// a client. A server needs the same for each of its clients.
+void SendMore() { // call it once to start, chunk_ is the first chunk
+    while (!chunk_.empty()) {
+        if (!SendToServer(chunk_.data(), chunk_.size())) {
+            return; // OnSendReady() sends the same chunk again
+        }
+        chunk_ = ReadNextChunk(); // your function, empty : that was all
+    }
+}
+void OnSendReady(asock::Context*) override { SendMore(); }
+```
+
+- `OnSendReady()` (or `SetCbOnSendReady()`) is invoked once after a packet was refused, as soon
+  as not more than half of the limit is waiting. If a large packet is refused although less was
+  waiting, it is invoked when nothing is waiting any more. TCP, TLS and IPC only.
 - Choose a lower limit if you have many clients: the limit applies to each of them.
 - Clients use `client.SetMaxPendingSendSize()` and `client.GetPendingSendSize()`.
 - The size is not only your data: ASock adds the memory that it needs to manage each

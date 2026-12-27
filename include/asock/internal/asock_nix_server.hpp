@@ -260,8 +260,6 @@ private:
     /// Inheritance usage : override this to be notified of closed connections.
     /// TCP, TLS, IPC only. Invoked once, whoever closed the connection, but not by StopServer().
     /// Sending fails already. The Context is used for another client afterwards : forget it.
-    /// On windows, a receive callback of the same client may still be running in another thread
-    /// if sending to it has failed.
     virtual void OnClientDisconnected(Context*) {};
     /// @cond INTERNAL
 #endif
@@ -649,6 +647,9 @@ private:
                     }
                     if (is_ok && is_writable) {
                         is_ok = SendPendingData(ctx_ptr);
+                        if (is_ok) {
+                            NotifySendReady(ctx_ptr);
+                        }
                     }
                     if (!is_ok) {
                         // only this client is closed. the server keeps running.

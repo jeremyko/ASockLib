@@ -520,7 +520,10 @@ protected :
             }
         }
         if (fdArray.revents & POLLWRNORM) {
-            return ClientSendPendingData();
+            if (!ClientSendPendingData()) {
+                return false;
+            }
+            NotifySendReady(&client_ctx_);
         }
         return true;
     }

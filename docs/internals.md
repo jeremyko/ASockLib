@@ -27,8 +27,9 @@ have CRLF line endings.
 | Client | one thread |
 
 User callbacks run in these threads. asock never holds a `ctx_lock` while it invokes one.
-With `SetServerThreadCount(1)` on windows, `LockCallback()` keeps the accept thread and the
-worker from invoking callbacks at the same time.
+On windows, several workers may handle one connection at the same time: one is receiving,
+others have completed a send. `LockCallback()` makes them invoke its callbacks one after
+another. With `SetServerThreadCount(1)`, this applies to all connections of the server.
 
 ## Locks
 
@@ -37,10 +38,11 @@ of one connection. It is held during the system call that sends.
 
 Take the locks in this order, never the other way round:
 
-1. the lock inside `ConnectionTable` or `TlsHandshakeTable`
-2. `ctx_lock`
+1. windows server: the lock of `LockCallback()`
+2. the lock inside `ConnectionTable` or `TlsHandshakeTable`
+3. `ctx_lock`
 
-So never call a function of these tables while holding a `ctx_lock`.
+So never call a function of these tables, or invoke a callback, while holding a `ctx_lock`.
 
 ## Lifetime of a Context
 
@@ -71,6 +73,10 @@ both are 0. `StopServer()` closes the sockets and waits for that.
    connection (Linux, macOS, all clients), or by an overlapped send (windows server).
 
 As soon as data waits, later packets wait behind it, so the order never changes.
+
+If `IsPendingSendFull()` refuses a packet, it notes that in the `Context`. The thread that has
+sent waiting data then calls `NotifySendReady()`, which invokes `OnSendReady()` once if there
+is enough room.
 
 ## TLS
 

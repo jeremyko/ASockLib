@@ -2231,6 +2231,298 @@ TEST_F(RegressionTest, ClientKeepsOrderIfPeerIsSlow) {
     client.Disconnect();
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// OnSendReady()
+////////////////////////////////////////////////////////////////////////////////
+// Sends many packets : stops if one is refused, and goes on in OnSendReady().
+class PacketStream {
+  public:
+    explicit PacketStream(size_t cnt) {
+        for (size_t i = 0; i < cnt; i++) {
+            packets_.push_back(MakePattern(i, (i % 3 == 0) ? 100000 : i));
+            expected += MakePacket(packets_.back());
+        }
+    }
+    void SendMore(const std::function<bool(const std::string&)>& send) {
+        for (; next_ < packets_.size(); next_++) {
+            if (!send(packets_[next_])) {
+                refused_cnt++;
+                return;
+            }
+        }
+    }
+    std::string expected;
+    std::atomic<int> refused_cnt{0};
+  private:
+    std::vector<std::string> packets_;
+    size_t next_{0};
+};
+
+// Counts callbacks that run at the same time as another one.
+class OverlapChecker {
+  public:
+    void Run(const std::function<void()>& callback) {
+        if (is_running_.exchange(true)) {
+            overlap_cnt++;
+        }
+        callback();
+        is_running_ = false;
+    }
+    std::atomic<int> overlap_cnt{0};
+  private:
+    std::atomic<bool> is_running_{false};
+};
+
+TEST_F(RegressionTest, SendReadyServer) {
+    const int port = FreePort();
+    PacketStream stream(300);
+    OverlapChecker checker;
+    std::atomic<int> ready_cnt{0};
+    std::atomic<bool> is_disconnected{false};
+    ASockTcpServer server;
+    const auto send_more = [&](Context* ctx_ptr) {
+        stream.SendMore([&](const std::string& data) {
+            return server.SendData(ctx_ptr, data.data(), data.length());
+        });
+    };
+    server.SetMaxPendingSendSize(1024 * 1024);
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        checker.Run([&] { send_more(ctx_ptr); });
+    });
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        checker.Run([] { SleepMs(1); });
+        return true;
+    });
+    EXPECT_FALSE(server.SetCbOnSendReady(nullptr));
+    EXPECT_TRUE(server.SetCbOnSendReady([&](Context* ctx_ptr) {
+        ready_cnt++;
+        checker.Run([&] { send_more(ctx_ptr); });
+    }));
+    server.SetCbOnClientDisconnected([&](Context*) {
+        checker.Run([] {});
+        is_disconnected = true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    // The receive callback is running very often meanwhile.
+    std::atomic<bool> is_stop{false};
+    std::thread sender([&] {
+        while (!is_stop) {
+            peer.Send(MakePacket("x"));
+            SleepMs(1);
+        }
+    });
+    EXPECT_TRUE(RecvSlowly(peer, stream.expected.length()) == stream.expected);
+    is_stop = true;
+    sender.join();
+    peer.Close();
+    EXPECT_TRUE(WaitFor([&] { return is_disconnected.load(); }));
+    EXPECT_GT(ready_cnt, 0);
+    EXPECT_EQ(ready_cnt, stream.refused_cnt); // once for every refused packet
+    EXPECT_EQ(checker.overlap_cnt, 0);
+    server.StopServer();
+}
+
+TEST_F(RegressionTest, SendReadyClient) {
+    class StreamClient : public ASockTcpClient {
+      public:
+        explicit StreamClient(PacketStream& stream) : stream_(stream) {}
+        ~StreamClient() override { Disconnect(); }
+        void SendMore() {
+            stream_.SendMore([this](const std::string& data) {
+                return SendToServer(data.data(), data.length());
+            });
+        }
+        std::atomic<int> ready_cnt{0};
+      private:
+        void OnSendReady(Context*) override {
+            ready_cnt++;
+            SendMore();
+        }
+        bool OnRecvedCompleteData(Context*, const char* const, size_t) override {
+            SendMore();
+            return true;
+        }
+        PacketStream& stream_;
+    };
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    PacketStream stream(300);
+    StreamClient client(stream);
+    client.SetMaxPendingSendSize(1024 * 1024);
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Send(MakePacket("go"));
+    EXPECT_TRUE(RecvSlowly(peer, stream.expected.length()) == stream.expected);
+    EXPECT_GT(client.ready_cnt, 0);
+    EXPECT_EQ(client.ready_cnt, stream.refused_cnt);
+    client.Disconnect();
+}
+
+// Another thread sends, and waits for the callback after each refused packet. The callback
+// must not get lost, even if the waiting data is sent while the packet is being refused.
+TEST_F(RegressionTest, SendReadyWakesUpOtherThread) {
+    const int port = FreePort();
+    std::atomic<uint64_t> id{0};
+    std::atomic<int> ready_cnt{0};
+    ASockTcpServer server;
+    server.SetMaxPendingSendSize(1); // refuses every packet while anything is waiting
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { id = ctx_ptr->connection_id; });
+    server.SetCbOnSendReady([&](Context*) { ready_cnt++; });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    PacketStream stream(500);
+    std::atomic<bool> is_lost{false};
+    std::thread sender([&] {
+        while (!is_lost) {
+            const int refused_cnt = stream.refused_cnt;
+            stream.SendMore([&](const std::string& data) {
+                return server.SendDataById(id, data.data(), data.length());
+            });
+            if (stream.refused_cnt == refused_cnt) {
+                return; // everything was sent
+            }
+            is_lost = !WaitFor([&] { return ready_cnt == stream.refused_cnt; }, 2000);
+        }
+    });
+    EXPECT_TRUE(RecvSlowly(peer, stream.expected.length()) == stream.expected);
+    sender.join();
+    EXPECT_FALSE(is_lost);
+    EXPECT_GT(stream.refused_cnt, 0);
+    server.StopServer();
+}
+
+TEST_F(RegressionTest, SendReadyWaitsForEnoughRoom) {
+    const int port = FreePort();
+    const size_t max_size = 1024 * 1024;
+    std::atomic<uint64_t> id{0};
+    std::atomic<int> ready_cnt{0};
+    std::atomic<size_t> ready_size{0};
+    ASockTcpServer server;
+    server.SetMaxPendingSendSize(max_size);
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { id = ctx_ptr->connection_id; });
+    server.SetCbOnSendReady([&](Context* ctx_ptr) {
+        ready_size = ctx_ptr->pending_send_size.load();
+        ready_cnt++;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    const std::function<bool(const std::string&)> send = [&](const std::string& data) {
+        return server.SendDataById(id, data.data(), data.length());
+    };
+    // Nothing was refused : not invoked, although data was waiting.
+    size_t size = 0;
+    std::string expected;
+    const std::string data(100000, 'a');
+    const auto fill_socket_buffer = [&] {
+        expected.clear();
+        for (int i = 0; i < 1000 && server.GetPendingSendSizeById(id, &size) && size == 0; i++) {
+            EXPECT_TRUE(send(data));
+            expected += MakePacket(data);
+            SleepMs(1);
+        }
+    };
+    fill_socket_buffer();
+    EXPECT_GT(size, 0u);
+    EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+    EXPECT_TRUE(WaitFor([&] { return server.GetPendingSendSizeById(id, &size) && size == 0; }));
+    SleepMs(50);
+    EXPECT_EQ(ready_cnt, 0);
+    // The limit was reached : invoked if half of it is free again.
+    // The system may still take some of the waiting data : repeat it until it does not.
+    int former_cnt = 0;
+    expected.clear();
+    do {
+        former_cnt = ready_cnt;
+        expected += SendUntilRefused(send, 10000, 100000);
+        SleepMs(50);
+    } while (ready_cnt != former_cnt);
+    ASSERT_FALSE(expected.empty());
+    EXPECT_FALSE(send(data)); // refused again : still invoked only once
+    SleepMs(50);
+    EXPECT_EQ(ready_cnt, former_cnt);
+    EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+    EXPECT_TRUE(WaitFor([&] { return server.GetPendingSendSizeById(id, &size) && size == 0; }));
+    EXPECT_TRUE(WaitFor([&] { return ready_cnt == former_cnt + 1; }));
+    EXPECT_LE(ready_size, max_size / 2);
+    // A large packet : not much is waiting, but it is accepted only if nothing is waiting.
+    fill_socket_buffer();
+    const std::string large(max_size, 'b');
+    EXPECT_FALSE(send(large));
+    EXPECT_TRUE(RecvAll(peer, expected.length()) == expected);
+    EXPECT_TRUE(WaitFor([&] { return ready_cnt == former_cnt + 2; }));
+    EXPECT_EQ(ready_size, 0u);
+    EXPECT_TRUE(send(large));
+    EXPECT_TRUE(RecvAll(peer, MakePacket(large).length()) == MakePacket(large));
+    // The connection is lost : not invoked any more.
+    do {
+        former_cnt = ready_cnt;
+        SendUntilRefused(send, 10000, 100000);
+        SleepMs(50);
+    } while (ready_cnt != former_cnt);
+    peer.CloseHard();
+    EXPECT_TRUE(WaitFor([&] { return server.GetCountOfClients() == 0; }));
+    SleepMs(50);
+    EXPECT_EQ(ready_cnt, former_cnt);
+    server.StopServer();
+}
+
+// Closing the connection within the callback
+TEST_F(RegressionTest, DisconnectInSendReady) {
+    const int port = FreePort();
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<int> ready_cnt{0};
+    ASockTcpServer server;
+    server.SetMaxPendingSendSize(1024 * 1024);
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    std::atomic<bool> is_refused{false};
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        is_refused = !SendUntilRefused([&](const std::string& data) {
+            return server.SendData(ctx_ptr, data.data(), data.length());
+        }, 10000, 100000).empty();
+    });
+    server.SetCbOnClientDisconnected([&](Context*) { disconnected_cnt++; });
+    server.SetCbOnSendReady([&](Context* ctx_ptr) {
+        ready_cnt++;
+        EXPECT_TRUE(server.DisconnectById(ctx_ptr->connection_id));
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return is_refused.load(); }));
+    RecvAll(peer, 100 * 1024 * 1024); // until the server closes the connection
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
+    EXPECT_EQ(ready_cnt, 1);
+    server.StopServer();
+
+    const unsigned short client_port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(client_port));
+    ASockTcpClient client;
+    client.SetMaxPendingSendSize(1024 * 1024);
+    client.SetCbOnSendReady([&](Context*) {
+        ready_cnt++;
+        client.Disconnect();
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, client_port));
+    RawSocket client_peer(listener.Accept());
+    ASSERT_FALSE(SendUntilRefused([&](const std::string& data) {
+        return client.SendToServer(data.data(), data.length());
+    }, 10000, 100000).empty());
+    RecvAll(client_peer, 100 * 1024 * 1024);
+    EXPECT_TRUE(WaitFor([&] { return !client.IsConnected(); }));
+    EXPECT_EQ(ready_cnt, 2);
+    client.Disconnect();
+}
+
 // The data of the callback stays valid until the callback returns.
 TEST_F(RegressionTest, DataIsValidAfterDisconnectInCallback) {
     const unsigned short port = FreePort();

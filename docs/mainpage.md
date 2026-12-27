@@ -20,6 +20,7 @@ callback. If both are there, only the callback that was set is invoked.
 | `OnRecvedCompleteData()` | `SetCbOnRecvedCompletePacket()` | for every packet |
 | `OnClientConnected()` | `SetCbOnClientConnected()` | server: new client |
 | `OnClientDisconnected()` | `SetCbOnClientDisconnected()` | server: a connection was closed |
+| `OnSendReady()` | `SetCbOnSendReady()` | a packet was refused because too much data was waiting, now there is room again |
 | `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
 
 They are invoked by the threads of asock, for different clients at the same time. See

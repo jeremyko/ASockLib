@@ -501,13 +501,13 @@ private :
         return current_server;
     }
     //-------------------------------------------------------------------------
-    // Hold the result while a callback is running. With SetServerThreadCount(1), the
-    // accept thread and the worker thread must not invoke callbacks at the same time.
-    std::unique_lock<std::mutex> LockCallback() {
-        if (server_thread_cnt_ == 1) {
-            return std::unique_lock<std::mutex>(callback_lock_);
-        }
-        return std::unique_lock<std::mutex>();
+    // Hold the result while a callback of this connection is running. Several workers may
+    // handle one connection at the same time : one is receiving, others have completed a send.
+    // With SetServerThreadCount(1), the accept thread and the worker thread must not invoke any
+    // callbacks at the same time.
+    std::unique_lock<std::mutex> LockCallback(Context* ctx_ptr) {
+        return std::unique_lock<std::mutex>(
+            server_thread_cnt_ == 1 ? callback_lock_ : ctx_ptr->callback_lock);
     }
     //-------------------------------------------------------------------------
     // 0 : all operations are completed, the memory can be released.
@@ -735,7 +735,7 @@ private :
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
             client_cnt_--;
             if (!is_stopping_) {
-                std::unique_lock<std::mutex> callback_guard = LockCallback();
+                std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
                 CallbackScope callback_scope(ctx_ptr);
                 if (cb_on_client_disconnected_ != nullptr) {
                     cb_on_client_disconnected_(ctx_ptr);
@@ -913,6 +913,7 @@ private :
         ctx_ptr->send_ref_cnt = 0;
         ctx_ptr->recv_ref_cnt = 0;
         ctx_ptr->pending_send_size = 0;
+        ctx_ptr->is_send_refused = false;
         ctx_ptr->per_recv_io_ctx->wsabuf.buf = NULL;
         ctx_ptr->per_recv_io_ctx->wsabuf.len = 0;
         ctx_ptr->per_recv_io_ctx->io_type = EnumIOType::IO_UNKNOWN;
@@ -1104,7 +1105,7 @@ private :
             // 사용자가 콜백에서 send를 시도할수 있기 때문.
             DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
             { //lock scope
-                std::unique_lock<std::mutex> callback_guard = LockCallback();
+                std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
                 CallbackScope callback_scope(ctx_ptr);
                 if (cb_on_client_connected_ != nullptr) {
                     cb_on_client_connected_(ctx_ptr);
@@ -1210,7 +1211,7 @@ private :
         }
         bool is_ok = false;
         { //lock scope
-            std::unique_lock<std::mutex> callback_guard = LockCallback();
+            std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
             is_ok = RecvData(worker_index, ctx_ptr, bytes_transferred);
         }
         // Continue to receive messages.
@@ -1262,6 +1263,15 @@ private :
             return;
         }
         ReleaseSendIoData(ctx_ptr, per_io_ctx);
+        bool is_send_ready = false;
+        { //lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            is_send_ready = IsSendReady(ctx_ptr);
+        }
+        if (is_send_ready) { // otherwise do not wait for a running callback
+            std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
+            NotifySendReady(ctx_ptr);
+        }
     }
 
 private :
@@ -1278,8 +1288,6 @@ private :
     /// Inheritance usage : override this to be notified of closed connections.
     /// TCP, TLS, IPC only. Invoked once, whoever closed the connection, but not by StopServer().
     /// Sending fails already. The Context is used for another client afterwards : forget it.
-    /// On windows, a receive callback of the same client may still be running in another thread
-    /// if sending to it has failed.
     virtual void    OnClientDisconnected(Context* /*ctx_ptr*/) {}
 };
 } //namaspace

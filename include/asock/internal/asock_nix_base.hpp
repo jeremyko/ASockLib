@@ -161,7 +161,7 @@ public :
     /// Data waits if the peer receives more slowly than you send.
     /// If a packet does not fit, SendData(), SendDataById() and SendToServer() return
     /// false and nothing of this packet is sent. The connection stays open : try again
-    /// later, drop the packet or close the connection.
+    /// in OnSendReady(), drop the packet or close the connection.
     /// If nothing is waiting, a packet is always accepted, even if it is larger.
     /// Call this before running the server / connecting the client.
     /// @param max_pending_send_size  bytes. Default : DEFAULT_MAX_PENDING_SEND_SIZE.
@@ -221,6 +221,21 @@ public :
         return true;
     }
 
+    //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for sending again after a packet was refused.
+    /// It is invoked instead of OnSendReady(), see there for the details.
+    /// Call this before running the server / connecting the client.
+    /// @return false if cb is null
+    bool SetCbOnSendReady(std::function<void(Context*)> cb) {
+        if(cb != nullptr) {
+            cb_on_send_ready_ = cb;
+        } else {
+            err_msg_ = "callback is null";
+            return false;
+        }
+        return true;
+    }
+
 private:
     /// @cond INTERNAL
     //size_t            max_event_  {0};
@@ -230,6 +245,8 @@ private:
     SendDataChecker      send_data_checker_; // server only
     // nullptr : OnRecvedCompleteData() is invoked instead.
     std::function<bool(Context*,const char* const,size_t)> cb_on_recved_complete_packet_{nullptr};
+    // nullptr : OnSendReady() is invoked instead.
+    std::function<void(Context*)> cb_on_send_ready_ {nullptr};
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held. TCP, IPC only.
@@ -499,6 +516,17 @@ private:
         return false;
     }
 
+    /// Inheritance usage : override this to go on sending after a packet was refused.
+    /// TCP, TLS, IPC only. SendData(), SendDataById() or SendToServer() has returned false because
+    /// too much data was waiting, and now there is room again : not more than half of the limit
+    /// is waiting, see SetMaxPendingSendSize(). Invoked once, until a packet is refused again.
+    /// If a large packet is refused although less than half was waiting, this is invoked when
+    /// nothing is waiting any more : then every packet is accepted.
+    /// Never invoked at the same time as another callback of this connection, and not after it
+    /// was closed. If you send from your own thread, it may be invoked before the function that
+    /// refused the packet has returned there.
+    virtual void OnSendReady(Context*) {}
+
 protected :
     /// @cond INTERNAL
     // Server only : the connected clients. Needs map_lock_ of the server while it is running.
@@ -586,7 +614,8 @@ protected :
 
     //-------------------------------------------------------------------------
     // ctx_lock must be held. Must be checked before a packet is accepted.
-    // Would a packet of this length exceed the limit of SetMaxPendingSendSize()?
+    // Would a packet of this length exceed the limit of SetMaxPendingSendSize()? If so, it is
+    // refused, and OnSendReady() is invoked later.
     // Never if nothing is waiting.
     bool IsPendingSendFull(Context* ctx_ptr, size_t len) {
         const size_t pending_size = ctx_ptr->pending_send_size;
@@ -600,6 +629,12 @@ protected :
             return false;
         }
         err_msg_ = "send error [too much data is waiting to be sent]";
+        if (sock_usage_ != SOCK_USAGE_UDP_SERVER && sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
+            // If it was refused although there is much room, wait until nothing is waiting.
+            const size_t half_size = max_pending_send_size_ / 2;
+            ctx_ptr->is_send_refused = true;
+            ctx_ptr->send_ready_size = pending_size > half_size ? half_size : 0;
+        }
         return true;
     }
 
@@ -698,6 +733,7 @@ protected :
         }
         ctx_ptr->is_sent_pending = false;
         ctx_ptr->pending_send_size = 0;
+        ctx_ptr->is_send_refused = false;
     }
 
     //-------------------------------------------------------------------------
@@ -906,6 +942,35 @@ protected :
             }
         } //while
         return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held
+    // Was a packet refused, and is there room again?
+    static bool IsSendReady(Context* ctx_ptr) {
+        return ctx_ptr->is_send_refused && ctx_ptr->is_connected &&
+               !ctx_ptr->is_disconnect_requested &&
+               ctx_ptr->pending_send_size <= ctx_ptr->send_ready_size;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must not be held. Call this after waiting data was sent. Only the thread that
+    // may invoke the callbacks of this connection calls it.
+    // Invokes the callback if IsSendReady().
+    void NotifySendReady(Context* ctx_ptr) {
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (!IsSendReady(ctx_ptr)) {
+                return;
+            }
+            ctx_ptr->is_send_refused = false; // the callback may send, and be refused again
+        }
+        CallbackScope callback_scope(ctx_ptr);
+        if (cb_on_send_ready_ != nullptr) {
+            cb_on_send_ready_(ctx_ptr);
+        } else {
+            OnSendReady(ctx_ptr);
+        }
     }
 
     //-------------------------------------------------------------------------

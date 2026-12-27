@@ -288,7 +288,10 @@ private :
             }
         }
         if (is_writable) {
-            return SendPendingData(&client_ctx_);
+            if (!SendPendingData(&client_ctx_)) {
+                return false;
+            }
+            NotifySendReady(&client_ctx_);
         }
         return true;
     }

@@ -651,6 +651,45 @@ TEST_F(TlsSocketTest, PendingSendLimit) {
     client.Disconnect();
 }
 
+// Sends more than the limit : goes on in the callback whenever a packet was refused.
+TEST_F(TlsSocketTest, SendReady) {
+    const int packet_cnt = 300;
+    const std::string data(100000, 'x');
+    int sent_cnt = 0;
+    std::atomic<int> refused_cnt{0};
+    std::atomic<int> ready_cnt{0};
+    EchoServer echo;
+    const std::function<void(asock::Context*)> send_more = [&](asock::Context* ctx_ptr) {
+        for (; sent_cnt < packet_cnt; sent_cnt++) {
+            if (!echo.server.SendData(ctx_ptr, data.data(), data.size())) {
+                refused_cnt++;
+                return;
+            }
+        }
+    };
+    echo.server.SetMaxPendingSendSize(1024 * 1024);
+    echo.server.SetCbOnClientConnected(send_more);
+    echo.server.SetCbOnSendReady([&](asock::Context* ctx_ptr) {
+        ready_cnt++;
+        send_more(ctx_ptr);
+    });
+    Run(echo);
+    std::atomic<int> recv_cnt{0};
+    asock::ASockTlsClient client;
+    client.SetCbOnRecvedCompletePacket([&](asock::Context*, const char* recved, size_t len) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_TRUE(std::string(recved, len) == data);
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == packet_cnt; }, 30000));
+    EXPECT_GT(ready_cnt, 0);
+    EXPECT_EQ(ready_cnt, refused_cnt);
+    client.Disconnect();
+    echo.server.StopServer(); // it still uses the variables above
+}
+
 // The first packets may arrive together with the end of the handshake.
 TEST_F(TlsSocketTest, SendsInConnectedCallback) {
     EchoServer echo;
