@@ -31,10 +31,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install googletest and OpenSSL
-        run: brew install googletest openssl@3
+        run: brew install googletest openssl
       - name: Build
         run: |
-          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DJEREMYKO_ASOCK_TLS=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DJEREMYKO_ASOCK_TLS=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl)" -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
           cmake --build out -j 3 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
       - name: Test

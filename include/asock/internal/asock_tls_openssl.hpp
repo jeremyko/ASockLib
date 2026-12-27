@@ -366,7 +366,7 @@ private :
         }
         ERR_clear_error();
         SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        return SSL_set1_host(ssl, server_name_.c_str()) == 1 &&
+        return X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), server_name_.c_str(), 0) == 1 &&
                SSL_set_tlsext_host_name(ssl, server_name_.c_str()) == 1;
     }
 };
