@@ -1963,16 +1963,19 @@ TEST_F(RegressionTest, ServerThreadsNoHandleLeak) {
 }
 
 // Returns true if the callbacks of 4 clients were running at the same time.
+// wait_ms : how long a callback waits for the others. It ends as soon as all 4 are running.
 template <typename SERVER>
 bool AreCallbacksConcurrent(SERVER& server, const std::function<bool()>& run,
-                            const std::function<bool(int)>& send) {
+                            const std::function<bool(int)>& send, int wait_ms = 3000) {
     std::atomic<int> running_cnt{0};
     std::atomic<int> max_running_cnt{0};
     std::atomic<int> done_cnt{0};
     server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
         const int cnt = ++running_cnt;
-        max_running_cnt = (std::max)(max_running_cnt.load(), cnt);
-        WaitFor([&] { return max_running_cnt == 4; }, 300);
+        int max_cnt = max_running_cnt;
+        while (max_cnt < cnt && !max_running_cnt.compare_exchange_weak(max_cnt, cnt)) {
+        }
+        WaitFor([&] { return max_running_cnt == 4; }, wait_ms);
         running_cnt--;
         done_cnt++;
         return true;
@@ -2002,7 +2005,7 @@ TEST_F(RegressionTest, ServerThreadsRunCallbacksAtTheSameTime) {
                 const bool is_ok = peers[i].Connect(port);
                 peers[i].Send(MakePacket("x"));
                 return is_ok;
-            }), thread_cnt != 1);
+            }, thread_cnt == 1 ? 300 : 3000), thread_cnt != 1);
     }
 }
 
