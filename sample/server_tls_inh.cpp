@@ -41,7 +41,7 @@ class Server : public asock::ASockTlsServer {
 Server* Server::this_instance_ = nullptr;
 
 ///////////////////////////////////////////////////////////////////////////////
-// See sample/README for how to create the files.
+// See sample/readme.md for how to create the files.
 int main(int argc, char* argv[]) {
     if(argc != 3) {
         std::cerr << "usage: server_tls_inh cert.pem key.pem\n";

@@ -37,7 +37,7 @@ class Client : public asock::ASockTlsClient {
 Client* Client::this_instance_ = nullptr;
 
 ///////////////////////////////////////////////////////////////////////////////
-// See sample/README for how to create the file.
+// See sample/readme.md for how to create the file.
 int main(int argc, char* argv[]) {
     if(argc != 3) {
         std::cerr << "usage: client_tls_inh ca.pem server_name\n";
