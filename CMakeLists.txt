@@ -20,6 +20,16 @@ include(GNUInstallDirs)
 add_library(asock INTERFACE)
 add_library(asock::asock ALIAS asock)
 
+# ------------------------------------------------------------------------- tls
+# off by default : needs OpenSSL
+option(JEREMYKO_ASOCK_TLS "Add the target asock::tls" OFF)
+if(JEREMYKO_ASOCK_TLS)
+  find_package(OpenSSL 3.0 REQUIRED)
+  add_library(asock_tls INTERFACE)
+  add_library(asock::tls ALIAS asock_tls)
+  target_link_libraries(asock_tls INTERFACE asock OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 # --------------------------------------------------------------------- testing
 option(JEREMYKO_ASOCK_BUILD_TESTS "Build tests" ${JEREMYKO_ASOCK_IS_MAIN})
 if(JEREMYKO_ASOCK_BUILD_TESTS)

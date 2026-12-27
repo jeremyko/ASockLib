@@ -28,6 +28,7 @@ SOFTWARE.
 #include <cstdint>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -156,6 +157,35 @@ inline std::vector<char>& GetSendBatchBuffer() {
 }
 
 //-----------------------------------------------------------------------------
+enum class EnumTlsResult {
+    TLS_OK,
+    TLS_NEED_MORE, // more data of the peer is necessary
+    TLS_CLOSED,    // the peer closed the connection properly
+    TLS_FAILED
+};
+
+// Encrypts and decrypts the data of one connection.
+// It never uses the socket : asock receives and sends the encrypted data.
+// After every call, there may be data for the peer, see TakeEncrypted().
+// Not thread safe : ctx_lock must be held.
+class TlsSession {
+public :
+    virtual ~TlsSession() {}
+    // TLS_OK : the handshake is completed (and the certificate of the server is valid).
+    virtual EnumTlsResult Handshake() = 0;
+    // Hands over data that was received from the socket.
+    virtual bool PutEncrypted(const char* data, size_t len) = 0;
+    // Call this until it does not return TLS_OK : nobody reports the rest.
+    virtual EnumTlsResult Decrypt(char* buffer, size_t buffer_len, size_t* decrypted_len) = 0;
+    virtual bool Encrypt(const char* data, size_t len) = 0;
+    // Appends the data that must be sent to the peer, in this order.
+    virtual bool TakeEncrypted(std::vector<char>* encrypted) = 0;
+    // Tells the peer that no more data follows.
+    virtual void Close() = 0;
+    virtual std::string GetErrMsg() const = 0;
+};
+
+//-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__ 
 typedef struct  sockaddr_un SOCKADDR_UN ;
 typedef         socklen_t   SOCKLEN_T ;
@@ -188,6 +218,7 @@ typedef struct _Context_ {
     // Set for each client connection of a TCP, IPC server. It is never used again, not
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t        connection_id {0};
+    std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
 } Context ;
 #endif //__APPLE__ , __linux__
 
@@ -241,6 +272,7 @@ typedef struct _Context_ {
     // Set for each client connection of a TCP, IPC server. It is never used again, not
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t     connection_id {0};
+    std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
 } Context ;
 
 #endif //WIN32
