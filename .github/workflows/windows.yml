@@ -1,0 +1,48 @@
+# Builds and runs the tests on Windows.
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [Debug, Release]
+    name: ${{ matrix.config }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install googletest
+        run: vcpkg install gtest:x64-windows
+      # Without the toolchain file, the Debug tests may get the Release gtest.dll and crash.
+      - name: Build
+        run: |
+          cmake -S . -B out -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+          cmake --build out --config ${{ matrix.config }} --parallel 4 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+      - name: Test
+        run: |
+          set -o pipefail
+          ./out/test/${{ matrix.config }}/buffertest 2>&1 | tee test.log
+          ./out/test/${{ matrix.config }}/asocktest 2>&1 | tee -a test.log
+          ./out/test/${{ matrix.config }}/regressiontest 2>&1 | tee -a test.log
+          ./out/test/${{ matrix.config }}/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
+      # Shown on the summary page of the run.
+      - name: Summary
+        if: always()
+        run: |
+          touch build.log test.log
+          grep -hE 'error [A-Z]+[0-9]+|^\[  (PASSED|FAILED)|: Failure' build.log test.log | tr -d '\r' | sort | uniq -c | head -40 > summary.txt
+          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=${{ matrix.config }}::$(sed 's/$/%0A/' summary.txt | tr -d '\n')"

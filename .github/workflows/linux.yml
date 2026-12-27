@@ -1,0 +1,59 @@
+# Builds and runs the tests on Linux.
+name: Linux
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: normal
+            flags: ""
+            filter: "*"
+          - name: address-sanitizer
+            flags: -fsanitize=address,undefined
+            filter: "*"
+          # That test destroys a running server on purpose, which is reported as a race.
+          - name: thread-sanitizer
+            flags: -fsanitize=thread
+            filter: "*-*DestroyServerWithoutStop"
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install googletest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtest-dev
+      # The thread sanitizer does not start if the addresses are too random.
+      - name: Reduce address randomization
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Build
+        run: |
+          cmake -S . -B out -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+          cmake --build out -j 4 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+      - name: Test
+        run: |
+          set -o pipefail
+          ./out/test/buffertest 2>&1 | tee test.log
+          ./out/test/asocktest 2>&1 | tee -a test.log
+          ./out/test/regressiontest --gtest_filter="${{ matrix.filter }}" 2>&1 | tee -a test.log
+          ./out/test/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
+      # Shown on the summary page of the run.
+      - name: Summary
+        if: always()
+        run: |
+          touch build.log test.log
+          grep -hE 'error:|^\[  (PASSED|FAILED)|: Failure|SUMMARY: ' build.log test.log | sort | uniq -c | head -40 > summary.txt
+          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=${{ matrix.name }}::$(sed 's/$/%0A/' summary.txt | tr -d '\n')"
