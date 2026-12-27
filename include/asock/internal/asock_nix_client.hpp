@@ -119,10 +119,12 @@ private :
         std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
         client_ctx_.is_connected = false;
         if(client_ctx_.socket >= 0 ) {
+            CloseTls(&client_ctx_);
             close(client_ctx_.socket);
         }
         // Must be reset, otherwise a reused fd of someone else is closed later.
         client_ctx_.socket = -1;
+        client_ctx_.tls.reset();
         ClearPendingSend(&client_ctx_);
     }
 
@@ -186,7 +188,8 @@ private :
     //-------------------------------------------------------------------------
     void ClientThreadRoutine(){
         client_thread_id_ = std::this_thread::get_id();
-        bool is_ok = true;
+        // Data that arrived together with the end of the handshake : no event reports it.
+        bool is_ok = client_ctx_.tls == nullptr || HandleDecryptedData(&client_ctx_);
         while(is_connected_ && is_ok) {
             is_ok = ProcessEvent();
         } //while
@@ -319,6 +322,8 @@ private :
                        std::string(client_ctx_.recv_buffer.GetErrMsg());
             return false;
         }
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
             result = connect(client_ctx_.socket,(SOCKADDR*)&ipc_conn_addr_,
@@ -343,19 +348,15 @@ private :
             }
         }
         if (result == 0) {
-            return RunClientThread();
+            return StartTls(deadline) && RunClientThread();
         }
         // poll : unlike select there is no FD_SETSIZE limit
         struct pollfd poll_fd;
         poll_fd.fd = client_ctx_.socket;
         poll_fd.events = POLLOUT;
-        const std::chrono::steady_clock::time_point deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
         do {
-            long long remained_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                deadline - std::chrono::steady_clock::now()).count();
             poll_fd.revents = 0;
-            result = poll(&poll_fd, 1, remained_ms > 0 ? (int)remained_ms : 0);
+            result = poll(&poll_fd, 1, GetRemainedMs(deadline));
         } while (result < 0 && errno == EINTR);
         if (result == 0 ) {
             err_msg_ = "connect timeout";
@@ -374,7 +375,90 @@ private :
             err_msg_ = "connect error [" + std::string(strerror(socketerror)) + "]";
             return false;
         }
-        return RunClientThread();
+        return StartTls(deadline) && RunClientThread();
+    }
+
+    //-------------------------------------------------------------------------
+    static int GetRemainedMs(const std::chrono::steady_clock::time_point& deadline) {
+        long long remained_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now()).count();
+        return remained_ms > 0 ? (int)remained_ms : 0;
+    }
+
+    //-------------------------------------------------------------------------
+    // Waits until the handshake is completed. Does nothing without TLS.
+    // The client thread is not running yet.
+    bool StartTls(const std::chrono::steady_clock::time_point& deadline) {
+        if (!InitTls() || !CreateTlsSession(&client_ctx_.tls)) {
+            return false;
+        }
+        if (client_ctx_.tls == nullptr) {
+            return true;
+        }
+        std::vector<char> to_send;
+        size_t sent_len = 0;
+        while (true) {
+            const EnumTlsResult result = client_ctx_.tls->Handshake();
+            if (!client_ctx_.tls->TakeEncrypted(&to_send)) {
+                err_msg_ = client_ctx_.tls->GetErrMsg();
+                return false;
+            }
+            while (sent_len < to_send.size()) {
+                const ssize_t len = send(client_ctx_.socket, to_send.data() + sent_len,
+                                         to_send.size() - sent_len, SEND_FLAGS);
+                if (len > 0) {
+                    sent_len += len;
+                } else if (result == EnumTlsResult::TLS_FAILED) {
+                    break; // the reason is more important than this error
+                } else if (!WaitForHandshake(POLLOUT, deadline, "send")) {
+                    return false;
+                }
+            }
+            if (result == EnumTlsResult::TLS_OK) {
+                return true;
+            }
+            if (result != EnumTlsResult::TLS_NEED_MORE) {
+                err_msg_ = client_ctx_.tls->GetErrMsg();
+                return false;
+            }
+            char encrypted[TLS_RECV_LEN];
+            ssize_t recved_len = 0;
+            while ((recved_len = recv(client_ctx_.socket, encrypted, sizeof(encrypted), 0)) < 0) {
+                if (!WaitForHandshake(POLLIN, deadline, "recv")) {
+                    return false;
+                }
+            }
+            if (recved_len == 0) {
+                err_msg_ = "tls handshake error [disconnected by the server]";
+                return false;
+            }
+            if (!client_ctx_.tls->PutEncrypted(encrypted, recved_len)) {
+                err_msg_ = client_ctx_.tls->GetErrMsg();
+                return false;
+            }
+        } //while
+    }
+
+    //-------------------------------------------------------------------------
+    // send or recv has just failed : errno is its result.
+    bool WaitForHandshake(short events, const std::chrono::steady_clock::time_point& deadline,
+                          const char* what) {
+        if (errno == EINTR) {
+            return true;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            err_msg_ = std::string("tls handshake ") + what + " error [" + strerror(errno) + "]";
+            return false;
+        }
+        struct pollfd poll_fd;
+        poll_fd.fd = client_ctx_.socket;
+        poll_fd.events = events;
+        poll_fd.revents = 0;
+        if (poll(&poll_fd, 1, GetRemainedMs(deadline)) == 0) {
+            err_msg_ = "tls handshake timeout";
+            return false;
+        }
+        return true;
     }
 };
 } //namespace

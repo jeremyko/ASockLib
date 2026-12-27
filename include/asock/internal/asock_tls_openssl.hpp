@@ -29,6 +29,10 @@ SOFTWARE.
 #include <string>
 #include <vector>
 #include "asock_comm.hpp"
+#ifdef WIN32
+#include <wincrypt.h> // must be included before OpenSSL
+#pragma comment(lib, "crypt32.lib")
+#endif
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -46,10 +50,12 @@ typedef struct _TLS_SERVER_OPTIONS_ {
     std::string cert_file;
     // PEM file : the private key of the certificate, without a passphrase.
     std::string key_file;
+    // A client that does not complete the handshake within this time is disconnected.
+    int handshake_timeout_secs {10};
 } TlsServerOptions;
 
 typedef struct _TLS_CLIENT_OPTIONS_ {
-    // PEM file : the CA certificates to trust. Empty : the default ones of OpenSSL.
+    // PEM file : the CA certificates to trust. Empty : the ones that the system trusts.
     std::string ca_file;
     // The host name or ip address that the certificate of the server must contain.
     std::string server_name;
@@ -133,6 +139,13 @@ public :
             err_msg_ = "tls error [memory BIO read]";
             return false;
         }
+        if (len > MAX_BIO_LEN) {
+            // The BIO would keep the memory of a big packet until the connection is closed.
+            BIO* new_bio = BIO_new(BIO_s_mem());
+            if (new_bio != nullptr) {
+                SSL_set0_wbio(ssl_, new_bio);
+            }
+        }
         return true;
     }
 
@@ -152,6 +165,7 @@ public :
     }
 
 private :
+    static const size_t MAX_BIO_LEN = 128 * 1024;
     SSL*        ssl_;
     bool        is_failed_ {false};
     std::string err_msg_;
@@ -235,7 +249,7 @@ public :
         }
         SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
         const int result = options.ca_file.empty() ?
-            SSL_CTX_set_default_verify_paths(ssl_ctx_) :
+            LoadSystemCa() :
             SSL_CTX_load_verify_file(ssl_ctx_, options.ca_file.c_str());
         if (result != 1) {
             return Fail("tls ca error [" + options.ca_file + " : ");
@@ -298,6 +312,33 @@ private :
         // Otherwise OpenSSL waits for a passphrase on the terminal.
         SSL_CTX_set_default_passwd_cb(ssl_ctx_, NoPassphrase);
         return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // returns 1 if ok, like OpenSSL
+    int LoadSystemCa() {
+#ifdef WIN32
+        // OpenSSL does not know the certificates of windows.
+        HCERTSTORE system_store = CertOpenSystemStoreA(0, "ROOT");
+        if (system_store == NULL) {
+            return 0;
+        }
+        X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx_);
+        PCCERT_CONTEXT found = NULL;
+        while ((found = CertEnumCertificatesInStore(system_store, found)) != NULL) {
+            const unsigned char* data = found->pbCertEncoded;
+            X509* cert = d2i_X509(nullptr, &data, (long)found->cbCertEncoded);
+            if (cert != nullptr) {
+                X509_STORE_add_cert(store, cert);
+                X509_free(cert);
+            }
+        }
+        CertCloseStore(system_store, 0);
+        ERR_clear_error(); // unusable certificates are skipped
+        return 1;
+#else
+        return SSL_CTX_set_default_verify_paths(ssl_ctx_);
+#endif
     }
 
     //-------------------------------------------------------------------------

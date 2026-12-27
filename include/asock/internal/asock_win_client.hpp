@@ -66,19 +66,22 @@ public :
         }
         size_t total_len = len + HEADER_SIZE;
         size_t sent_len = 0;
-        if (sock_usage_ != SOCK_USAGE_UDP_CLIENT && !client_ctx_.is_sent_pending) {
+        if (sock_usage_ != SOCK_USAGE_UDP_CLIENT && !client_ctx_.is_sent_pending &&
+            client_ctx_.tls == nullptr) {
             sent_len = TrySendNow(client_ctx_.socket, header, data, len);
             if (sent_len == total_len) {
                 return true;
             }
         }
-        // The socket buffer is full, UDP, or an error : SendBuffer handles it.
+        // TLS, the socket buffer is full, UDP, or an error : SendBuffer handles it.
         char* data_buffer = new char[total_len];
         memcpy(data_buffer, (char*)&header, HEADER_SIZE);
         if (len > 0) {
             memcpy(data_buffer + HEADER_SIZE, data, len);
         }
-        bool is_ok = SendBuffer(data_buffer + sent_len, total_len - sent_len);
+        bool is_ok = client_ctx_.tls != nullptr ?
+                     EncryptAndSend(&client_ctx_, data_buffer, total_len) :
+                     SendBuffer(data_buffer + sent_len, total_len - sent_len);
         delete[] data_buffer;
         return is_ok;
     }
@@ -218,12 +221,14 @@ protected :
         std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
         client_ctx_.is_connected = false;
         if (client_ctx_.socket != INVALID_SOCKET) {
+            CloseTls(&client_ctx_);
             shutdown(client_ctx_.socket, SD_BOTH);
             if (0 != closesocket(client_ctx_.socket)) {
                 DBG_ELOG("close socket error! : " << WSAGetLastError());
             }
             client_ctx_.socket = INVALID_SOCKET;
         }
+        client_ctx_.tls.reset();
         ClearPendingSend(&client_ctx_);
     }
 
@@ -295,6 +300,8 @@ protected :
             return RunClientThread();
         }
 
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
             result = connect(client_ctx_.socket, (SOCKADDR*)&ipc_conn_addr_,
@@ -340,7 +347,80 @@ protected :
             err_msg_ = "connect error";
             return false;
         }
-        return RunClientThread();
+        return StartTls(deadline) && RunClientThread();
+    }
+    //-------------------------------------------------------------------------
+    // Waits until the handshake is completed. Does nothing without TLS.
+    // The client thread is not running yet.
+    bool StartTls(const std::chrono::steady_clock::time_point& deadline) {
+        if (!InitTls() || !CreateTlsSession(&client_ctx_.tls)) {
+            return false;
+        }
+        if (client_ctx_.tls == nullptr) {
+            return true;
+        }
+        client_ctx_.tls_recv_buffer.resize(TLS_RECV_LEN);
+        std::vector<char> to_send;
+        size_t sent_len = 0;
+        while (true) {
+            const EnumTlsResult result = client_ctx_.tls->Handshake();
+            if (!client_ctx_.tls->TakeEncrypted(&to_send)) {
+                err_msg_ = client_ctx_.tls->GetErrMsg();
+                return false;
+            }
+            while (sent_len < to_send.size()) {
+                const int len = send(client_ctx_.socket, to_send.data() + sent_len,
+                                     (int)(to_send.size() - sent_len), 0);
+                if (len != SOCKET_ERROR) {
+                    sent_len += len;
+                } else if (result == EnumTlsResult::TLS_FAILED) {
+                    break; // the reason is more important than this error
+                } else if (!WaitForHandshake(POLLWRNORM, deadline)) {
+                    return false;
+                }
+            }
+            if (result == EnumTlsResult::TLS_OK) {
+                return true;
+            }
+            if (result != EnumTlsResult::TLS_NEED_MORE) {
+                err_msg_ = client_ctx_.tls->GetErrMsg();
+                return false;
+            }
+            int recved_len = 0;
+            while ((recved_len = recv(client_ctx_.socket, client_ctx_.tls_recv_buffer.data(),
+                                      (int)TLS_RECV_LEN, 0)) == SOCKET_ERROR) {
+                if (!WaitForHandshake(POLLRDNORM, deadline)) {
+                    return false;
+                }
+            }
+            if (recved_len == 0) {
+                err_msg_ = "tls handshake error [disconnected by the server]";
+                return false;
+            }
+            if (!client_ctx_.tls->PutEncrypted(client_ctx_.tls_recv_buffer.data(), recved_len)) {
+                err_msg_ = client_ctx_.tls->GetErrMsg();
+                return false;
+            }
+        } //while
+    }
+    //-------------------------------------------------------------------------
+    // send or recv has just failed : WSAGetLastError() is its result.
+    bool WaitForHandshake(short events, const std::chrono::steady_clock::time_point& deadline) {
+        const int last_err = WSAGetLastError();
+        if (last_err != WSAEWOULDBLOCK) {
+            BuildErrMsgString(last_err);
+            return false;
+        }
+        const long long remained_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now()).count();
+        WSAPOLLFD fdArray = {};
+        fdArray.fd = client_ctx_.socket;
+        fdArray.events = events;
+        if (WSAPoll(&fdArray, 1, remained_ms > 0 ? (int)remained_ms : 0) == 0) {
+            err_msg_ = "tls handshake timeout";
+            return false;
+        }
+        return true;
     }
     //-------------------------------------------------------------------------
     bool RunClientThread() {
@@ -354,7 +434,8 @@ protected :
     //-------------------------------------------------------------------------
     void ClientThreadRoutine() {
         client_thread_id_ = std::this_thread::get_id();
-        bool is_ok = true;
+        // Data that arrived together with the end of the handshake : no event reports it.
+        bool is_ok = client_ctx_.tls == nullptr || HandleDecryptedData(&client_ctx_);
         while (is_connected_ && is_ok) {
             is_ok = ProcessEvent();
         }
@@ -410,6 +491,9 @@ protected :
     //-------------------------------------------------------------------------
     // returns false if the connection is closed or broken
     bool RecvFromServer() {
+        if (client_ctx_.tls != nullptr) {
+            return RecvEncryptedFromServer();
+        }
         CumBuffer* buffer = client_ctx_.GetBuffer();
         if (buffer->GetCumulatedLen() == 0) {
             // Start at the front again : otherwise only the space up to the end of
@@ -450,6 +534,25 @@ protected :
         DBG_LOG("client recved : " << ret <<" bytes");
         if (is_udp) {
             return RecvfromData(0, &client_ctx_, (DWORD)ret);
+        }
+        if (ret == 0) {
+            return false; //disconnected
+        }
+        return RecvData(0, &client_ctx_, (DWORD)ret);
+    }
+
+    //-------------------------------------------------------------------------
+    // TLS only. returns false if the connection is closed or broken
+    bool RecvEncryptedFromServer() {
+        const int ret = recv(client_ctx_.socket, client_ctx_.tls_recv_buffer.data(),
+                             (int)TLS_RECV_LEN, 0);
+        if (SOCKET_ERROR == ret) {
+            int last_err = WSAGetLastError();
+            if (last_err == WSAEWOULDBLOCK || last_err == WSAEINTR) {
+                return true;
+            }
+            BuildErrMsgString(last_err);
+            return false;
         }
         if (ret == 0) {
             return false; //disconnected

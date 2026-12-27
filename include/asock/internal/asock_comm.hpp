@@ -25,16 +25,19 @@ SOFTWARE.
 #ifndef ASOCKCOMM_HPP
 #define ASOCKCOMM_HPP
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string.h>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 //-----------------------------------------------------------------------------
@@ -185,6 +188,9 @@ public :
     virtual std::string GetErrMsg() const = 0;
 };
 
+// Encrypted data is received in pieces of this size (at most).
+const size_t TLS_RECV_LEN = 16 * 1024;
+
 //-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__ 
 typedef struct  sockaddr_un SOCKADDR_UN ;
@@ -219,6 +225,9 @@ typedef struct _Context_ {
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t        connection_id {0};
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
+    // Server only : the user does not know this connection until the handshake is completed.
+    bool is_tls_handshaking {false};
+    std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
 } Context ;
 #endif //__APPLE__ , __linux__
 
@@ -273,6 +282,10 @@ typedef struct _Context_ {
     // even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t     connection_id {0};
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
+    // Server only : the user does not know this connection until the handshake is completed.
+    bool is_tls_handshaking {false};
+    std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
+    std::vector<char> tls_recv_buffer; //must be valid until WSARecv completes
 } Context ;
 
 #endif //WIN32
@@ -391,6 +404,50 @@ public :
 private :
     std::mutex table_lock_;
     std::unordered_map<uint64_t, Context*> table_;
+};
+
+//-----------------------------------------------------------------------------
+// The clients of a server that did not complete the TLS handshake yet.
+// Without a time limit, clients that connect and do nothing would stay forever.
+class TlsHandshakeTable {
+public :
+    // Never call these while holding a ctx_lock (deadlock).
+    void Add(Context* ctx_ptr, int timeout_secs) {
+        std::lock_guard<std::mutex> lock(table_lock_);
+        ctx_ptr->tls_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
+        table_.insert(std::make_pair(ctx_ptr->tls_deadline, ctx_ptr));
+        count_ = table_.size();
+    }
+    // Must be called before the Context is reused or deleted.
+    void Remove(Context* ctx_ptr) {
+        std::lock_guard<std::mutex> lock(table_lock_);
+        table_.erase(std::make_pair(ctx_ptr->tls_deadline, ctx_ptr));
+        count_ = table_.size();
+    }
+    void Clear() {
+        std::lock_guard<std::mutex> lock(table_lock_);
+        table_.clear();
+        count_ = 0;
+    }
+    // Invokes disconnect(Context*) once for every client that took too long.
+    template <typename Func>
+    void DisconnectExpired(Func disconnect) {
+        if (count_ == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(table_lock_);
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        while (!table_.empty() && table_.begin()->first <= now) {
+            disconnect(table_.begin()->second);
+            table_.erase(table_.begin());
+        }
+        count_ = table_.size();
+    }
+private :
+    std::mutex table_lock_;
+    std::atomic<size_t> count_ {0};
+    std::set<std::pair<std::chrono::steady_clock::time_point, Context*>> table_; // oldest first
 };
 
 //-----------------------------------------------------------------------------

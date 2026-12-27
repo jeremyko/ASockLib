@@ -215,6 +215,7 @@ private:
     std::vector<std::thread> server_threads_ ;
     std::mutex        stop_lock_ ;
     ConnectionTable   connections_ ;
+    TlsHandshakeTable tls_handshakes_ ;
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::atomic<bool> is_need_server_run_ {true};
 #if defined __APPLE__ || defined __linux__
@@ -258,6 +259,7 @@ private:
             unlink(bound_ipc_path_.c_str());
             bound_ipc_path_.clear();
         }
+        tls_handshakes_.Clear();
         ClearClientCache();
         client_cnt_ = 0;
         if(listen_context_ptr_){
@@ -380,6 +382,7 @@ private:
             close(client_fd);
             return;
         }
+        bool is_ok = false;
         {//lock scope
             std::lock_guard<std::mutex> lock(client_context_ptr->ctx_lock);
             client_context_ptr->socket = client_fd;
@@ -389,6 +392,14 @@ private:
             client_context_ptr->kq_fd = loop->kq_fd;
 #endif
             client_context_ptr->is_connected = true;
+            is_ok = CreateTlsSession(&client_context_ptr->tls);
+            client_context_ptr->is_tls_handshaking = client_context_ptr->tls != nullptr;
+        }
+        if(!is_ok) {
+            ELOG(err_msg_);
+            PushClientContextToCache(client_context_ptr);
+            close(client_fd);
+            return;
         }
         {//lock scope
             std::lock_guard<std::mutex> lock(map_lock_);
@@ -409,6 +420,21 @@ private:
             close(client_fd);
             return;
         }
+        if(client_context_ptr->tls != nullptr) {
+            tls_handshakes_.Add(client_context_ptr, tls_handshake_timeout_secs_);
+            return; // see OnTlsHandshakeCompleted()
+        }
+        NotifyClientConnected(client_context_ptr);
+    }
+
+    //-------------------------------------------------------------------------
+    void OnTlsHandshakeCompleted(Context* client_context_ptr) override {
+        tls_handshakes_.Remove(client_context_ptr);
+        NotifyClientConnected(client_context_ptr);
+    }
+
+    //-------------------------------------------------------------------------
+    void NotifyClientConnected(Context* client_context_ptr) {
         ++client_cnt_;
         connections_.Add(client_context_ptr);
         // 202501 fix 
@@ -427,7 +453,13 @@ private:
             std::lock_guard<std::mutex> lock(client_ctx->ctx_lock);
             client_ctx->is_connected = false;
         }
-        client_cnt_--;
+        // The user does not know this connection if the handshake was not completed.
+        const bool is_notified = !client_ctx->is_tls_handshaking;
+        if (is_notified) {
+            client_cnt_--;
+        } else {
+            tls_handshakes_.Remove(client_ctx);
+        }
         // DBG_LOG(" socket : "<< client_ctx->socket 
         //  <<", connection closing ,graceful=" << (is_graceful ? "TRUE" : "FALSE"));
 
@@ -449,7 +481,9 @@ private:
         // The socket is closed after the callback :
         // the fd number must not be reused while the user is still referring to it.
         CallbackScope callback_scope(client_ctx);
-        if (cb_on_client_disconnected_ != nullptr) {
+        if (!is_notified) {
+            DBG_LOG("tls handshake was not completed");
+        } else if (cb_on_client_disconnected_ != nullptr) {
             cb_on_client_disconnected_(client_ctx);
         } else {
             OnClientDisconnected(client_ctx);
@@ -514,6 +548,10 @@ private:
             }
 #endif
             //DBG_LOG("--->> event count : " << event_cnt);
+            tls_handshakes_.DisconnectExpired([](Context* ctx_ptr) {
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                shutdown(ctx_ptr->socket, SHUT_RDWR); // wakes up the thread that handles it
+            });
             for (int i = 0; i < event_cnt; i++) {
 #ifdef __APPLE__
                 if (kq_events[i].filter == EVFILT_USER) {
@@ -717,6 +755,7 @@ protected :
     std::string server_ip_ ;
     std::string server_ipc_socket_path_ ="";
     int         server_port_ {-1};
+    int         tls_handshake_timeout_secs_ {10};
 
     //-------------------------------------------------------------------------
     bool RunServer() {
@@ -725,6 +764,9 @@ protected :
             return false;
         }
         StopServer(); // release the resources of a former run
+        if(!InitTls()) {
+            return false;
+        }
         if(!StartServer()) {
             StopServer();
             return false;

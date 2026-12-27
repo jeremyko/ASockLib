@@ -274,6 +274,61 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // Overridden by the TLS classes.
+    // Prepares the certificates. No other thread is running.
+    virtual bool InitTls() {
+        return true;
+    }
+    // tls stays nullptr without TLS. Called by several threads at once.
+    virtual bool CreateTlsSession(std::unique_ptr<TlsSession>* /*tls*/) {
+        return true;
+    }
+    // Server only. ctx_lock is not held.
+    virtual void OnTlsHandshakeCompleted(Context* /*ctx_ptr*/) {}
+
+    //-------------------------------------------------------------------------
+    // TLS only. ctx_lock must be held. Sends what the session has for the peer.
+    // returns false if the connection is broken
+    bool SendEncrypted(Context* ctx_ptr) {
+        std::vector<char> encrypted;
+        if (!ctx_ptr->tls->TakeEncrypted(&encrypted)) {
+            err_msg_ = ctx_ptr->tls->GetErrMsg();
+            shutdown(ctx_ptr->socket, SD_BOTH);
+            return false;
+        }
+        return encrypted.empty() || SendBatch(ctx_ptr, encrypted.data(), encrypted.size());
+    }
+
+    //-------------------------------------------------------------------------
+    // TLS only. ctx_lock must be held.
+    // The peer needs everything that was encrypted : if this fails, the connection is broken.
+    bool EncryptAndSend(Context* ctx_ptr, const char* data, size_t len) {
+        if (!ctx_ptr->tls->Encrypt(data, len)) {
+            err_msg_ = ctx_ptr->tls->GetErrMsg();
+            shutdown(ctx_ptr->socket, SD_BOTH);
+            return false;
+        }
+        return SendEncrypted(ctx_ptr);
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. Call this before closing the socket. Has no effect without TLS.
+    // Tells the peer that this is the end, if that is possible without waiting.
+    void CloseTls(Context* ctx_ptr) {
+        if (ctx_ptr->tls == nullptr || ctx_ptr->pending_send_size != 0) {
+            return;
+        }
+        std::vector<char> encrypted;
+        ctx_ptr->tls->Close();
+        if (ctx_ptr->tls->TakeEncrypted(&encrypted) && !encrypted.empty()) {
+            // The connection may be broken already : ignore errors.
+            if (send(ctx_ptr->socket, encrypted.data(), (int)encrypted.size(), 0) < 0) {
+                DBG_LOG("close_notify was not sent");
+            }
+        }
+    }
+
+    //-------------------------------------------------------------------------
     // ctx_lock must be held. Must be checked before a packet is accepted.
     bool IsPendingSendFull(Context* ctx_ptr, size_t len) {
         const size_t pending_size = ctx_ptr->pending_send_size;
@@ -370,7 +425,9 @@ protected :
         if (batch == nullptr || batch->empty()) {
             return true;
         }
-        const bool is_ok = SendBatch(ctx_ptr, batch->data(), batch->size());
+        const bool is_ok = ctx_ptr->tls != nullptr ?
+                           EncryptAndSend(ctx_ptr, batch->data(), batch->size()) :
+                           SendBatch(ctx_ptr, batch->data(), batch->size());
         batch->clear();
         return is_ok;
     }
@@ -395,10 +452,98 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // TLS only. Handles data that was received from the socket.
+    // returns false if this connection must be closed
+    bool HandleEncryptedData(Context* ctx_ptr, const char* data, size_t len) {
+        bool is_handshake_completed = false;
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (!ctx_ptr->tls->PutEncrypted(data, len)) {
+                err_msg_ = ctx_ptr->tls->GetErrMsg();
+                return false;
+            }
+            if (ctx_ptr->is_tls_handshaking) {
+                const EnumTlsResult result = ctx_ptr->tls->Handshake();
+                // If it failed, this tells the peer why.
+                if (!SendEncrypted(ctx_ptr) || !ctx_ptr->is_connected) {
+                    return false;
+                }
+                if (result == EnumTlsResult::TLS_NEED_MORE) {
+                    return true;
+                }
+                if (result != EnumTlsResult::TLS_OK) {
+                    err_msg_ = ctx_ptr->tls->GetErrMsg();
+                    return false;
+                }
+                ctx_ptr->is_tls_handshaking = false;
+                is_handshake_completed = true;
+            }
+        }
+        if (is_handshake_completed) {
+            OnTlsHandshakeCompleted(ctx_ptr);
+        }
+        return HandleDecryptedData(ctx_ptr);
+    }
+
+    //-------------------------------------------------------------------------
+    // TLS only. Decrypts everything that is available, and handles the packets.
+    // returns false if this connection must be closed
+    bool HandleDecryptedData(Context* ctx_ptr) {
+        while (true) {
+            if (ctx_ptr->is_disconnect_requested) {
+                return false; // DisconnectById() was called
+            }
+            if (!ctx_ptr->is_connected) {
+                return true; // Disconnect() was called in the callback
+            }
+            CumBuffer* buffer = ctx_ptr->GetBuffer();
+            if (buffer->GetCumulatedLen() == 0) {
+                buffer->ReSet();
+            }
+            if (buffer->GetLinearFreeSpace() == 0) {
+                err_msg_ = "no linear free space left";
+                return false;
+            }
+            EnumTlsResult result = EnumTlsResult::TLS_OK;
+            {//lock scope
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                // Every call returns the data of one record only : fill the buffer first,
+                // otherwise send batching has nothing to collect.
+                while (result == EnumTlsResult::TLS_OK && buffer->GetLinearFreeSpace() > 0) {
+                    size_t decrypted_len = 0;
+                    result = ctx_ptr->tls->Decrypt(buffer->GetLinearAppendPtr(),
+                                                   (size_t)buffer->GetLinearFreeSpace(),
+                                                   &decrypted_len);
+                    buffer->IncreaseData(decrypted_len);
+                }
+                if (result == EnumTlsResult::TLS_FAILED) {
+                    err_msg_ = ctx_ptr->tls->GetErrMsg();
+                }
+                // for example the answer to a key update
+                if (!SendEncrypted(ctx_ptr)) {
+                    return false;
+                }
+            }
+            if (!HandleRecvedPackets(ctx_ptr)) {
+                return false;
+            }
+            if (result == EnumTlsResult::TLS_NEED_MORE) {
+                return true;
+            }
+            if (result != EnumTlsResult::TLS_OK) {
+                return false; // closed by the peer, or an error
+            }
+        } //while
+    }
+
+    //-------------------------------------------------------------------------
     // returns false if this connection must be closed
     bool RecvData(size_t /*worker_id*/, Context* ctx_ptr, DWORD bytes_transferred) {
         if (ctx_ptr->is_disconnect_requested) {
             return false; // DisconnectById() was called
+        }
+        if (ctx_ptr->tls != nullptr) {
+            return HandleEncryptedData(ctx_ptr, ctx_ptr->tls_recv_buffer.data(), bytes_transferred);
         }
         //DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
 		//  " / capacity : " << ctx_ptr->GetBuffer()->GetCapacity() <<

@@ -108,6 +108,7 @@ public :
             return false;
         }
         FlushSendBatch(ctx_ptr); // the user was already told that these are sent
+        CloseTls(ctx_ptr);
         ctx_ptr->is_disconnect_requested = true;
         shutdown(ctx_ptr->socket, SD_BOTH);
         // shutdown does not complete the outstanding recv if the peer does nothing.
@@ -199,6 +200,7 @@ public :
             DeleteFileA(bound_ipc_path_.c_str());
             bound_ipc_path_.clear();
         }
+        tls_handshakes_.Clear();
         ClearClientCache();
         ClearPerIoDataCache();
         udp_server_ctx_ptr = nullptr;
@@ -249,6 +251,9 @@ protected :
             return false;
         }
         StopServer(); // release the resources of a former run
+        if(!InitTls()) {
+            return false;
+        }
         if(!InitWinsock()) {
             return false;
         }
@@ -286,6 +291,8 @@ protected :
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::mutex        stop_lock_ ;
     ConnectionTable   connections_ ;
+    TlsHandshakeTable tls_handshakes_ ;
+    int               tls_handshake_timeout_secs_ {10};
     SendDataChecker   send_data_checker_ ;
     std::atomic<bool> is_stopping_{false};
     std::queue<Context*> queue_ctx_cache_;
@@ -474,6 +481,9 @@ private :
             setsockopt(ctx_ptr->socket, SOL_SOCKET, SO_LINGER,
                        (char*)&linger_struct, sizeof(linger_struct));
         }
+        if (is_graceful) {
+            CloseTls(ctx_ptr);
+        }
         shutdown(ctx_ptr->socket, SD_BOTH);
         if (0 != closesocket(ctx_ptr->socket)) {
             ELOG("sock=" << ctx_ptr->socket << ",close socket error! : " << WSAGetLastError());
@@ -503,7 +513,7 @@ private :
     // ctx_lock must be held. The length was already checked.
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected ||
-            ctx_ptr->is_disconnect_requested) {
+            ctx_ptr->is_disconnect_requested || ctx_ptr->is_tls_handshaking) {
             DBG_ELOG("diconnected socket, failed.");
             err_msg_ = "send error [not connected]";
             return false;
@@ -522,7 +532,7 @@ private :
         }
         size_t total_len = len + HEADER_SIZE;
         size_t sent_len = 0;
-        if (IsSendNowPossible(ctx_ptr)) {
+        if (ctx_ptr->tls == nullptr && IsSendNowPossible(ctx_ptr)) {
             sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len);
             if (sent_len == total_len) {
                 return true;
@@ -534,6 +544,11 @@ private :
         memcpy(send_buffer,(char*)&header, HEADER_SIZE);
         if (len > 0) {
             memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
+        }
+        if (ctx_ptr->tls != nullptr) {
+            const bool is_ok = EncryptAndSend(ctx_ptr, send_buffer, total_len);
+            delete [] send_buffer;
+            return is_ok;
         }
         return SendBuffer(ctx_ptr, send_buffer, total_len, sent_len);
     }
@@ -633,6 +648,7 @@ private :
     //-------------------------------------------------------------------------
     // Only the first call for a connection has an effect.
     void TerminateClient(Context* ctx_ptr, bool is_graceful = true) {
+        bool is_notified = true;
         { //lock scope
             std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
             if (!ctx_ptr->is_connected) {
@@ -640,6 +656,14 @@ private :
             }
             // from now on SendData() of other threads fails
             ctx_ptr->is_connected = false;
+            is_notified = !ctx_ptr->is_tls_handshaking;
+        }
+        if (!is_notified) {
+            // The user does not know this connection.
+            DBG_LOG("tls handshake was not completed");
+            tls_handshakes_.Remove(ctx_ptr);
+            CloseCtxSocket(ctx_ptr, is_graceful);
+            return;
         }
         DBG_LOG(" sock=" << ctx_ptr->sock_id_copy
                 << ", send_ref_cnt=" << ctx_ptr->send_ref_cnt
@@ -690,14 +714,14 @@ private :
                 ctx->is_disconnect_requested) {
                 return false;
             }
-            if (ctx->GetBuffer()->GetCumulatedLen() == 0) {
+            if (ctx->tls == nullptr && ctx->GetBuffer()->GetCumulatedLen() == 0) {
                 // Start at the front again : otherwise only the space up to the end of
                 // the buffer is used, and one more recv is necessary.
                 ctx->GetBuffer()->ReSet();
             }
             size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
             DBG_LOG("want to recv len = " << free_linear_len);
-            if (free_linear_len == 0) {
+            if (ctx->tls == nullptr && free_linear_len == 0) {
                 err_msg_ = "no linear free space left";
                 return false;
             }
@@ -707,6 +731,11 @@ private :
             //XXX cumbuffer 에 가능한 만큼만 ...
             per_io_ctx->wsabuf.buf = ctx->GetBuffer()->GetLinearAppendPtr();
             per_io_ctx->wsabuf.len = (ULONG)free_linear_len ;
+            if (ctx->tls != nullptr) {
+                ctx->tls_recv_buffer.resize(TLS_RECV_LEN);
+                per_io_ctx->wsabuf.buf = ctx->tls_recv_buffer.data();
+                per_io_ctx->wsabuf.len = (ULONG)TLS_RECV_LEN;
+            }
             per_io_ctx->io_type = EnumIOType::IO_RECV;
             // Count first : another thread may handle the completion before WSARecv returns.
             ctx->recv_ref_cnt++;
@@ -821,6 +850,8 @@ private :
         ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
         ctx_ptr->is_connected = false;
         ctx_ptr->is_disconnect_requested = false;
+        ctx_ptr->tls.reset();
+        ctx_ptr->is_tls_handshaking = false;
         while(!ctx_ptr->pending_send_deque.empty() ) {
             PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
             delete [] pending_sent.pending_sent_data;
@@ -920,6 +951,10 @@ private :
     void AcceptThreadRoutine() {
         CurrentServer() = this;
         while(is_need_accept_) {
+            tls_handshakes_.DisconnectExpired([this](Context* ctx_ptr) {
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                RequestTerminate(ctx_ptr);
+            });
             SOCKET_T client_sock = WSAAccept(listen_socket_, NULL, NULL, NULL, 0);
             if (client_sock == INVALID_SOCKET) {
                 int last_err = WSAGetLastError();
@@ -964,6 +999,23 @@ private :
                 ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
                 continue;
             }
+            if (!CreateTlsSession(&ctx_ptr->tls)) {
+                ELOG(err_msg_);
+                CloseCtxSocket(ctx_ptr);
+                ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+                continue;
+            }
+            if (ctx_ptr->tls != nullptr) {
+                // The user is notified later, see OnTlsHandshakeCompleted().
+                ctx_ptr->is_tls_handshaking = true;
+                ctx_ptr->is_connected = true;
+                tls_handshakes_.Add(ctx_ptr, tls_handshake_timeout_secs_);
+                if (!IssueRecv(ctx_ptr)) {
+                    TerminateClient(ctx_ptr);
+                }
+                ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+                continue;
+            }
             client_cnt_++;
             ctx_ptr->is_connected = true;
             connections_.Add(ctx_ptr);
@@ -986,6 +1038,31 @@ private :
             ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
         } //while
         //LOG("accept thread exiting");
+    }
+
+    //-------------------------------------------------------------------------
+    // The caller (a worker thread) holds the result of LockCallback().
+    void OnTlsHandshakeCompleted(Context* ctx_ptr) override {
+        tls_handshakes_.Remove(ctx_ptr);
+        client_cnt_++;
+        connections_.Add(ctx_ptr);
+        CallbackScope callback_scope(ctx_ptr);
+        if (cb_on_client_connected_ != nullptr) {
+            cb_on_client_connected_(ctx_ptr);
+        } else {
+            OnClientConnected(ctx_ptr);
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. The thread that handles the recv invokes TerminateClient.
+    void RequestTerminate(Context* ctx_ptr) {
+        if (ctx_ptr->socket == INVALID_SOCKET) {
+            return;
+        }
+        ctx_ptr->is_disconnect_requested = true;
+        shutdown(ctx_ptr->socket, SD_BOTH);
+        CancelIoEx((HANDLE)ctx_ptr->socket, NULL);
     }
 
     //-------------------------------------------------------------------------
@@ -1065,7 +1142,11 @@ private :
         if (err != 0) {
             DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
             ReleaseSendIoData(ctx_ptr, per_io_ctx);
-            if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+            if (ctx_ptr->tls != nullptr) {
+                // Another thread may be about to invoke the connected callback.
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                RequestTerminate(ctx_ptr);
+            } else if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
                 TerminateClient(ctx_ptr, ctx_ptr->is_disconnect_requested); //force close
             }
             return;
@@ -1084,6 +1165,10 @@ private :
                     is_ok = IssueSend(ctx_ptr, per_io_ctx);
                 } else {
                     ReleaseSendIoData(ctx_ptr, per_io_ctx);
+                }
+                if (!is_ok && ctx_ptr->tls != nullptr) {
+                    RequestTerminate(ctx_ptr); // same reason as above
+                    return;
                 }
             }
             if (!is_ok) {

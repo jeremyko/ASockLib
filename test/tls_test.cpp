@@ -1,16 +1,23 @@
-// Tests of the encryption without sockets : two sessions are connected by memory.
+// Tests of TLS. TlsTest : without sockets, two sessions are connected by memory.
+// TlsSocketTest : ASockTlsServer and ASockTlsClient.
 //
 // The certificates are created here when the tests start, and deleted afterwards.
 // No private key is kept in the repository.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <gtest/gtest.h>
-#include "asock/internal/asock_tls_openssl.hpp"
+#include "asock/asock_tls_client.hpp"
+#include "asock/asock_tls_server.hpp"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -373,4 +380,444 @@ TEST_F(TlsTest, ReportsInvalidClientOptions) {
     EXPECT_FALSE(client_ctx_.InitClient(ClientOptions(SERVER_NAME, "missing")));
     EXPECT_FALSE(client_ctx_.InitClient(ClientOptions(SERVER_NAME, "garbage")));
     EXPECT_FALSE(client_ctx_.GetErrMsg().empty());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// with sockets
+////////////////////////////////////////////////////////////////////////////////
+namespace {
+
+const char* const LOCAL_IP = "127.0.0.1";
+
+bool WaitFor(const std::function<bool()>& is_done, int timeout_ms = 10000) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (!is_done()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
+void CloseSocket(asock::SOCKET_T sock) {
+#if defined(_WIN32)
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+}
+
+// Listens, but never answers.
+class SilentListener {
+  public:
+    SilentListener() : sock_(socket(AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_EQ(bind(sock_, (const sockaddr*)&addr, sizeof(addr)), 0); // any free port
+        EXPECT_EQ(listen(sock_, 5), 0);
+        asock::SOCKLEN_T len = sizeof(addr);
+        EXPECT_EQ(getsockname(sock_, (sockaddr*)&addr, &len), 0);
+        port = ntohs(addr.sin_port);
+    }
+    ~SilentListener() { CloseSocket(sock_); }
+    unsigned short port {0};
+  private:
+    asock::SOCKET_T sock_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+struct EchoServer {
+    // The server must be the last member : it is destroyed first.
+    std::atomic<int> connected_cnt{0};
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<int> recv_cnt{0};
+    std::atomic<uint64_t> last_id{0};
+    asock::ASockTlsServer server;
+
+    EchoServer() {
+        server.SetCbOnClientConnected([this](asock::Context* ctx_ptr) {
+            last_id = ctx_ptr->connection_id;
+            connected_cnt++;
+        });
+        server.SetCbOnClientDisconnected([this](asock::Context*) { disconnected_cnt++; });
+        server.SetCbOnRecvedCompletePacket(
+            [this](asock::Context* ctx_ptr, const char* data, size_t len) {
+                recv_cnt++;
+                return server.SendData(ctx_ptr, data, len);
+            });
+    }
+};
+
+struct Client {
+    std::mutex lock;
+    std::vector<std::string> received;
+    std::atomic<size_t> recv_cnt{0};
+    std::atomic<bool> is_disconnected{false};
+    asock::ASockTlsClient client;
+
+    Client() {
+        client.SetCbOnRecvedCompletePacket([this](asock::Context*, const char* data, size_t len) {
+            std::lock_guard<std::mutex> guard(lock);
+            received.emplace_back(data, len);
+            recv_cnt++;
+            return true;
+        });
+        client.SetCbOnDisconnectedFromServer([this] { is_disconnected = true; });
+    }
+};
+
+class TlsSocketTest : public TlsTest {
+  protected:
+#if defined(_WIN32)
+    void SetUp() override {
+        WSADATA wsa_data;
+        ASSERT_EQ(WSAStartup(MAKEWORD(2, 2), &wsa_data), 0); // for FreePort()
+    }
+    void TearDown() override {
+        WSACleanup();
+    }
+#endif
+    // The system chooses a port that nobody uses.
+    static unsigned short FreePort() {
+        return SilentListener().port;
+    }
+    void Run(EchoServer& echo, int handshake_timeout_secs = 10) {
+        port_ = FreePort();
+        asock::TlsServerOptions options = ServerOptions();
+        options.handshake_timeout_secs = handshake_timeout_secs;
+        ASSERT_TRUE(echo.server.RunTlsServer(LOCAL_IP, port_, options))
+            << echo.server.GetLastErrMsg();
+    }
+    bool IsServing() {
+        Client peer;
+        if (!peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions(), 3)) {
+            return false;
+        }
+        peer.client.SendToServer("hi", 2);
+        return WaitFor([&] { return peer.recv_cnt == 1; });
+    }
+    unsigned short port_ {0};
+};
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(TlsSocketTest, EchoManySizes) {
+    EchoServer echo;
+    Run(echo);
+    Client peer;
+    ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()))
+        << peer.client.GetLastErrMsg();
+    std::vector<std::string> sent;
+    for (size_t len : {0, 1, 1399, 1400, 1401, 16380, 16384, 16385, 100000, 3000000, 5}) {
+        sent.emplace_back(len, static_cast<char>('a' + sent.size()));
+        ASSERT_TRUE(peer.client.SendToServer(sent.back().data(), len));
+    }
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == sent.size(); }));
+    peer.client.Disconnect();
+    EXPECT_TRUE(peer.received == sent);
+    EXPECT_TRUE(WaitFor([&] { return echo.disconnected_cnt == 1; }));
+    EXPECT_EQ(echo.connected_cnt, 1);
+    EXPECT_EQ(echo.server.GetCountOfClients(), 0);
+}
+
+TEST_F(TlsSocketTest, SendBatching) {
+    EchoServer echo;
+    echo.server.SetSendBatching(true);
+    Run(echo);
+    Client peer;
+    ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    std::vector<std::string> sent;
+    for (int i = 0; i < 3000; i++) {
+        sent.push_back(std::to_string(i) + std::string(i % 100 == 0 ? 70000 : i % 50, 'x'));
+        ASSERT_TRUE(peer.client.SendToServer(sent.back().data(), sent.back().size()));
+    }
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == sent.size(); }, 20000));
+    peer.client.Disconnect();
+    EXPECT_TRUE(peer.received == sent);
+}
+
+// Several threads send to the same connections while these receive.
+TEST_F(TlsSocketTest, ManyClientsAndThreads) {
+    EchoServer echo;
+    Run(echo);
+    const int client_cnt = 20;
+    const int packet_cnt = 100;
+    std::vector<std::unique_ptr<Client>> peers;
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < client_cnt; i++) {
+        peers.emplace_back(new Client);
+        ASSERT_TRUE(peers.back()->client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == i + 1; }));
+        ids.push_back(echo.last_id);
+    }
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; t++) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < packet_cnt; i++) {
+                for (int c = 0; c < client_cnt; c++) {
+                    const std::string data(1 + (i * 37 + t) % 3000, static_cast<char>('a' + t));
+                    EXPECT_TRUE(t % 2 == 0 ?
+                                peers[c]->client.SendToServer(data.data(), data.size()) :
+                                echo.server.SendDataById(ids[c], data.data(), data.size()));
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    for (auto& peer : peers) {
+        EXPECT_TRUE(WaitFor([&] { return peer->recv_cnt == 4u * packet_cnt; }, 20000));
+        peer->client.Disconnect();
+        for (const std::string& data : peer->received) {
+            ASSERT_EQ(data.find_first_not_of(data[0]), std::string::npos);
+        }
+    }
+    EXPECT_TRUE(WaitFor([&] { return echo.disconnected_cnt == client_cnt; }));
+}
+
+// The data waits in memory, and arrives completely and in order.
+TEST_F(TlsSocketTest, SlowPeer) {
+    EchoServer echo;
+    Run(echo);
+    std::atomic<bool> is_blocked{true};
+    std::atomic<size_t> recv_cnt{0};
+    std::atomic<bool> is_order_ok{true};
+    asock::ASockTlsClient client;
+    client.SetCbOnRecvedCompletePacket([&](asock::Context*, const char* data, size_t len) {
+        while (is_blocked) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::string expected = std::to_string(recv_cnt) + ":";
+        if (len != 100000 || std::string(data, expected.size()) != expected) {
+            is_order_ok = false;
+        }
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == 1; }));
+    for (int i = 0; i < 300; i++) {
+        std::string data = std::to_string(i) + ":";
+        data.resize(100000, 'x');
+        ASSERT_TRUE(echo.server.SendDataById(echo.last_id, data.data(), data.size()));
+    }
+    size_t waiting = 0;
+    ASSERT_TRUE(echo.server.GetPendingSendSizeById(echo.last_id, &waiting));
+    EXPECT_GT(waiting, 0u);
+    is_blocked = false;
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 300; }, 20000));
+    EXPECT_TRUE(is_order_ok);
+    EXPECT_TRUE(WaitFor([&] {
+        return echo.server.GetPendingSendSizeById(echo.last_id, &waiting) && waiting == 0;
+    }));
+    client.Disconnect();
+}
+
+// Refused packets must not damage the encrypted stream.
+TEST_F(TlsSocketTest, PendingSendLimit) {
+    EchoServer echo;
+    echo.server.SetMaxPendingSendSize(1024 * 1024);
+    Run(echo);
+    std::atomic<bool> is_blocked{true};
+    std::atomic<int> recv_cnt{0};
+    asock::ASockTlsClient client;
+    client.SetCbOnRecvedCompletePacket([&](asock::Context*, const char*, size_t) {
+        while (is_blocked) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == 1; }));
+    const std::string data(100000, 'x');
+    int accepted_cnt = 0;
+    int refused_cnt = 0;
+    for (int i = 0; i < 1000 && refused_cnt < 10; i++) {
+        echo.server.SendDataById(echo.last_id, data.data(), data.size()) ? accepted_cnt++
+                                                                         : refused_cnt++;
+    }
+    EXPECT_EQ(refused_cnt, 10);
+    is_blocked = false;
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt >= accepted_cnt; }, 20000));
+    EXPECT_TRUE(client.SendToServer("hi", 2)); // still usable
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == accepted_cnt + 1; }));
+    client.Disconnect();
+}
+
+// The first packets may arrive together with the end of the handshake.
+TEST_F(TlsSocketTest, SendsInConnectedCallback) {
+    EchoServer echo;
+    echo.server.SetCbOnClientConnected([&](asock::Context* ctx_ptr) {
+        EXPECT_TRUE(echo.server.SendData(ctx_ptr, "welcome", 7));
+    });
+    Run(echo);
+    for (int i = 0; i < 30; i++) {
+        Client peer;
+        ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        ASSERT_TRUE(peer.client.SendToServer("first", 5));
+        ASSERT_TRUE(WaitFor([&] { return peer.recv_cnt == 2; })) << i;
+        peer.client.Disconnect();
+        EXPECT_EQ(peer.received[0], "welcome");
+        EXPECT_EQ(peer.received[1], "first");
+    }
+}
+
+TEST_F(TlsSocketTest, DisconnectById) {
+    EchoServer echo;
+    Run(echo);
+    Client peer;
+    for (int i = 1; i <= 5; i++) { // the same client connects again
+        peer.is_disconnected = false;
+        ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == i; }));
+        EXPECT_TRUE(echo.server.DisconnectById(echo.last_id));
+        EXPECT_TRUE(WaitFor([&] { return peer.is_disconnected && echo.disconnected_cnt == i; }));
+        EXPECT_FALSE(echo.server.SendDataById(echo.last_id, "x", 1));
+        peer.client.Disconnect();
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(TlsSocketTest, ClientRefusesServer) {
+    EchoServer echo;
+    Run(echo);
+    asock::ASockTlsClient client;
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions(SERVER_NAME, "other_ca")));
+    EXPECT_NE(client.GetLastErrMsg().find("certificate"), std::string::npos)
+        << client.GetLastErrMsg();
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions("other.test")));
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions("")));
+    asock::TlsClientOptions system_ca; // it does not know the CA of this test
+    system_ca.server_name = SERVER_NAME;
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, system_ca));
+    EXPECT_FALSE(client.IsConnected());
+    EXPECT_FALSE(client.SendToServer("x", 1));
+    EXPECT_TRUE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    client.Disconnect();
+    EXPECT_TRUE(IsServing());
+    EXPECT_TRUE(WaitFor([&] { return echo.disconnected_cnt == 2; }));
+    EXPECT_EQ(echo.connected_cnt, 2); // only the ones that completed the handshake
+}
+
+TEST_F(TlsSocketTest, PlainClientIsDisconnected) {
+    EchoServer echo;
+    Run(echo);
+    std::atomic<bool> is_disconnected{false};
+    asock::ASockTcpClient plain;
+    plain.SetCbOnRecvedCompletePacket([](asock::Context*, const char*, size_t) { return true; });
+    plain.SetCbOnDisconnectedFromServer([&] { is_disconnected = true; });
+    ASSERT_TRUE(plain.InitTcpClient(LOCAL_IP, port_));
+    ASSERT_TRUE(plain.SendToServer("hello", 5));
+    EXPECT_TRUE(WaitFor([&] { return is_disconnected.load(); }));
+    plain.Disconnect();
+    EXPECT_TRUE(IsServing());
+    EXPECT_TRUE(WaitFor([&] { return echo.disconnected_cnt == 1; }));
+    EXPECT_EQ(echo.connected_cnt, 1); // only the one of IsServing()
+    EXPECT_EQ(echo.recv_cnt, 1);
+}
+
+TEST_F(TlsSocketTest, PlainServerIsRefused) {
+    const unsigned short port = FreePort();
+    asock::ASockTcpServer plain;
+    plain.SetCbOnRecvedCompletePacket([](asock::Context*, const char*, size_t) { return true; });
+    ASSERT_TRUE(plain.RunTcpServer(LOCAL_IP, port));
+    asock::ASockTlsClient client;
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port, ClientOptions(), 3));
+    plain.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(TlsSocketTest, ServerHandshakeTimeout) {
+    EchoServer echo;
+    Run(echo, 1);
+    Client completed; // must not be affected
+    ASSERT_TRUE(completed.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    std::atomic<int> disconnected_cnt{0};
+    asock::ASockTcpClient silent[3]; // connect and send nothing
+    const auto start = std::chrono::steady_clock::now();
+    for (asock::ASockTcpClient& client : silent) {
+        client.SetCbOnDisconnectedFromServer([&] { disconnected_cnt++; });
+        ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port_));
+    }
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 3; }, 5000));
+    EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(900));
+    for (asock::ASockTcpClient& client : silent) {
+        client.Disconnect();
+    }
+    EXPECT_EQ(echo.connected_cnt, 1);
+    EXPECT_EQ(echo.disconnected_cnt, 0);
+    EXPECT_TRUE(completed.client.IsConnected());
+    completed.client.SendToServer("hi", 2);
+    EXPECT_TRUE(WaitFor([&] { return completed.recv_cnt == 1; }));
+    completed.client.Disconnect();
+}
+
+TEST_F(TlsSocketTest, ClientHandshakeTimeout) {
+    SilentListener listener;
+    asock::ASockTlsClient client;
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, listener.port, ClientOptions(), 1));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(900));
+    EXPECT_LT(elapsed, std::chrono::seconds(4));
+    EXPECT_NE(client.GetLastErrMsg().find("timeout"), std::string::npos);
+}
+
+TEST_F(TlsSocketTest, StopServerDuringHandshake) {
+    EchoServer echo;
+    for (int i = 0; i < 5; i++) {
+        Run(echo);
+        asock::ASockTcpClient silent;
+        ASSERT_TRUE(silent.InitTcpClient(LOCAL_IP, port_));
+        std::atomic<bool> is_stopping{false};
+        std::thread connector([&] {
+            while (!is_stopping) {
+                asock::ASockTlsClient client;
+                client.InitTlsClient(LOCAL_IP, port_, ClientOptions(), 2);
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        echo.server.StopServer();
+        is_stopping = true;
+        connector.join();
+        silent.Disconnect();
+    }
+    Run(echo);
+    EXPECT_TRUE(IsServing());
+}
+
+TEST_F(TlsSocketTest, ServerReportsInvalidOptions) {
+    EchoServer echo;
+    const unsigned short port = FreePort();
+    EXPECT_FALSE(echo.server.RunTlsServer(LOCAL_IP, port, ServerOptions("missing")));
+    EXPECT_NE(echo.server.GetLastErrMsg().find("missing"), std::string::npos);
+    EXPECT_FALSE(echo.server.IsServerRunning());
+    asock::TlsServerOptions options = ServerOptions();
+    options.handshake_timeout_secs = 0;
+    EXPECT_FALSE(echo.server.RunTlsServer(LOCAL_IP, port, options));
+    Run(echo);
+    EXPECT_FALSE(echo.server.RunTlsServer(LOCAL_IP, port, ServerOptions())); // already running
+    EXPECT_TRUE(IsServing());
+}
+
+// The callbacks run one after another. They must not block each other.
+TEST_F(TlsSocketTest, OneServerThread) {
+    EchoServer echo;
+    ASSERT_TRUE(echo.server.SetServerThreadCount(1));
+    Run(echo);
+    std::vector<std::thread> threads;
+    std::atomic<int> ok_cnt{0};
+    for (int i = 0; i < 8; i++) {
+        threads.emplace_back([&] { ok_cnt += IsServing() ? 1 : 0; });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(ok_cnt, 8);
 }
