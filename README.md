@@ -6,7 +6,7 @@ You send a message, and the callback of the other side gets the whole message. A
 rest: splitting the byte stream into messages, waiting when the peer is slow, and sending from
 any thread. The same code works on Linux, macOS and Windows, and they can talk to each other.
 
-Use it if you write both programs: they must use the same simple [wire format](#wire-format).
+To communicate with a program that uses another library, see [Wire format](#wire-format).
 
 ## Features
 
@@ -158,13 +158,15 @@ streaming.
 
 ## Wire format
 
-Every packet (TCP, UDP, IPC) is a 4 byte header followed by your data. The header is the
-length of your data as an unsigned integer, most significant byte first (big endian).
-It is the same on all platforms.
+ASock adds a 4 byte header in front of your data when it sends a packet (TCP, UDP, IPC), and
+removes it when it receives one. The header is the length of your data as an unsigned integer,
+most significant byte first (big endian). It is the same on all platforms.
 
 ```
 "hello"  ->  00 00 00 05  68 65 6c 6c 6f
 ```
+
+A program that uses another library must send this header too, and expect it when it receives.
 
 ## Encryption (TLS)
 
