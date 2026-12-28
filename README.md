@@ -323,7 +323,9 @@ Complete programs: [server_tcp_file.cpp](sample/server_tcp_file.cpp), [client_tc
   `SetCbOnFileOffered()`).
 - Both sides need asock 2.4.0 or later. A former version closes the connection.
 - The peer chooses `file.name`. It never contains a folder, but **an existing file with the
-  same name is replaced**. If several clients send files, use for example a folder for each.
+  same name is replaced**. Two clients that both send `app.log` would overwrite each other's
+  file. To avoid this, return a different folder for each client in `OnFileOffered()`, for
+  example `"received/" + user_name + "/" + file.name`. The folders must exist.
 - Do not change the file, and do not call `Disconnect()` before `OnFileSent()` was invoked.
 - Packets do not wait for files: a packet that you send after a file may arrive before it.
 - If the connection is lost, the file is not resumed. Send it again.
