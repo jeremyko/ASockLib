@@ -7,6 +7,8 @@ Every sample is a pair: start the server first, then the client.
 | TCP | `server_tcp_inh.cpp` | `client_tcp_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | TCP | `server_tcp_comp.cpp` | `client_tcp_comp.cpp` | composition | 127.0.0.1:9990 |
 | TCP | `server_tcp_eo.cpp` | `client_tcp_eo.cpp` | composition | 127.0.0.1:9990 |
+| TCP | `server_tcp_file.cpp` | `client_tcp_file.cpp` | inheritance | 127.0.0.1:9990 |
+| TCP | `server_tcp_stream.cpp` | `client_tcp_stream.cpp` | inheritance | 127.0.0.1:9990 |
 | TLS | `server_tls_inh.cpp` | `client_tls_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_inh.cpp` | `client_udp_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_comp.cpp` | `client_udp_comp.cpp` | composition | 127.0.0.1:9990 |
@@ -20,6 +22,8 @@ The part of the file name after the transport tells how the library is used:
 | `xxx_inh.cpp` | inheritance usage: derive from the asock class and override `OnRecvedCompleteData()` etc. |
 | `xxx_comp.cpp` | composition usage: the asock class is a member, the callbacks are set with `SetCbOnRecvedCompletePacket()` etc. |
 | `xxx_eo.cpp` | "each other": the server and the client randomly exchange data with each other |
+| `xxx_file.cpp` | the client sends files to the server |
+| `xxx_stream.cpp` | the server sends more data than it wants to keep in memory |
 
 ## Build
 
@@ -31,7 +35,7 @@ cmake -S . -B out -DCMAKE_BUILD_TYPE=Release
 cmake --build out --config Release
 ```
 
-## Echo samples (all except `eo`)
+## Echo samples (`inh`, `comp`)
 
 The client sends each line that you type, the server sends it back, and the client prints it.
 Press Ctrl+C to stop.
@@ -66,3 +70,33 @@ all answers, prints the counts and the elapsed time, and exits.
 
 The server sends from its own threads, so it keeps the `connection_id` and not the
 `Context*`, which must not be used outside of the callbacks.
+
+## File sample (`server_tcp_file`, `client_tcp_file`)
+
+The server saves the files in the folder `received`, which must exist. The client sends the
+files, prints the results and exits.
+
+```
+server_tcp_file received
+client_tcp_file a.zip b.jpg
+```
+
+The server refuses files that are larger than 1 GB. A file with the same name is replaced.
+
+## Stream sample (`server_tcp_stream`, `client_tcp_stream`)
+
+The server sends 200 MB to every client, and the client receives them slowly on purpose. At the
+end, the client compares the checksum and exits. Start several clients to see that each one gets
+its own stream.
+
+```
+client 1 : sent  20 MB, paused 7 times, at most 1.0 MB waited in memory
+client 1 : sent  40 MB, paused 17 times, at most 1.0 MB waited in memory
+```
+
+- **Sending:** the server sends until `SendData()` refuses a packet, because 1 MB is waiting
+  (`SetMaxPendingSendSize()`). `OnSendReady()` goes on with the same packet.
+- **Receiving:** the first byte of every packet tells what it is, `D` for data and `E` for the
+  end. The client uses each piece immediately.
+
+To send your own data, replace `MakeNextPacket()`.
