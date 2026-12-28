@@ -79,4 +79,5 @@ loadgen --host <ip of the server> --size 1024 --conns 100 --inflight 32
   them at once (`SetSendBatching(true)`). This also works for a real server that creates its
   own answers.
 - By default, both use the same number of threads: the number of logical processors
-  (on Linux, only those of `--server-cpus`).
+  (on Linux, only those of `--server-cpus`). They also use them in the same way: every
+  thread handles its own connections, on Windows all threads share one completion port.

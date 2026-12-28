@@ -407,11 +407,11 @@ packets, otherwise there is nothing to collect. It is not related to the 64KB li
 The added delay is at most: packets received at once x duration of your callback.
 
 With 64 byte packets, 100 connections and 32 requests in flight, an echo server was
-8.7x (Linux) and 8.3x (Windows) faster. Measure your own case with [bench](bench/README.md).
+12.2x (Linux) and 5.4x (Windows) faster. Measure your own case with [bench](bench/README.md).
 
 ## Benchmark
 
-**Result: [ASock 2.2.0 and Asio 1.38.2](bench/result/asock-2.2.0-asio-1.38.2.md) on Linux and Windows.**
+**Result: [ASock 2.4.0 and Asio 1.38.2](bench/result/asock-2.4.0-asio-1.38.2.md) on Linux and Windows.**
 
 The [bench](bench/README.md) folder compares ASock with [Asio](https://think-async.com/Asio/)
 using TCP echo servers. It is not built by default, and it is not required to use asock.

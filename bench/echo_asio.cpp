@@ -2,6 +2,8 @@
 // It does the same work as echo_asock : reads as much as fits in the buffer,
 // splits it into messages by the 4 byte header, and answers every message
 // with its own send.
+// The threads are used like in ASock : every thread has its own io_context and handles its own
+// connections. On Windows, all threads share one io_context (one completion port).
 // --batch 1 : answers all messages in the buffer with one send.
 #include "bench_common.hpp"
 #include <asio.hpp>
@@ -9,10 +11,13 @@
 #include <thread>
 
 using asio::ip::tcp;
+// Avoids the indirect calls of tcp::socket, which works with any executor.
+using Socket = asio::basic_stream_socket<tcp, asio::io_context::executor_type>;
+using IoContexts = std::vector<std::unique_ptr<asio::io_context>>;
 
 class Session : public std::enable_shared_from_this<Session> {
   public:
-    Session(tcp::socket socket, size_t buffer, bool is_batch)
+    Session(Socket socket, size_t buffer, bool is_batch)
         : socket_(std::move(socket)), buffer_(buffer), is_batch_(is_batch) {
         asio::error_code ignored;
         socket_.non_blocking(true, ignored);
@@ -92,7 +97,7 @@ class Session : public std::enable_shared_from_this<Session> {
                               }
                           });
     }
-    tcp::socket socket_;
+    Socket socket_;
     std::vector<char> buffer_;
     bool is_batch_;
     size_t begin_ = 0;
@@ -101,9 +106,9 @@ class Session : public std::enable_shared_from_this<Session> {
 
 class Server {
   public:
-    Server(asio::io_context& io, const tcp::endpoint& endpoint, size_t buffer, bool nodelay,
+    Server(IoContexts& ios, const tcp::endpoint& endpoint, size_t buffer, bool nodelay,
            bool is_batch)
-        : acceptor_(io), buffer_(buffer), nodelay_(nodelay), is_batch_(is_batch) {
+        : ios_(ios), acceptor_(*ios[0]), buffer_(buffer), nodelay_(nodelay), is_batch_(is_batch) {
         acceptor_.open(endpoint.protocol());
 #if !defined(_WIN32)
         acceptor_.set_option(tcp::acceptor::reuse_address(true));
@@ -115,7 +120,8 @@ class Server {
 
   private:
     void Accept() {
-        acceptor_.async_accept([this](const asio::error_code& error, tcp::socket socket) {
+        asio::io_context& io = *ios_[next_io_++ % ios_.size()];
+        acceptor_.async_accept(io, [this](const asio::error_code& error, Socket socket) {
             if (error == asio::error::operation_aborted) {
                 return;
             }
@@ -131,6 +137,8 @@ class Server {
             Accept();
         });
     }
+    IoContexts& ios_;
+    size_t next_io_ = 0;
     tcp::acceptor acceptor_;
     size_t buffer_;
     bool nodelay_;
@@ -168,15 +176,28 @@ int main(int argc, char* argv[]) {
         threads = 1;
     }
     try {
-        asio::io_context io((int)threads);
-        Server server(io, tcp::endpoint(asio::ip::make_address(host), port), buffer, nodelay,
+#if defined(_WIN32)
+        const size_t io_cnt = 1;
+#else
+        const size_t io_cnt = threads;
+#endif
+        IoContexts ios;
+        // Without them, run() returns if there is no connection.
+        std::vector<asio::executor_work_guard<asio::io_context::executor_type>> guards;
+        for (size_t i = 0; i < io_cnt; i++) {
+            ios.emplace_back(new asio::io_context((int)(threads / io_cnt)));
+            guards.push_back(asio::make_work_guard(*ios.back()));
+        }
+        Server server(ios, tcp::endpoint(asio::ip::make_address(host), port), buffer, nodelay,
                       is_batch);
         std::vector<std::thread> workers;
         for (size_t i = 0; i < threads; i++) {
-            workers.emplace_back([&io] { io.run(); });
+            workers.emplace_back([&ios, i] { ios[i % ios.size()]->run(); });
         }
         bench::ServeCommands(is_batch ? "asio_batch" : "asio", threads);
-        io.stop();
+        for (auto& io : ios) {
+            io->stop();
+        }
         for (auto& worker : workers) {
             worker.join();
         }
