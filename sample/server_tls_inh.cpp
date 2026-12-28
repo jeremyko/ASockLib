@@ -4,23 +4,12 @@
 #include <csignal>
 #include "asock/asock_tls_server.hpp"
 
+volatile std::sig_atomic_t is_stop_requested = 0;
+void SigIntHandler(int) { is_stop_requested = 1; }
+
 ///////////////////////////////////////////////////////////////////////////////
 class Server : public asock::ASockTlsServer {
-  public:
-    Server(){
-        this_instance_ = this; 
-    }
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop server! \n";
-            this_instance_->StopServer();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
   private:
-    static Server* this_instance_ ;
     bool OnRecvedCompleteData(asock::Context* context_ptr, const char* const data_ptr, size_t len ) override  {
         //user specific : - your whole data has arrived.
         std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
@@ -38,7 +27,6 @@ class Server : public asock::ASockTlsServer {
         std::cout << "client disconnected : socket fd ["<< context_ptr->socket <<"]\n";
     }
 };
-Server* Server::this_instance_ = nullptr;
 
 ///////////////////////////////////////////////////////////////////////////////
 // See sample/readme.md for how to create the files.
@@ -47,7 +35,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "usage: server_tls_inh cert.pem key.pem\n";
         exit(EXIT_FAILURE);
     }
-    std::signal(SIGINT,Server::SigIntHandler);
+    std::signal(SIGINT,SigIntHandler);
     asock::TlsServerOptions tls;
     tls.cert_file = argv[1];
     tls.key_file  = argv[2];
@@ -57,9 +45,10 @@ int main(int argc, char* argv[]) {
         exit(EXIT_FAILURE);
     }
     std::cout << "server started" << "\n";
-    while( server.IsServerRunning() ) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    while( server.IsServerRunning() && !is_stop_requested ) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    server.StopServer();
     std::cout << "server exit...\n";
     exit(EXIT_SUCCESS);
 }

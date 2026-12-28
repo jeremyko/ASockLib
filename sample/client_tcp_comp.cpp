@@ -3,14 +3,12 @@
 #include <cstdlib>
 #include <stdio.h>
 #include <cassert>
-#include <csignal>
 #include "asock/asock_tcp_client.hpp"
 
 ///////////////////////////////////////////////////////////////////////////////
 class Client {
   public:
     bool InitTcpClient() {
-        this_instance_ = this;
         //register callbacks
         using std::placeholders::_1;
         using std::placeholders::_2;
@@ -35,17 +33,7 @@ class Client {
     std::string  GetLastErrMsg(){
         return  client_.GetLastErrMsg();
     }
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop client\n";
-            this_instance_->client_.Disconnect();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
   private:
-    static Client* this_instance_ ;
     asock::ASockTcpClient client_ ; //composite usage
     bool OnRecvedCompleteData(asock::Context* , const char* const data_ptr, size_t len) {
         //user specific : your whole data has arrived.
@@ -57,12 +45,10 @@ class Client {
         client_.Disconnect();
     }
 };
-Client* Client::this_instance_ = nullptr;
 
 ///////////////////////////////////////////////////////////////////////////////
 int main(int , char* []) {
     Client client;
-    std::signal(SIGINT,Client::SigIntHandler);
     if(!client.InitTcpClient()) {
         exit(EXIT_FAILURE);
     }

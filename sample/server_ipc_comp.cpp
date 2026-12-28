@@ -4,20 +4,13 @@
 #include <csignal>
 #include "asock/asock_ipc_server.hpp"
 
+volatile std::sig_atomic_t is_stop_requested = 0;
+void SigIntHandler(int) { is_stop_requested = 1; }
+
 ///////////////////////////////////////////////////////////////////////////////
 class Server {
   public:
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop server! \n";
-            this_instance_->server_.StopServer();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
     bool InitIpcServer(const char* ipc_sock_path) {
-        this_instance_ = this;
         using std::placeholders::_1;
         using std::placeholders::_2;
         using std::placeholders::_3;
@@ -38,12 +31,14 @@ class Server {
     bool IsServerRunning(){
         return server_.IsServerRunning();
     }
+    void StopServer() {
+        server_.StopServer();
+    }
     std::string GetLastErrMsg(){
         return  server_.GetLastErrMsg();
     }
   private:
     asock::ASockIpcServer server_ ; //composite usage
-    static Server* this_instance_ ;
   private:
     bool OnRecvedCompleteData(asock::Context* context_ptr,
                               const char* const data_ptr, size_t len ) {
@@ -64,23 +59,22 @@ class Server {
     }
 };
 
-Server* Server::this_instance_ = nullptr;
-
 ///////////////////////////////////////////////////////////////////////////////
 int main(int argc, char* argv[]) {
     if(argc !=2) {
         std::cerr << "usage : " << argv[0] << " ipc_socket_full_path \n\n";
         exit(EXIT_FAILURE);
     }
-    std::signal(SIGINT,Server::SigIntHandler);
+    std::signal(SIGINT,SigIntHandler);
     Server server; 
     if(!server.InitIpcServer(argv[1])) {
         exit(EXIT_FAILURE);
     }
     std::cout << "server started" << "\n";
-    while( server.IsServerRunning() ) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    while( server.IsServerRunning() && !is_stop_requested ) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    server.StopServer();
     std::cout << "server exit...\n";
     exit(EXIT_SUCCESS);
 }

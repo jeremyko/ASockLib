@@ -3,26 +3,11 @@
 #include <cstdlib>
 #include <stdio.h>
 #include <cassert>
-#include <csignal>
 #include "asock/asock_tls_client.hpp"
 
 ///////////////////////////////////////////////////////////////////////////////
 class Client : public asock::ASockTlsClient {
-  public:
-    Client(){
-        this_instance_ = this;
-    }
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop client\n";
-            this_instance_->Disconnect();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
   private:
-    static Client* this_instance_ ;
     bool OnRecvedCompleteData(asock::Context* , const char* const data_ptr, size_t len) override {
         //user specific : - your whole data has arrived.
         std::cout << "server response [" << std::string(data_ptr, len) << "]\n";
@@ -34,8 +19,6 @@ class Client : public asock::ASockTlsClient {
     }
 };
 
-Client* Client::this_instance_ = nullptr;
-
 ///////////////////////////////////////////////////////////////////////////////
 // See sample/readme.md for how to create the file.
 int main(int argc, char* argv[]) {
@@ -43,7 +26,6 @@ int main(int argc, char* argv[]) {
         std::cerr << "usage: client_tls_inh ca.pem server_name\n";
         exit(EXIT_FAILURE);
     }
-    std::signal(SIGINT,Client::SigIntHandler);
     asock::TlsClientOptions tls;
     tls.ca_file     = argv[1];
     tls.server_name = argv[2]; // the certificate of the server must contain it

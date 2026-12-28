@@ -3,7 +3,6 @@
 #include <cstdlib>
 #include <stdio.h>
 #include <cassert>
-#include <csignal>
 #include "asock/asock_udp_client.hpp"
 
 // The buffer must be large enough to hold the entire data.
@@ -12,7 +11,6 @@
 class Client {
   public:
     bool IntUdpClient() {
-        this_instance_ = this;
         //register callbacks
         using std::placeholders::_1;
         using std::placeholders::_2;
@@ -32,20 +30,10 @@ class Client {
     bool IsConnected(){
         return client_.IsConnected();
     }
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop client\n";
-            this_instance_->client_.Disconnect();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
     std::string GetLastErrMsg(){
         return  client_.GetLastErrMsg();
     }
   private:
-    static Client* this_instance_ ;
     asock::ASockUdpClient client_ ; //composite usage
     bool OnRecvedCompleteData(asock::Context* , const char* const data_ptr, size_t len) {
         //user specific : your whole data has arrived.
@@ -54,11 +42,8 @@ class Client {
     }
 };
 
-Client* Client::this_instance_ = nullptr;
-
 ///////////////////////////////////////////////////////////////////////////////
 int main(int , char* []) {
-    std::signal(SIGINT,Client::SigIntHandler);
     Client client;
     if(!client.IntUdpClient()){
         exit(EXIT_FAILURE);

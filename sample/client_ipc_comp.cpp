@@ -3,14 +3,12 @@
 #include <cstdlib>
 #include <stdio.h>
 #include <cassert>
-#include <csignal>
 #include "asock/asock_ipc_client.hpp"
 
 ///////////////////////////////////////////////////////////////////////////////
 class Client {
   public:
     bool InitIpcClient(const char* ipc_sock_path) {
-        this_instance_ = this;
         //register callbacks
         using std::placeholders::_1;
         using std::placeholders::_2;
@@ -34,18 +32,8 @@ class Client {
     std::string GetLastErrMsg(){
         return  client_.GetLastErrMsg();
     }
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop client\n";
-            this_instance_->client_.Disconnect();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
   private:
     asock::ASockIpcClient client_ ; //composite usage
-    static Client* this_instance_ ;
     bool OnRecvedCompleteData(asock::Context* , const char* const data_ptr, size_t len) {
         //user specific : your whole data has arrived.
         std::cout << "server response [" << std::string(data_ptr, len) << "]\n";
@@ -57,15 +45,12 @@ class Client {
     }
 };
 
-Client* Client::this_instance_ = nullptr;
-
 ///////////////////////////////////////////////////////////////////////////////
 int main(int argc, char* argv[]) {
     if(argc !=2) {
         std::cerr << "usage : " << argv[0] << " ipc_socket_full_path \n\n";
         exit(EXIT_FAILURE);
     }
-    std::signal(SIGINT,Client::SigIntHandler);
     Client client;
     if(!client.InitIpcClient(argv[1])) {
         exit(EXIT_FAILURE);

@@ -4,13 +4,15 @@
 #include <csignal>
 #include "asock/asock_udp_server.hpp"
 
+volatile std::sig_atomic_t is_stop_requested = 0;
+void SigIntHandler(int) { is_stop_requested = 1; }
+
 // The buffer must be large enough to hold the entire data.
 #define DEFAULT_PACKET_SIZE 1024
 ///////////////////////////////////////////////////////////////////////////////
 class Server {
   public:
     bool RunUdpServer() {
-        this_instance_ = this;
         //register callbacks
         server_.SetCbOnRecvedCompletePacket(
                         std::bind( &Server::OnRecvedCompleteData, this,
@@ -27,20 +29,13 @@ class Server {
     bool IsServerRunning(){
         return server_.IsServerRunning();
     }
+    void StopServer() {
+        server_.StopServer();
+    }
     std::string GetLastErrMsg(){
         return server_.GetLastErrMsg();
     }
-    static void SigIntHandler(int signo) {
-        if (signo == SIGINT) {
-            std::cout << "stop server! \n";
-            this_instance_->server_.StopServer();
-            exit(EXIT_SUCCESS);
-        } else {
-            exit(EXIT_FAILURE);
-        }
-    }
     asock::ASockUdpServer server_ ; //composite usage
-    static Server* this_instance_ ;
   private:
     bool OnRecvedCompleteData(asock::Context* context_ptr,const char* const data_ptr, size_t len) {
         //user specific : your whole data has arrived. 
@@ -54,19 +49,18 @@ class Server {
     }
 };
 
-Server* Server::this_instance_ = nullptr;
-
 ///////////////////////////////////////////////////////////////////////////////
 int main(int , char* []) {
-    std::signal(SIGINT,Server::SigIntHandler);
+    std::signal(SIGINT,SigIntHandler);
     Server server;
     if(!server.RunUdpServer()){
         exit(EXIT_FAILURE);
     }
     std::cout << "server started" << "\n";
-    while( server.IsServerRunning() ) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    while( server.IsServerRunning() && !is_stop_requested ) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    server.StopServer();
     std::cout << "server exit...\n";
     exit(EXIT_SUCCESS);
 }
