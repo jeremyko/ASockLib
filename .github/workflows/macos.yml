@@ -38,6 +38,9 @@ jobs:
           cmake --build out -j 3 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
       - name: Test
+        # googletest is built without the address sanitizer : its vectors cause false reports.
+        env:
+          ASAN_OPTIONS: detect_container_overflow=0
         run: |
           set -o pipefail
           ./out/test/buffertest 2>&1 | tee test.log
