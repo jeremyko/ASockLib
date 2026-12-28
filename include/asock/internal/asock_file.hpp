@@ -39,6 +39,8 @@ SOFTWARE.
 #endif
 
 #ifdef WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <share.h>
 #include <sys/stat.h>
 #endif
@@ -243,10 +245,30 @@ inline bool GetSizeOfFile(const NATIVE_PATH& path, bool* is_file, uint64_t* size
     return true;
 }
 inline FILE* OpenToRead(const NATIVE_PATH& path) {
-    return _wfsopen(path.c_str(), L"rbN", _SH_DENYNO); // N : not inherited by child processes
+    // FILE_SHARE_DELETE : the user may delete the file in OnFileSent(), while another thread is
+    // still reading the piece that is not sent any more.
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD last_err = GetLastError();
+        errno = last_err == ERROR_FILE_NOT_FOUND || last_err == ERROR_PATH_NOT_FOUND ?
+                ENOENT : EACCES;
+        return nullptr;
+    }
+    const int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd == -1) {
+        CloseHandle(handle);
+        return nullptr;
+    }
+    FILE* file = _fdopen(fd, "rb");
+    if (file == nullptr) {
+        _close(fd); // closes the handle too
+    }
+    return file;
 }
 inline FILE* CreateNewFile(const NATIVE_PATH& path) {
-    return _wfsopen(path.c_str(), L"wbxN", _SH_DENYWR);
+    return _wfsopen(path.c_str(), L"wbxN", _SH_DENYWR); // N : not inherited by child processes
 }
 inline bool RenameOver(const NATIVE_PATH& from, const NATIVE_PATH& to) {
     // Other programs, for example a virus scanner, may have opened one of the files for a moment :
@@ -430,9 +452,10 @@ public :
 #ifdef WIN32
         // "a:b" is not a file with this name, but a hidden stream of the file a. The name of
         // the peer may contain it, it is allowed on other platforms.
+        // Dots and spaces at the end are ignored : "a.exe." would be saved as a.exe.
         const size_t separator_pos = path.find_last_of("\\/");
         if (path.find(':', separator_pos == std::string::npos ? 0 : separator_pos) !=
-            std::string::npos) {
+            std::string::npos || path.back() == '.' || path.back() == ' ') {
             errno = 0;
             return Fail("invalid file name");
         }
@@ -546,6 +569,9 @@ struct FileTransfer {
     std::deque<std::shared_ptr<OutgoingFile>> to_answer; // sent, FRAME_RESULT is missing
     uint32_t last_id {0};
     bool     is_sender_active {false}; // see StartFileSender()
+    // How much of Context::pending_send_size may be FRAME_RESULT. Too high if a part of it was
+    // sent already : it starts again when nothing is waiting. Needs ctx_lock.
+    size_t   waiting_answer_size {0};
 
     // Receiving. Only the thread that handles the received data uses these.
     enum class EnumState {
@@ -929,7 +955,14 @@ private :
         AppendFileResult(&frames, id, result);
         std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
         // The user may have disconnected in the callback.
-        return !IsFileConnectionAlive(ctx_ptr) || SendFileFrames(ctx_ptr, frames);
+        if (!IsFileConnectionAlive(ctx_ptr)) {
+            return true;
+        }
+        if (ctx_ptr->pending_send_size == 0) {
+            ctx_ptr->files->waiting_answer_size = 0;
+        }
+        ctx_ptr->files->waiting_answer_size += frames.size() + PENDING_SEND_ITEM_SIZE;
+        return SendFileFrames(ctx_ptr, frames);
     }
 
     //-------------------------------------------------------------------------

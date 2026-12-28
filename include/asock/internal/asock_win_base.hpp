@@ -740,7 +740,9 @@ protected :
         err_msg_ = err_msg;
     }
     bool SendFileFrames(Context* ctx_ptr, const std::vector<char>& frames) override {
+        // Both must be large : a packet may exceed the limit too, see IsPendingSendFull().
         if (max_pending_send_size_ != 0 &&
+            ctx_ptr->files->waiting_answer_size > MAX_FILE_ANSWER_SIZE &&
             ctx_ptr->pending_send_size > max_pending_send_size_ + MAX_FILE_ANSWER_SIZE) {
             err_msg_ = "send error [the peer offers files, but does not receive the answers]";
             return false;

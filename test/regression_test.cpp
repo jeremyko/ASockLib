@@ -2686,6 +2686,7 @@ struct FileServer {
             return true;
         });
     }
+    ~FileServer() { server.StopServer(); } // the threads must not use a half destroyed object
 };
 struct FileClient {
     FileLog log;
@@ -2702,6 +2703,7 @@ struct FileClient {
             return true;
         });
     }
+    ~FileClient() { client.Disconnect(); }
 };
 
 // Both directions at the same time, with packets between the pieces.
@@ -3045,6 +3047,58 @@ TEST_F(FileTransferTest, InvalidFrames) {
     ASSERT_EQ(raw.Recv(answer, sizeof(answer), 5000), 10);
     EXPECT_EQ(std::string(answer, 10), frame("\5" + id + std::string(1, '\0')));
     EXPECT_EQ(Load(saved), "xy");
+}
+
+// A packet that is larger than the limit is waiting : the answer must still be possible.
+TEST_F(FileTransferTest, LargePacketIsWaiting) {
+    const int port = FreePort();
+    const std::string data = MakePattern(1, 10000000);
+    std::atomic<size_t> pending_size{0};
+    FileServer peer;
+    peer.server.SetMaxPendingSendSize(100000);
+    peer.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        size_t size = 0;
+        for (int i = 0; i < 100 && size == 0; i++) { // the first ones fill the socket buffer
+            peer.server.SendData(ctx_ptr, data.data(), data.length());
+            peer.server.GetPendingSendSizeById(ctx_ptr->connection_id, &size);
+        }
+        pending_size = size;
+    });
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket raw;
+    ASSERT_TRUE(raw.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return pending_size > 2000000; }));
+    const std::string name = Path("raw");
+    const std::string saved = Received(name);
+    const std::string id("\0\0\0\1", 4);
+    const std::string begin = "\1" + id + std::string("\0\0\0\0\0\0\0\1", 8) + name;
+    raw.Send(MakeHeader(0x80000000ul + static_cast<unsigned long>(begin.size())) + begin +
+             MakeHeader(0x80000006ul) + "\2" + id + "x" + MakeHeader(0x80000005ul) + "\3" + id +
+             MakePacket("hi"));
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == 1; }));
+    ASSERT_EQ(peer.log.Get("received").size(), 1u);
+    EXPECT_TRUE(peer.log.Get("received")[0].is_ok);
+    EXPECT_EQ(Load(saved), "x");
+    EXPECT_TRUE(peer.log.Get("disconnected").empty()) << peer.server.GetLastErrMsg();
+}
+
+// OnFileSent() may delete the file, also if only a part of it was sent.
+TEST_F(FileTransferTest, DeleteInCallback) {
+    const unsigned short port = FreePort();
+    std::atomic<int> deleted_cnt{0};
+    FileServer peer("");
+    FileClient me;
+    me.client.SetCbOnFileSent([&](Context*, const asock::FileInfo& file, bool is_ok) {
+        deleted_cnt += std::remove(file.path.c_str()) == 0 ? 1 : 0;
+        me.log.Add("sent", file, is_ok);
+    });
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    const std::string path = Create("large", MakePattern(1, 30000000));
+    ASSERT_TRUE(me.client.SendFileToServer(path));
+    ASSERT_TRUE(me.log.WaitForCount("sent", 1));
+    EXPECT_EQ(deleted_cnt, 1);
+    EXPECT_FALSE(FileExists(path));
 }
 
 // A peer that offers files, but never receives the answers, must not use up the memory.

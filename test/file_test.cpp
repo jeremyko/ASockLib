@@ -417,6 +417,8 @@ TEST_F(FileTest, WriterReportsErrors) {
 #if defined(_WIN32)
     EXPECT_FALSE(writer.Open(Path("a") + ":b", 1)); // would be a hidden stream of the file
     EXPECT_FALSE(writer.Open("./12:30.log", 1));
+    EXPECT_FALSE(writer.Open(Path("a.exe") + ".", 1)); // would be saved as a.exe
+    EXPECT_FALSE(writer.Open(Path("a.exe") + ". ", 1));
 #endif
     const std::string path = Path("no_folder") + "/file";
     EXPECT_FALSE(writer.Open(path, 1));
