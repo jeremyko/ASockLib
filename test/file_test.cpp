@@ -393,9 +393,31 @@ TEST_F(FileTest, WritersWithSamePath) {
     EXPECT_EQ(CountParts(path), 0);
 }
 
+#if defined(_WIN32)
+// A virus scanner opens new files for a moment.
+TEST_F(FileTest, WriterWaitsForOtherPrograms) {
+    const std::string path = Path("busy");
+    Save(path, "former");
+    HANDLE opened = CreateFileW(asock::ToNativePath(path).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                NULL, OPEN_EXISTING, 0, NULL);
+    ASSERT_NE(opened, INVALID_HANDLE_VALUE);
+    std::thread other([opened] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CloseHandle(opened);
+    });
+    Save(path, "new");
+    other.join();
+    EXPECT_EQ(Load(path), "new");
+}
+#endif
+
 TEST_F(FileTest, WriterReportsErrors) {
     FileWriter writer;
     EXPECT_FALSE(writer.Open("", 1));
+#if defined(_WIN32)
+    EXPECT_FALSE(writer.Open(Path("a") + ":b", 1)); // would be a hidden stream of the file
+    EXPECT_FALSE(writer.Open("./12:30.log", 1));
+#endif
     const std::string path = Path("no_folder") + "/file";
     EXPECT_FALSE(writer.Open(path, 1));
     EXPECT_NE(writer.GetErrMsg().find("can not create"), std::string::npos) << writer.GetErrMsg();

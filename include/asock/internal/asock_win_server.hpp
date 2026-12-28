@@ -95,6 +95,32 @@ public :
         return SendDataLocked(ctx_ptr, data_ptr, len);
     }
     //-------------------------------------------------------------------------
+    /// Sends a file to a client, from anywhere.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// Opens the file and returns : it is sent later, piece by piece, by the server threads. The
+    /// result is given to OnFileSent(). Do not change the file before that.
+    /// Several files are sent one after another. Packets can be sent meanwhile, they go between
+    /// the pieces : a packet that you send after this call may arrive before the file.
+    /// Every file stays open until it was sent, so do not add thousands of them at once.
+    /// The client decides in OnFileOffered() if it wants the file.
+    /// @param connection_id  Context::connection_id, read it within a callback
+    /// @param path           the client gets only the name of the file, without folders.
+    ///                       Windows : UTF-8
+    /// @return false if that connection is closed, or if the file can not be opened
+    bool SendFileById(uint64_t connection_id, const std::string& path) {
+        const std::shared_ptr<OutgoingFile> file = OpenFileToSend(path);
+        if (file == nullptr) {
+            return false;
+        }
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr) {
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
+        return AddFileToSend(ctx_ptr, file);
+    }
+    //-------------------------------------------------------------------------
     /// How much memory does the data use that waits to be sent to this client?
     /// See SetMaxPendingSendSize(). Can be called by any thread.
     /// @param      connection_id  Context::connection_id
@@ -737,6 +763,7 @@ private :
             if (!is_stopping_) {
                 std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
                 CallbackScope callback_scope(ctx_ptr);
+                FailFiles(ctx_ptr);
                 if (cb_on_client_disconnected_ != nullptr) {
                     cb_on_client_disconnected_(ctx_ptr);
                 } else {
@@ -925,6 +952,7 @@ private :
         ctx_ptr->is_disconnect_requested = false;
         ctx_ptr->tls.reset();
         ctx_ptr->is_tls_handshaking = false;
+        ctx_ptr->files.reset();
         while(!ctx_ptr->pending_send_deque.empty() ) {
             PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
             delete [] pending_sent.pending_sent_data;
@@ -1174,6 +1202,9 @@ private :
             if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
                 OnRecvCompleted(worker_index, ctx_ptr, bytes_transferred, err);
                 ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+            } else if (per_io_ctx->io_type == EnumIOType::IO_FILE) {
+                OnFileSenderPosted(ctx_ptr, per_io_ctx);
+                ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
             } else {
                 OnSendCompleted(ctx_ptr, per_io_ctx, bytes_transferred, err);
                 ReleaseCtx(ctx_ptr, ctx_ptr->send_ref_cnt);
@@ -1273,6 +1304,60 @@ private :
             std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
             NotifySendReady(ctx_ptr);
         }
+        if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            ResumeFileSender(ctx_ptr);
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // See ASockFileBase. A worker thread gets what is posted here, see OnFileSenderPosted().
+    bool StartFileSender(Context* ctx_ptr) override {
+        PER_IO_DATA* per_io_ctx = PopPerIoDataFromCache();
+        if (per_io_ctx == nullptr) {
+            return false;
+        }
+        per_io_ctx->io_type = EnumIOType::IO_FILE;
+        if (!PostFileSender(ctx_ptr, per_io_ctx)) {
+            return false;
+        }
+        ctx_ptr->files->is_sender_active = true;
+        return true;
+    }
+    void StopFileSender(Context* ctx_ptr, bool /*is_finished*/) override {
+        ctx_ptr->files->is_sender_active = false; // see OnSendCompleted()
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held, and the connection must not be closed.
+    // If it fails, per_io_ctx is released already.
+    bool PostFileSender(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
+        // Not send_ref_cnt : it would keep the pieces from being sent directly.
+        ctx_ptr->recv_ref_cnt++;
+        if (!PostQueuedCompletionStatus(handle_completion_port_, 0, (ULONG_PTR)ctx_ptr,
+                                        &per_io_ctx->overlapped)) {
+            ctx_ptr->recv_ref_cnt--;
+            BuildErrMsgString((int)GetLastError());
+            PushPerIoDataToCache(per_io_ctx);
+            return false;
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // Sends the next pieces of a file. If there are more, it is posted again : meanwhile the
+    // threads handle the other connections.
+    void OnFileSenderPosted(Context* ctx_ptr, PER_IO_DATA* per_io_ctx) {
+        if (SendFilePieces(ctx_ptr)) {
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (ctx_ptr->is_connected && ctx_ptr->files != nullptr) {
+                if (!PostFileSender(ctx_ptr, per_io_ctx)) {
+                    RequestTerminate(ctx_ptr);
+                }
+                return;
+            }
+        }
+        PushPerIoDataToCache(per_io_ctx);
     }
 
 private :

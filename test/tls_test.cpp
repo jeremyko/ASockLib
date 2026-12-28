@@ -691,6 +691,50 @@ TEST_F(TlsSocketTest, SendReady) {
 }
 
 // The first packets may arrive together with the end of the handshake.
+TEST_F(TlsSocketTest, SendFile) {
+    const std::string from = Path("file");
+    std::string data;
+    for (int i = 0; i < 5000000; i++) {
+        data += static_cast<char>(i * 7 + i / 251);
+    }
+    std::ofstream(from, std::ios::binary) << data;
+    std::atomic<int> sent_cnt{0};
+    std::atomic<int> received_cnt{0};
+    const auto count = [](std::atomic<int>* cnt) {
+        return [cnt](asock::Context*, const asock::FileInfo&, bool is_ok) {
+            *cnt += is_ok ? 1 : 100;
+        };
+    };
+    EchoServer echo;
+    echo.server.SetCbOnFileSent(count(&sent_cnt));
+    echo.server.SetCbOnFileReceived(count(&received_cnt));
+    echo.server.SetCbOnFileOffered([](asock::Context*, const asock::FileInfo& file) {
+        return "server." + file.name;
+    });
+    Run(echo);
+    Client peer;
+    peer.client.SetCbOnFileSent(count(&sent_cnt));
+    peer.client.SetCbOnFileReceived(count(&received_cnt));
+    peer.client.SetCbOnFileOffered([](asock::Context*, const asock::FileInfo& file) {
+        return "client." + file.name;
+    });
+    ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+    ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == 1; }));
+    EXPECT_TRUE(peer.client.SendFileToServer(from));
+    EXPECT_TRUE(echo.server.SendFileById(echo.last_id, from));
+    EXPECT_TRUE(peer.client.SendToServer("packet", 6));
+    EXPECT_TRUE(WaitFor([&] { return sent_cnt == 2 && peer.recv_cnt == 1; }, 20000));
+    EXPECT_EQ(received_cnt, 2);
+    peer.client.Disconnect();
+    for (const std::string& path : {"server." + from, "client." + from, from}) {
+        std::ifstream file(path, std::ios::binary);
+        EXPECT_TRUE(std::string(std::istreambuf_iterator<char>(file),
+                                std::istreambuf_iterator<char>()) == data) << path;
+        file.close();
+        std::remove(path.c_str());
+    }
+}
+
 TEST_F(TlsSocketTest, SendsInConnectedCallback) {
     EchoServer echo;
     echo.server.SetCbOnClientConnected([&](asock::Context* ctx_ptr) {

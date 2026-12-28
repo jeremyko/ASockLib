@@ -32,6 +32,7 @@ SOFTWARE.
 #include <mutex>
 #include <string>
 #include "asock_comm.hpp"
+#include "asock_file.hpp"
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -69,7 +70,7 @@ inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
 ////////////////////////////////////////////////////////////////////////////////
 /// @endcond
 /// The functions that all servers and clients have.
-class ASockWinBase {
+class ASockWinBase : public ASockFileBase {
 public :
     /// @cond INTERNAL
     virtual ~ASockWinBase() {};
@@ -677,7 +678,12 @@ protected :
                     }
                     complete_packet_data = copied_packet.get();
                 }
-                if (cb_on_recved_complete_packet_ != nullptr) {
+                if (IsFileFrame(ParseHeader(complete_packet_data))) {
+                    if (!HandleFileFrame(ctx_ptr, complete_packet_data + HEADER_SIZE,
+                                         packet_len - HEADER_SIZE)) {
+                        return false; // protocol error : close this connection
+                    }
+                } else if (cb_on_recved_complete_packet_ != nullptr) {
                     //invoke user specific callback
                     cb_on_recved_complete_packet_(ctx_ptr, 
                                                   complete_packet_data+HEADER_SIZE , 
@@ -726,6 +732,23 @@ protected :
         } else {
             OnSendReady(ctx_ptr);
         }
+    }
+
+    //-------------------------------------------------------------------------
+    // See ASockFileBase.
+    void SetFileErrMsg(const std::string& err_msg) override {
+        err_msg_ = err_msg;
+    }
+    bool SendFileFrames(Context* ctx_ptr, const std::vector<char>& frames) override {
+        if (max_pending_send_size_ != 0 &&
+            ctx_ptr->pending_send_size > max_pending_send_size_ + MAX_FILE_ANSWER_SIZE) {
+            err_msg_ = "send error [the peer offers files, but does not receive the answers]";
+            return false;
+        }
+        // The collected packets must be sent before.
+        return FlushSendBatch(ctx_ptr) &&
+               (ctx_ptr->tls != nullptr ? EncryptAndSend(ctx_ptr, frames.data(), frames.size()) :
+                                          SendBatch(ctx_ptr, frames.data(), frames.size()));
     }
 
     //-------------------------------------------------------------------------
@@ -806,8 +829,14 @@ protected :
         }
         ST_HEADER header;
         ctx_ptr->GetBuffer()->PeekData(HEADER_SIZE, header.data_len);
-        const size_t data_len = ParseHeader(header.data_len);
-        if(data_len > max_packet_len_) {
+        size_t data_len = ParseHeader(header.data_len);
+        if(IsFileFrame(data_len)) {
+            data_len = GetFileFrameLen(data_len);
+            if(data_len > MAX_FILE_FRAME_LEN) {
+                err_msg_ = "invalid file frame received";
+                return INVALID_PACKET_LEN;
+            }
+        } else if(data_len > max_packet_len_) {
             err_msg_ = "invalid packet header received";
             return INVALID_PACKET_LEN;
         }

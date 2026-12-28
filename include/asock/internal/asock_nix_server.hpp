@@ -96,6 +96,33 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Sends a file to a client, from anywhere.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// Opens the file and returns : it is sent later, piece by piece, by the server threads. The
+    /// result is given to OnFileSent(). Do not change the file before that.
+    /// Several files are sent one after another. Packets can be sent meanwhile, they go between
+    /// the pieces : a packet that you send after this call may arrive before the file.
+    /// Every file stays open until it was sent, so do not add thousands of them at once.
+    /// The client decides in OnFileOffered() if it wants the file.
+    /// @param connection_id  Context::connection_id, read it within a callback
+    /// @param path           the client gets only the name of the file, without folders.
+    ///                       Windows : UTF-8
+    /// @return false if that connection is closed, or if the file can not be opened
+    bool SendFileById(uint64_t connection_id, const std::string& path) {
+        const std::shared_ptr<OutgoingFile> file = OpenFileToSend(path);
+        if (file == nullptr) {
+            return false;
+        }
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr) {
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
+        return AddFileToSend(ctx_ptr, file);
+    }
+
+    //-------------------------------------------------------------------------
     /// How much memory does the data use that waits to be sent to this client?
     /// See SetMaxPendingSendSize(). Can be called by any thread.
     /// @param      connection_id  Context::connection_id
@@ -527,6 +554,9 @@ private:
         // The socket is closed after the callback :
         // the fd number must not be reused while the user is still referring to it.
         CallbackScope callback_scope(client_ctx);
+        if (is_notified) {
+            FailFiles(client_ctx);
+        }
         if (!is_notified) {
             DBG_LOG("tls handshake was not completed");
         } else if (cb_on_client_disconnected_ != nullptr) {
@@ -646,10 +676,7 @@ private:
                         is_ok = RecvData(ctx_ptr);
                     }
                     if (is_ok && is_writable) {
-                        is_ok = SendPendingData(ctx_ptr);
-                        if (is_ok) {
-                            NotifySendReady(ctx_ptr);
-                        }
+                        is_ok = HandleWritable(ctx_ptr);
                     }
                     if (!is_ok) {
                         // only this client is closed. the server keeps running.

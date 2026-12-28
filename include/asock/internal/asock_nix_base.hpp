@@ -41,6 +41,7 @@ SOFTWARE.
 #include <cstdio>
 #include <unordered_map>
 #include "asock_comm.hpp"
+#include "asock_file.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
@@ -83,7 +84,7 @@ inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
 
 /// @endcond
 /// The functions that all servers and clients have.
-class ASockNixBase {
+class ASockNixBase : public ASockFileBase {
 public :
     /// @cond INTERNAL
     virtual ~ASockNixBase() {};
@@ -472,8 +473,14 @@ private:
         }
         ST_HEADER header ;
         ctx_ptr->recv_buffer.PeekData(HEADER_SIZE, header.data_len);
-        const size_t data_len = ParseHeader(header.data_len);
-        if(data_len > max_packet_len_) {
+        size_t data_len = ParseHeader(header.data_len);
+        if(IsFileFrame(data_len)) {
+            data_len = GetFileFrameLen(data_len);
+            if(data_len > MAX_FILE_FRAME_LEN) {
+                err_msg_ = "invalid file frame received";
+                return INVALID_PACKET_LEN;
+            }
+        } else if(data_len > max_packet_len_) {
             err_msg_ = "invalid packet header received";
             return INVALID_PACKET_LEN;
         }
@@ -810,6 +817,9 @@ protected :
                     if(ctx_ptr->pending_send_deque.empty()) {
                         //sent all data
                         ctx_ptr->is_sent_pending = false; 
+                        if(ctx_ptr->files != nullptr && ctx_ptr->files->is_sender_active) {
+                            break; // the event is still necessary, see StartFileSender()
+                        }
 #ifdef __APPLE__
                         if(!ControlKq(ctx_ptr, EVFILT_WRITE, EV_DELETE ) ||
                            !ControlKq(ctx_ptr, EVFILT_READ, EV_ADD)){
@@ -915,7 +925,12 @@ protected :
                     complete_packet_data = copied_packet.get();
                 }
 
-                if(cb_on_recved_complete_packet_!=nullptr) {
+                if(IsFileFrame(ParseHeader(complete_packet_data))) {
+                    if(!HandleFileFrame(ctx_ptr, complete_packet_data + HEADER_SIZE,
+                                        ctx_ptr->complete_packet_len - HEADER_SIZE)) {
+                        return false; // protocol error : close this connection
+                    }
+                } else if(cb_on_recved_complete_packet_!=nullptr) {
                     //invoke user specific callback
                     cb_on_recved_complete_packet_ (ctx_ptr,
                               complete_packet_data + HEADER_SIZE ,
@@ -971,6 +986,66 @@ protected :
         } else {
             OnSendReady(ctx_ptr);
         }
+    }
+
+    //-------------------------------------------------------------------------
+    // See ASockFileBase.
+    void SetFileErrMsg(const std::string& err_msg) override {
+        err_msg_ = err_msg;
+    }
+    bool SendFileFrames(Context* ctx_ptr, const std::vector<char>& frames) override {
+        if (max_pending_send_size_ != 0 &&
+            ctx_ptr->pending_send_size > max_pending_send_size_ + MAX_FILE_ANSWER_SIZE) {
+            err_msg_ = "send error [the peer offers files, but does not receive the answers]";
+            return false;
+        }
+        // The collected packets must be sent before.
+        return FlushSendBatch(ctx_ptr) &&
+               (ctx_ptr->tls != nullptr ? EncryptAndSend(ctx_ptr, frames.data(), frames.size()) :
+                                          SendBatch(ctx_ptr, frames.data(), frames.size()));
+    }
+
+    // The socket is usually writable : the event for writing arrives again and again, and each
+    // time the next pieces are sent. See HandleWritable().
+    bool StartFileSender(Context* ctx_ptr) override {
+#ifdef __APPLE__
+        if(!ControlKq(ctx_ptr, EVFILT_WRITE, EV_ADD|EV_ENABLE )) {
+#elif __linux__
+        if(!ControlEpoll (ctx_ptr, EPOLLIN | EPOLLOUT , EPOLL_CTL_MOD)){
+#endif
+            return false;
+        }
+        ctx_ptr->files->is_sender_active = true;
+        return true;
+    }
+    void StopFileSender(Context* ctx_ptr, bool is_finished) override {
+        if(!is_finished) {
+            return; // the event is necessary for the waiting data anyway
+        }
+        ctx_ptr->files->is_sender_active = false;
+        if(!ctx_ptr->is_sent_pending) {
+#ifdef __APPLE__
+            ControlKq(ctx_ptr, EVFILT_WRITE, EV_DELETE );
+#elif __linux__
+            ControlEpoll (ctx_ptr, EPOLLIN, EPOLL_CTL_MOD);
+#endif
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // TCP, IPC, and the UDP client. Invoked if the socket is writable.
+    // returns false if this connection must be closed
+    bool HandleWritable(Context* ctx_ptr) {
+        if(!SendPendingData(ctx_ptr)) {
+            return false;
+        }
+        NotifySendReady(ctx_ptr);
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            ResumeFileSender(ctx_ptr);
+        }
+        SendFilePieces(ctx_ptr); // if there is more, this event arrives again
+        return true;
     }
 
     //-------------------------------------------------------------------------
@@ -1285,6 +1360,7 @@ protected :
             ctx_ptr->complete_packet_len = 0;
             ctx_ptr->tls.reset();
             ctx_ptr->is_tls_handshaking = false;
+            ctx_ptr->files.reset();
             ClearPendingSend(ctx_ptr);
         }
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);

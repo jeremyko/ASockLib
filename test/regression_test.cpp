@@ -14,8 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -2576,6 +2579,571 @@ TEST_F(RegressionTest, DisconnectInSendReady) {
     EXPECT_TRUE(WaitFor([&] { return !client.IsConnected(); }));
     EXPECT_EQ(ready_cnt, 2);
     client.Disconnect();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// files
+////////////////////////////////////////////////////////////////////////////////
+// What the callbacks of one side have reported
+class FileLog {
+  public:
+    struct Entry {
+        std::string what; // "offered", "received", "sent" or "disconnected"
+        asock::FileInfo file;
+        bool is_ok;
+    };
+    // folder : prefix of the received files. Empty : refuse all.
+    template <typename Peer>
+    void Watch(Peer& peer, const std::string& folder) {
+        peer.SetCbOnFileOffered([this, folder](Context*, const asock::FileInfo& file) {
+            Add("offered", file, true);
+            return folder.empty() ? folder : folder + file.name;
+        });
+        peer.SetCbOnFileReceived([this](Context*, const asock::FileInfo& file, bool is_ok) {
+            Add("received", file, is_ok);
+        });
+        peer.SetCbOnFileSent([this](Context*, const asock::FileInfo& file, bool is_ok) {
+            Add("sent", file, is_ok);
+        });
+    }
+    void Add(const std::string& what, const asock::FileInfo& file, bool is_ok) {
+        std::lock_guard<std::mutex> lock(lock_);
+        entries_.push_back({what, file, is_ok});
+    }
+    std::vector<Entry> Get(const std::string& what = "") {
+        std::lock_guard<std::mutex> lock(lock_);
+        std::vector<Entry> result;
+        for (const Entry& entry : entries_) {
+            if (what.empty() || entry.what == what) {
+                result.push_back(entry);
+            }
+        }
+        return result;
+    }
+    bool WaitForCount(const std::string& what, size_t cnt, int timeout_ms = 20000) {
+        return WaitFor([&] { return Get(what).size() >= cnt; }, timeout_ms);
+    }
+  private:
+    std::mutex lock_;
+    std::vector<Entry> entries_;
+};
+
+class FileTransferTest : public RegressionTest {
+  protected:
+    void TearDown() override {
+        for (const std::string& path : paths_) {
+            RemoveFile(path);
+        }
+        RegressionTest::TearDown();
+    }
+    // It is deleted at the end of the test.
+    std::string Path(const std::string& name) {
+        paths_.push_back("asock.transfer." + std::to_string(ProcessId()) + "." + name);
+        return paths_.back();
+    }
+    std::string Create(const std::string& name, const std::string& data) {
+        const std::string path = Path(name);
+        std::ofstream(path, std::ios::binary) << data;
+        return path;
+    }
+    // The receiver saves it as "to.<name of the sent file>".
+    std::string Received(const std::string& sent_path) {
+        paths_.push_back("to." + sent_path);
+        return paths_.back();
+    }
+    static std::string Load(const std::string& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    // The number of temporary files that exist for this path
+    static int CountParts(const std::string& path) {
+        int cnt = 0;
+        for (int i = 0; i < 2000; i++) {
+            cnt += FileExists(path + "." + std::to_string(i) + ".part") ? 1 : 0;
+        }
+        return cnt;
+    }
+    std::vector<std::string> paths_;
+};
+
+// The server must be the last member : it is destroyed first.
+struct FileServer {
+    FileLog log;
+    std::atomic<uint64_t> client_id{0};
+    std::atomic<size_t> recv_cnt{0};
+    ASockTcpServer server;
+
+    explicit FileServer(const std::string& folder = "to.") {
+        log.Watch(server, folder);
+        server.SetCbOnClientConnected([this](Context* ctx_ptr) {
+            client_id = ctx_ptr->connection_id;
+        });
+        server.SetCbOnClientDisconnected([this](Context*) {
+            log.Add("disconnected", asock::FileInfo(), true);
+        });
+        server.SetCbOnRecvedCompletePacket([this](Context*, const char*, size_t) {
+            recv_cnt++;
+            return true;
+        });
+    }
+};
+struct FileClient {
+    FileLog log;
+    std::atomic<size_t> recv_cnt{0};
+    ASockTcpClient client;
+
+    explicit FileClient(const std::string& folder = "to.") {
+        log.Watch(client, folder);
+        client.SetCbOnDisconnectedFromServer([this] {
+            log.Add("disconnected", asock::FileInfo(), true);
+        });
+        client.SetCbOnRecvedCompletePacket([this](Context*, const char*, size_t) {
+            recv_cnt++;
+            return true;
+        });
+    }
+};
+
+// Both directions at the same time, with packets between the pieces.
+TEST_F(FileTransferTest, BothDirections) {
+    const unsigned short port = FreePort();
+    FileServer peer;
+    FileClient me;
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+    std::vector<std::string> from_client;
+    std::vector<std::string> from_server;
+    for (size_t size : {0, 1, 65535, 65536, 65537, 5000000, 10}) {
+        const std::string data = MakePattern(size, size);
+        from_client.push_back(Create("c" + std::to_string(size), data));
+        from_server.push_back(Create("s" + std::to_string(size), data));
+        ASSERT_TRUE(me.client.SendFileToServer("./" + from_client.back()))
+            << me.client.GetLastErrMsg();
+        ASSERT_TRUE(peer.server.SendFileById(peer.client_id, from_server.back()))
+            << peer.server.GetLastErrMsg();
+        ASSERT_TRUE(me.client.SendToServer("packet", 6));
+        ASSERT_TRUE(peer.server.SendDataById(peer.client_id, "packet", 6));
+    }
+    const size_t cnt = from_client.size();
+    ASSERT_TRUE(me.log.WaitForCount("sent", cnt));
+    ASSERT_TRUE(peer.log.WaitForCount("sent", cnt));
+    EXPECT_TRUE(WaitFor([&] { return me.recv_cnt == cnt && peer.recv_cnt == cnt; }));
+    for (size_t i = 0; i < cnt; i++) {
+        for (bool is_client : {true, false}) {
+            const std::string& path = (is_client ? from_client : from_server)[i];
+            const auto sent = is_client ? me.log.Get("sent")[i] : peer.log.Get("sent")[i];
+            const auto offered = is_client ? peer.log.Get("offered")[i] : me.log.Get("offered")[i];
+            const auto received = is_client ? peer.log.Get("received")[i] :
+                                              me.log.Get("received")[i];
+            EXPECT_TRUE(sent.is_ok) << path;
+            EXPECT_TRUE(received.is_ok) << path;
+            EXPECT_EQ(sent.file.path, (is_client ? "./" : "") + path);
+            EXPECT_EQ(offered.file.path, "");
+            EXPECT_EQ(received.file.path, Received(path));
+            for (const asock::FileInfo& file : {sent.file, offered.file, received.file}) {
+                EXPECT_EQ(file.id, i + 1);
+                EXPECT_EQ(file.name, path);
+                EXPECT_EQ(file.size, Load(path).size());
+            }
+            EXPECT_TRUE(Load(Received(path)) == Load(path)) << path;
+            EXPECT_EQ(CountParts(Received(path)), 0);
+        }
+    }
+}
+
+TEST_F(FileTransferTest, Ipc) {
+    class Server : public ASockIpcServer {
+      public:
+        ~Server() override { StopServer(); }
+        std::atomic<int> saved_cnt{0};
+      private:
+        std::string OnFileOffered(Context*, const asock::FileInfo& file) override {
+            return "to." + file.name;
+        }
+        void OnFileReceived(Context*, const asock::FileInfo&, bool is_ok) override {
+            saved_cnt += is_ok ? 1 : 100;
+        }
+    };
+    class Client : public ASockIpcClient {
+      public:
+        ~Client() override { Disconnect(); }
+        std::atomic<int> sent_cnt{0};
+      private:
+        void OnFileSent(Context*, const asock::FileInfo&, bool is_ok) override {
+            sent_cnt += is_ok ? 1 : 100;
+        }
+    };
+    Server server;
+    Client client;
+    ASSERT_TRUE(server.RunIpcServer(ipc_path_.c_str())) << server.GetLastErrMsg();
+    ASSERT_TRUE(client.InitIpcClient(ipc_path_.c_str())) << client.GetLastErrMsg();
+    const std::string path = Create("ipc", MakePattern(1, 1000000));
+    ASSERT_TRUE(client.SendFileToServer(path));
+    EXPECT_TRUE(WaitFor([&] { return client.sent_cnt == 1; }));
+    EXPECT_EQ(server.saved_cnt, 1);
+    EXPECT_TRUE(Load(Received(path)) == Load(path));
+}
+
+// The default : nobody can store files here without permission.
+TEST_F(FileTransferTest, RefusedByDefault) {
+    const unsigned short port = FreePort();
+    TcpEchoServer echo;
+    FileClient me;
+    ASSERT_TRUE(echo.Run(port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    const std::string large = Create("large", MakePattern(1, 20000000));
+    const std::string tiny = Create("small", "x");
+    for (const std::string& path : {large, tiny, large}) {
+        ASSERT_TRUE(me.client.SendFileToServer(path));
+    }
+    ASSERT_TRUE(me.log.WaitForCount("sent", 3));
+    const auto sent = me.log.Get("sent");
+    for (size_t i = 0; i < sent.size(); i++) {
+        EXPECT_EQ(sent[i].file.id, i + 1);
+        EXPECT_FALSE(sent[i].is_ok);
+    }
+    ASSERT_TRUE(me.client.SendToServer("hi", 2)); // the connection is still usable
+    EXPECT_TRUE(WaitFor([&] { return me.recv_cnt == 1; }));
+    EXPECT_TRUE(me.log.Get("disconnected").empty());
+    echo.server.StopServer(); // it uses the default callbacks
+}
+
+TEST_F(FileTransferTest, ReceiverCanNotSave) {
+    const unsigned short port = FreePort();
+    FileServer peer("no_such_folder/");
+    FileClient me;
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.SendFileToServer(Create("a", MakePattern(1, 3000000))));
+    ASSERT_TRUE(me.client.SendFileToServer(Create("b", "b")));
+    ASSERT_TRUE(me.log.WaitForCount("sent", 2));
+    ASSERT_TRUE(peer.log.WaitForCount("received", 2));
+    for (int i = 0; i < 2; i++) {
+        EXPECT_FALSE(me.log.Get("sent")[i].is_ok);
+        EXPECT_FALSE(peer.log.Get("received")[i].is_ok);
+    }
+    EXPECT_NE(peer.server.GetLastErrMsg().find("no_such_folder"), std::string::npos);
+    EXPECT_TRUE(me.log.Get("disconnected").empty());
+}
+
+TEST_F(FileTransferTest, SenderCanNotReadEverything) {
+    const unsigned short port = FreePort();
+    const std::string large = Create("large", MakePattern(1, 30000000));
+    const std::string tiny = Create("small", "small");
+    FileServer peer;
+    std::atomic<bool> is_shorter{false};
+    peer.server.SetCbOnFileOffered([&](Context*, const asock::FileInfo& file) {
+        WaitFor([&] { return is_shorter.load(); }); // the system can not store so much
+        return Received(file.name);
+    });
+    FileClient me;
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.SendFileToServer(large));
+    ASSERT_TRUE(me.client.SendFileToServer(tiny));
+    std::ofstream(large, std::ios::binary | std::ios::trunc) << "short";
+    is_shorter = true;
+    ASSERT_TRUE(me.log.WaitForCount("sent", 2));
+    ASSERT_TRUE(peer.log.WaitForCount("received", 2));
+    EXPECT_FALSE(me.log.Get("sent")[0].is_ok);
+    EXPECT_FALSE(peer.log.Get("received")[0].is_ok);
+    EXPECT_TRUE(me.log.Get("sent")[1].is_ok);
+    EXPECT_TRUE(peer.log.Get("received")[1].is_ok);
+    EXPECT_FALSE(FileExists("to." + large));
+    EXPECT_EQ(CountParts("to." + large), 0);
+    EXPECT_EQ(Load("to." + tiny), "small");
+}
+
+// The user gets the result of every file, before the disconnected callback.
+TEST_F(FileTransferTest, ConnectionIsLost) {
+    for (bool is_client_sending : {true, false}) {
+        const unsigned short port = FreePort();
+        const std::string large = Create("large", MakePattern(1, 100000000));
+        const std::string tiny = Create("small", "small");
+        Received(large);
+        FileServer peer;
+        FileClient me;
+        ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+        ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+        ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+        for (const std::string& path : {large, tiny}) {
+            ASSERT_TRUE(is_client_sending ? me.client.SendFileToServer(path) :
+                                            peer.server.SendFileById(peer.client_id, path));
+        }
+        FileLog& sender = is_client_sending ? me.log : peer.log;
+        FileLog& receiver = is_client_sending ? peer.log : me.log;
+        ASSERT_TRUE(receiver.WaitForCount("offered", 1));
+        ASSERT_TRUE(peer.server.DisconnectById(peer.client_id));
+        ASSERT_TRUE(sender.WaitForCount("disconnected", 1));
+        ASSERT_TRUE(receiver.WaitForCount("disconnected", 1));
+        const auto sent = sender.Get();
+        ASSERT_EQ(sent.size(), 3u);
+        EXPECT_EQ(sent[0].what + sent[1].what + sent[2].what, "sentsentdisconnected");
+        EXPECT_EQ(sent[0].file.path, large);
+        EXPECT_EQ(sent[1].file.path, tiny);
+        EXPECT_FALSE(sent[0].is_ok);
+        EXPECT_FALSE(sent[1].is_ok);
+        const auto received = receiver.Get();
+        ASSERT_EQ(received.size(), 3u);
+        EXPECT_EQ(received[1].what + received[2].what, "receiveddisconnected");
+        EXPECT_FALSE(received[1].is_ok);
+        EXPECT_FALSE(FileExists("to." + large));
+        EXPECT_EQ(CountParts("to." + large), 0);
+    }
+}
+
+// No callbacks, and no temporary files are left.
+TEST_F(FileTransferTest, StopWhileSending) {
+    for (bool is_server_stopped : {true, false}) {
+        const unsigned short port = FreePort();
+        const std::string large = Create("large", MakePattern(1, 100000000));
+        FileServer peer;
+        FileClient me;
+        ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+        ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+        ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+        ASSERT_TRUE(me.client.SendFileToServer(large));
+        ASSERT_TRUE(peer.server.SendFileById(peer.client_id, large));
+        ASSERT_TRUE(peer.log.WaitForCount("offered", 1));
+        ASSERT_TRUE(me.log.WaitForCount("offered", 1));
+        if (is_server_stopped) {
+            peer.server.StopServer();
+            EXPECT_EQ(peer.log.Get().size(), 1u);
+            EXPECT_TRUE(me.log.WaitForCount("disconnected", 1));
+        } else {
+            me.client.Disconnect();
+            EXPECT_EQ(me.log.Get().size(), 1u);
+            EXPECT_TRUE(peer.log.WaitForCount("disconnected", 1));
+        }
+        EXPECT_FALSE(me.client.SendFileToServer(large));
+        EXPECT_FALSE(peer.server.SendFileById(peer.client_id, large));
+        me.client.Disconnect();
+        peer.server.StopServer();
+        EXPECT_FALSE(FileExists("to." + large));
+        EXPECT_EQ(CountParts("to." + large), 0);
+    }
+}
+
+// The file is not loaded into memory if the peer does not receive.
+TEST_F(FileTransferTest, MemoryIsLimited) {
+    const int port = FreePort();
+    FileServer peer;
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket silent;
+    ASSERT_TRUE(silent.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+    ASSERT_TRUE(peer.server.SendFileById(peer.client_id,
+                                         Create("large", MakePattern(1, 50000000))));
+    size_t max_size = 0;
+    for (int i = 0; i < 50; i++) {
+        size_t size = 0;
+        ASSERT_TRUE(peer.server.GetPendingSendSizeById(peer.client_id, &size));
+        max_size = size > max_size ? size : max_size;
+        SleepMs(10);
+    }
+    EXPECT_LT(max_size, 200000u); // may be 0 : the rest is in the buffer of the system
+    EXPECT_TRUE(peer.log.Get("sent").empty());
+    ASSERT_TRUE(peer.server.SendDataById(peer.client_id, "hi", 2)); // packets are not blocked
+}
+
+// Packets and OnSendReady() work while a file is sent, even with a tiny limit.
+TEST_F(FileTransferTest, PacketsAreNotStarved) {
+    const unsigned short port = FreePort();
+    FileServer peer;
+    FileClient me;
+    std::atomic<size_t> ready_cnt{0};
+    peer.server.SetMaxPendingSendSize(1000);
+    peer.server.SetCbOnSendReady([&](Context*) { ready_cnt++; });
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+    const std::string path = Create("large", MakePattern(1, 50000000));
+    ASSERT_TRUE(peer.server.SendFileById(peer.client_id, path));
+    size_t sent_cnt = 0;
+    while (peer.log.Get("sent").empty() && sent_cnt < 100000) {
+        const size_t former_ready_cnt = ready_cnt;
+        if (peer.server.SendDataById(peer.client_id, "packet", 6)) {
+            sent_cnt++;
+        } else {
+            ASSERT_TRUE(WaitFor([&] { return ready_cnt > former_ready_cnt; }));
+        }
+    }
+    ASSERT_TRUE(peer.log.WaitForCount("sent", 1));
+    EXPECT_TRUE(peer.log.Get("sent")[0].is_ok);
+    EXPECT_TRUE(WaitFor([&] { return me.recv_cnt == sent_cnt; }));
+    EXPECT_TRUE(Load(Received(path)) == Load(path));
+}
+
+TEST_F(FileTransferTest, SendFileFails) {
+    const unsigned short port = FreePort();
+    const std::string path = Create("a", "a");
+    FileServer peer;
+    FileClient me;
+    EXPECT_FALSE(me.client.SendFileToServer(path)); // not connected
+    EXPECT_FALSE(peer.server.SendFileById(1, path));
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+    EXPECT_FALSE(peer.server.SendFileById(peer.client_id + 1000, path));
+    EXPECT_FALSE(me.client.SendFileToServer(Path("missing")));
+    EXPECT_NE(me.client.GetLastErrMsg().find("missing"), std::string::npos);
+    EXPECT_FALSE(me.client.SetCbOnFileSent(nullptr));
+    ASSERT_TRUE(me.client.SendFileToServer(path));
+    ASSERT_TRUE(me.log.WaitForCount("sent", 1));
+    EXPECT_EQ(me.log.Get("sent")[0].file.id, 1u); // the failed calls are not counted
+    Received(path);
+
+    ASockUdpClient udp_client;
+    ASSERT_TRUE(udp_client.InitUdpClient(LOCAL_IP, FreePort(SOCK_DGRAM), 1024));
+    EXPECT_FALSE(udp_client.SendFileToServer(path));
+}
+
+// Frames that the library never sends
+TEST_F(FileTransferTest, InvalidFrames) {
+    const int port = FreePort();
+    FileServer peer;
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    const std::string name = Path("raw");
+    const std::string saved = Received(name);
+    const std::string id("\0\0\0\1", 4);
+    const auto frame = [](const std::string& body) {
+        return MakeHeader(0x80000000ul + static_cast<unsigned long>(body.size())) + body;
+    };
+    const std::string begin = frame("\1" + id + std::string("\0\0\0\0\0\0\0\2", 8) + name);
+    const std::vector<std::string> invalid = {
+        frame("\2" + id + "x"),                             // data without a file
+        frame("\3" + id),
+        frame("\5" + id + std::string(1, '\0')),            // the result of an unknown file
+        frame("\7" + id),                                   // unknown type
+        frame(""),
+        MakeHeader(0xFFFFFFFFul),                           // too long
+        MakeHeader(0x80000000ul + 65536 + 6),
+        begin + begin,                                      // two files at once
+        begin + frame("\2" + id + "xyz"),                   // larger than announced
+        begin + frame("\2" + id + "x") + frame("\3" + id),  // smaller than announced
+        begin + frame(std::string("\2\0\0\0\2x", 6)),       // other id
+        frame("\1" + id + std::string("\0\0\0\0\0\0\0\2", 8) + "../" + name),
+    };
+    for (size_t i = 0; i < invalid.size(); i++) {
+        RawSocket raw;
+        ASSERT_TRUE(raw.Connect(port));
+        raw.Send(invalid[i]);
+        EXPECT_TRUE(raw.IsClosedByPeer(5000)) << i;
+        EXPECT_TRUE(peer.log.WaitForCount("disconnected", i + 1)) << i;
+    }
+    for (const FileLog::Entry& entry : peer.log.Get("received")) {
+        EXPECT_FALSE(entry.is_ok);
+    }
+    EXPECT_FALSE(FileExists(saved));
+    EXPECT_EQ(CountParts(saved), 0);
+    // The same file, sent correctly
+    RawSocket raw;
+    ASSERT_TRUE(raw.Connect(port));
+    raw.Send(begin + frame("\2" + id + "x") + frame("\2" + id + "y") + frame("\3" + id));
+    char answer[10];
+    ASSERT_EQ(raw.Recv(answer, sizeof(answer), 5000), 10);
+    EXPECT_EQ(std::string(answer, 10), frame("\5" + id + std::string(1, '\0')));
+    EXPECT_EQ(Load(saved), "xy");
+}
+
+// A peer that offers files, but never receives the answers, must not use up the memory.
+TEST_F(FileTransferTest, AnswersAreLimited) {
+    const int port = FreePort();
+    TcpEchoServer echo;
+    echo.server.SetMaxPendingSendSize(1);
+    std::atomic<bool> is_closed{false};
+    echo.server.SetCbOnClientDisconnected([&](Context*) { is_closed = true; });
+    ASSERT_TRUE(echo.Run(port));
+    RawSocket raw;
+    ASSERT_TRUE(raw.Connect(port));
+    const std::string body = std::string("\1\0\0\0\1", 5) + std::string(8, '\0') + "a";
+    std::string frames;
+    for (int i = 0; i < 1000; i++) {
+        frames += MakeHeader(0x80000000ul + static_cast<unsigned long>(body.size())) + body;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    while (!is_closed && std::chrono::steady_clock::now() - start < std::chrono::seconds(30)) {
+        raw.Send(frames);
+    }
+    EXPECT_TRUE(is_closed);
+    EXPECT_NE(echo.server.GetLastErrMsg(), "");
+    echo.server.StopServer(); // it uses the default callbacks
+}
+
+// Many clients and server threads, every thread adds files.
+TEST_F(FileTransferTest, ManyClients) {
+    const unsigned short port = FreePort();
+    const int client_cnt = 10;
+    const size_t file_cnt = 20;
+    const std::string path = Create("many", MakePattern(3, 200000));
+    std::atomic<size_t> ok_cnt{0};
+    std::atomic<size_t> failed_cnt{0};
+    std::mutex lock;
+    std::vector<uint64_t> ids;
+    std::vector<std::unique_ptr<ASockTcpClient>> clients;
+    ASockTcpServer server;
+    const auto count = [&](Context*, const asock::FileInfo&, bool is_ok) {
+        (is_ok ? ok_cnt : failed_cnt)++;
+    };
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        std::lock_guard<std::mutex> guard(lock);
+        ids.push_back(ctx_ptr->connection_id);
+    });
+    server.SetCbOnFileSent(count);
+    server.SetCbOnFileOffered([&](Context* ctx_ptr, const asock::FileInfo& file) {
+        std::lock_guard<std::mutex> guard(lock);
+        paths_.push_back("to." + std::to_string(ctx_ptr->connection_id) + "." + file.name);
+        return paths_.back();
+    });
+    server.SetCbOnFileReceived([&](Context* ctx_ptr, const asock::FileInfo& file, bool is_ok) {
+        EXPECT_TRUE(is_ok) << server.GetLastErrMsg();
+        count(ctx_ptr, file, is_ok);
+    });
+    ASSERT_TRUE(server.SetServerThreadCount(4));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    for (int i = 0; i < client_cnt; i++) {
+        clients.emplace_back(new ASockTcpClient);
+        clients[i]->SetCbOnFileSent(count);
+        clients[i]->SetCbOnFileOffered([&, i](Context*, const asock::FileInfo& file) {
+            std::lock_guard<std::mutex> guard(lock);
+            paths_.push_back("to.c" + std::to_string(i) + "." + file.name);
+            return paths_.back();
+        });
+        ASockTcpClient* client = clients[i].get();
+        client->SetCbOnFileReceived([&, client](Context* ctx_ptr, const asock::FileInfo& file,
+                                                bool is_ok) {
+            EXPECT_TRUE(is_ok) << client->GetLastErrMsg();
+            count(ctx_ptr, file, is_ok);
+        });
+        ASSERT_TRUE(clients[i]->InitTcpClient(LOCAL_IP, port));
+    }
+    ASSERT_TRUE(WaitFor([&] {
+        std::lock_guard<std::mutex> guard(lock);
+        return ids.size() == static_cast<size_t>(client_cnt);
+    }));
+    const std::vector<uint64_t> all_ids = ids;
+    std::thread server_side([&] {
+        for (size_t i = 0; i < file_cnt; i++) {
+            for (uint64_t id : all_ids) {
+                EXPECT_TRUE(server.SendFileById(id, path)) << server.GetLastErrMsg();
+            }
+        }
+    });
+    for (size_t i = 0; i < file_cnt; i++) {
+        for (auto& client : clients) {
+            EXPECT_TRUE(client->SendFileToServer(path)) << client->GetLastErrMsg();
+        }
+    }
+    server_side.join();
+    // both directions, and both sides report
+    EXPECT_TRUE(WaitFor([&] { return ok_cnt + failed_cnt == client_cnt * file_cnt * 4; }, 60000));
+    EXPECT_EQ(failed_cnt, 0u);
+    clients.clear();
+    server.StopServer();
+    for (const std::string& saved : std::set<std::string>(paths_.begin(), paths_.end())) {
+        EXPECT_TRUE(Load(saved) == Load(path)) << saved;
+    }
 }
 
 // The data of the callback stays valid until the callback returns.

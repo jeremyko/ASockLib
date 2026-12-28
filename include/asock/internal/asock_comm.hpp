@@ -209,6 +209,8 @@ public :
 // Encrypted data is received in pieces of this size (at most).
 const size_t TLS_RECV_LEN = 16 * 1024;
 
+struct FileTransfer; // see asock_file.hpp
+
 //-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__ 
 typedef struct  sockaddr_un SOCKADDR_UN ;
@@ -266,6 +268,8 @@ typedef struct _Context_ {
     // Server only : the user does not know this connection until the handshake is completed.
     bool is_tls_handshaking {false};
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
+    // nullptr : no file was sent or received yet. Needs ctx_lock.
+    std::shared_ptr<FileTransfer> files;
     /// @endcond
 } Context ;
 /// @cond INTERNAL
@@ -282,6 +286,7 @@ enum class EnumIOType {
     IO_SEND,
     IO_RECV,
     IO_QUIT, // not used
+    IO_FILE, // posted by the server itself : send the next pieces of a file
     IO_UNKNOWN // no operation is running
 };
 
@@ -353,6 +358,8 @@ typedef struct _Context_ {
     // Server only : the user does not know this connection until the handshake is completed.
     bool is_tls_handshaking {false};
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
+    // nullptr : no file was sent or received yet. Needs ctx_lock.
+    std::shared_ptr<FileTransfer> files;
     std::vector<char> tls_recv_buffer; //must be valid until WSARecv completes
     /// @endcond
 } Context ;

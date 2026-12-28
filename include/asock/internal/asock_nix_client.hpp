@@ -86,6 +86,31 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Sends a file to the server.
+    /// TCP, TLS, IPC only. Can be called by any thread, also within the callbacks.
+    /// Opens the file and returns : it is sent later, piece by piece, by the client thread. The
+    /// result is given to OnFileSent(). Do not change the file, and do not call Disconnect()
+    /// before that.
+    /// Several files are sent one after another. Packets can be sent meanwhile, they go between
+    /// the pieces : a packet that you send after this call may arrive before the file.
+    /// Every file stays open until it was sent, so do not add thousands of them at once.
+    /// The server decides in OnFileOffered() if it wants the file.
+    /// @param path  the server gets only the name of the file, without folders. Windows : UTF-8
+    /// @return false if not connected, or if the file can not be opened
+    bool SendFileToServer(const std::string& path) {
+        if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+            err_msg_ = "send error [udp can not send files]";
+            return false;
+        }
+        const std::shared_ptr<OutgoingFile> file = OpenFileToSend(path);
+        if (file == nullptr) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        return AddFileToSend(&client_ctx_, file);
+    }
+
+    //-------------------------------------------------------------------------
     /// Memory used by the data that waits to be sent, see SetMaxPendingSendSize().
     /// @return bytes. 0 : everything was given to the system
     size_t GetPendingSendSize() {
@@ -176,6 +201,7 @@ private :
 #endif
         client_ctx_.is_packet_len_calculated = false;
         client_ctx_.complete_packet_len = 0;
+        client_ctx_.files.reset();
     }
 
     //-------------------------------------------------------------------------
@@ -226,6 +252,7 @@ private :
         bool is_closed_by_user = !is_connected_.exchange(false);
         CloseSocket();
         if(!is_closed_by_user) {
+            FailFiles(&client_ctx_);
             InvokeServerDisconnectedHandler();
         }
         is_client_thread_running_ = false;
@@ -288,10 +315,7 @@ private :
             }
         }
         if (is_writable) {
-            if (!SendPendingData(&client_ctx_)) {
-                return false;
-            }
-            NotifySendReady(&client_ctx_);
+            return HandleWritable(&client_ctx_);
         }
         return true;
     }

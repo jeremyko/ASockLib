@@ -12,7 +12,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
-| `internal/asock_file.hpp` | the frames of a file that is sent or received, `FileReader`, `FileWriter` |
+| `internal/asock_file.hpp` | the frames of a file, `FileReader`, `FileWriter`, and `ASockFileBase`: file transfer for all platforms |
 
 `ASockServerBase` and `ASockClientBase` exist twice, for nix and for windows, with the same
 public functions. Change both, and keep their comments equal. The `asock_win_*` files must
@@ -78,6 +78,23 @@ As soon as data waits, later packets wait behind it, so the order never changes.
 If `IsPendingSendFull()` refuses a packet, it notes that in the `Context`. The thread that has
 sent waiting data then calls `NotifySendReady()`, which invokes `OnSendReady()` once if there
 is enough room.
+
+## Files
+
+A file is sent as frames between the packets. The highest bit of the header marks them, see
+`EnumFileFrame`. Former versions close the connection, because the length is too large for them.
+
+- **Sending:** `SendFilePieces()` reads and sends the next pieces, without holding `ctx_lock`
+  while it reads. It is called by the thread that handles the connection as long as the socket
+  is writable. The windows server has no such event: it posts `IO_FILE` to its own completion
+  port. If more than one piece is waiting, or a packet of the user was refused, it stops until
+  the waiting data was sent. So a file never needs much memory, and packets go first.
+- **Receiving:** `HandleFileFrame()` writes the pieces to a temporary file, which gets its real
+  name when it is complete. The receiver answers every `FRAME_BEGIN` with one `FRAME_RESULT`, in
+  the same order. It does not wait for the end of a file that it refuses or can not save. The
+  sender goes on without waiting for the answer, and stops when it arrives.
+- **End of the connection:** `FailFiles()` reports all unfinished files before the disconnected
+  callback.
 
 ## TLS
 

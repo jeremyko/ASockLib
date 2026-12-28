@@ -28,6 +28,7 @@ SOFTWARE.
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <functional>
 #include <system_error>
 
 #include "asock_comm.hpp"
@@ -47,13 +48,17 @@ namespace asock {
 
 /// A file that is sent or received.
 struct FileInfo {
-    /// Identifies the file on this connection. Each side counts the files that it sends.
+    /// Set by asock. Each side counts the files that it sends on this connection : 1, 2, 3...
+    /// Calls that returned false are not counted. The receiver gets the same number.
     uint32_t    id {0};
     /// The name without folders, UTF-8. If it was received, the peer has chosen it. It never
     /// contains / or \\, but an existing file may have the same name.
     std::string name;
     /// bytes
     uint64_t    size {0};
+    /// The path on this computer, the peer never gets it. Sender : what you gave to asock.
+    /// Receiver : what OnFileOffered() has returned, empty before that.
+    std::string path;
 };
 
 /// @cond INTERNAL
@@ -244,10 +249,20 @@ inline FILE* CreateNewFile(const NATIVE_PATH& path) {
     return _wfsopen(path.c_str(), L"wbxN", _SH_DENYWR);
 }
 inline bool RenameOver(const NATIVE_PATH& from, const NATIVE_PATH& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        return true;
+    // Other programs, for example a virus scanner, may have opened one of the files for a moment :
+    // try again, for about half a second.
+    DWORD last_err = 0;
+    for (int i = 0; i < 30; i++) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            return true;
+        }
+        last_err = GetLastError();
+        if (last_err != ERROR_ACCESS_DENIED && last_err != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        Sleep(10);
     }
-    errno = GetLastError() == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+    errno = last_err == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
     return false;
 }
 inline void DeleteFileIfExists(const NATIVE_PATH& path) {
@@ -327,6 +342,7 @@ public :
         remaining_len_ = size;
         file->name = name;
         file->size = size;
+        file->path = path;
         return true;
     }
 
@@ -406,10 +422,21 @@ public :
         Discard();
         path_ = path;
         remaining_len_ = size;
+        err_msg_.clear();
         if (path.empty()) {
             errno = 0;
             return Fail("the path is empty");
         }
+#ifdef WIN32
+        // "a:b" is not a file with this name, but a hidden stream of the file a. The name of
+        // the peer may contain it, it is allowed on other platforms.
+        const size_t separator_pos = path.find_last_of("\\/");
+        if (path.find(':', separator_pos == std::string::npos ? 0 : separator_pos) !=
+            std::string::npos) {
+            errno = 0;
+            return Fail("invalid file name");
+        }
+#endif
         // Another connection or process may be receiving a file with the same path.
         for (int i = 0; i < 1000 && file_ == nullptr; i++) {
             static std::atomic<uint32_t> last_number{0};
@@ -502,6 +529,442 @@ private :
     uint64_t    remaining_len_ {0};
     std::string err_msg_;
 };
+
+//-----------------------------------------------------------------------------
+// A file that is being sent. Only the thread that is sending uses the reader.
+struct OutgoingFile {
+    FileInfo   info;
+    FileReader reader;
+    bool       is_begun {false};   // FRAME_BEGIN was sent. Needs ctx_lock.
+    bool       is_aborted {false}; // FRAME_ABORT was sent. Needs ctx_lock.
+};
+
+// The files of one connection, see Context::files.
+struct FileTransfer {
+    // Sending. These need ctx_lock.
+    std::deque<std::shared_ptr<OutgoingFile>> to_send;   // the first one is being sent
+    std::deque<std::shared_ptr<OutgoingFile>> to_answer; // sent, FRAME_RESULT is missing
+    uint32_t last_id {0};
+    bool     is_sender_active {false}; // see StartFileSender()
+
+    // Receiving. Only the thread that handles the received data uses these.
+    enum class EnumState {
+        NO_FILE,
+        SAVING,
+        IGNORING // the result was already sent, but the peer did not know it yet
+    };
+    EnumState  state {EnumState::NO_FILE};
+    FileInfo   receiving;
+    FileWriter writer;
+};
+
+// The pieces that are sent before other events of the same thread are handled.
+const int FILE_PIECES_AT_ONCE = 4;
+// A peer that does not receive, but goes on offering files, must not use more memory than
+// SetMaxPendingSendSize() and this.
+const size_t MAX_FILE_ANSWER_SIZE = 1024 * 1024;
+
 /// @endcond
+//-----------------------------------------------------------------------------
+/// The callbacks for sending and receiving files, for all servers and clients.
+/// To send a file, see SendFileById() of the servers and SendFileToServer() of the clients.
+/// TCP, TLS, IPC only. Both sides need asock 2.4.0 or later : a former version disconnects.
+class ASockFileBase {
+public :
+    /// @cond INTERNAL
+    virtual ~ASockFileBase() {}
+    /// @endcond
+    //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for the result of a file that you have sent.
+    /// It is invoked instead of OnFileSent(), see there for the details.
+    /// Call this before running the server / connecting the client.
+    /// @return false if cb is null
+    bool SetCbOnFileSent(std::function<void(Context*, const FileInfo&, bool)> cb) {
+        if (cb == nullptr) {
+            SetFileErrMsg("callback is null");
+            return false;
+        }
+        cb_on_file_sent_ = cb;
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback that decides if a file is received.
+    /// It is invoked instead of OnFileOffered(), see there for the details.
+    /// Call this before running the server / connecting the client.
+    /// @return false if cb is null
+    bool SetCbOnFileOffered(std::function<std::string(Context*, const FileInfo&)> cb) {
+        if (cb == nullptr) {
+            SetFileErrMsg("callback is null");
+            return false;
+        }
+        cb_on_file_offered_ = cb;
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for a file that was received.
+    /// It is invoked instead of OnFileReceived(), see there for the details.
+    /// Call this before running the server / connecting the client.
+    /// @return false if cb is null
+    bool SetCbOnFileReceived(std::function<void(Context*, const FileInfo&, bool)> cb) {
+        if (cb == nullptr) {
+            SetFileErrMsg("callback is null");
+            return false;
+        }
+        cb_on_file_received_ = cb;
+        return true;
+    }
+
+private :
+    /// Inheritance usage : override this to get the result of a file that you have sent.
+    /// Invoked once for every call of SendFileById() or SendFileToServer() that returned true, in
+    /// the same order. Not if you called StopServer() or Disconnect() before.
+    /// Parameters : the connection, the file, and the result. true : the peer has saved the
+    /// complete file. false : it was refused, could not be read or saved, or the connection was
+    /// lost. In that case this is invoked before the disconnected callback.
+    virtual void OnFileSent(Context*, const FileInfo&, bool) {}
+    /// Inheritance usage : override this to receive files. By default, all files are refused.
+    /// The peer wants to send this file. Return the path where it is saved, with the name of the
+    /// file. An existing file is replaced, the folder must exist. Windows : the path is UTF-8.
+    /// Until the file is complete, it has another name in the same folder (*.part).
+    /// The peer has chosen the name and the size : check them. Do not wait here.
+    /// @return empty : refuse the file. OnFileReceived() is not invoked then.
+    virtual std::string OnFileOffered(Context*, const FileInfo&) { return std::string(); }
+    /// Inheritance usage : override this to be notified of received files.
+    /// Invoked once for every file that you accepted. Not if you called StopServer() or
+    /// Disconnect() before.
+    /// Parameters : the connection, the file, and the result. true : the complete file is saved
+    /// at FileInfo::path. false : it could not be saved, or the peer did not send all of it.
+    /// Nothing is left of it, and a former file with this path was not changed.
+    virtual void OnFileReceived(Context*, const FileInfo&, bool) {}
+    /// @cond INTERNAL
+
+    // nullptr : OnFileSent(), OnFileOffered(), OnFileReceived() are invoked instead.
+    std::function<void(Context*, const FileInfo&, bool)> cb_on_file_sent_ {nullptr};
+    std::function<std::string(Context*, const FileInfo&)> cb_on_file_offered_ {nullptr};
+    std::function<void(Context*, const FileInfo&, bool)> cb_on_file_received_ {nullptr};
+
+    //-------------------------------------------------------------------------
+    void NotifyFileSent(Context* ctx_ptr, const FileInfo& file, bool is_ok) {
+        if (cb_on_file_sent_ != nullptr) {
+            cb_on_file_sent_(ctx_ptr, file, is_ok);
+        } else {
+            OnFileSent(ctx_ptr, file, is_ok);
+        }
+    }
+    void NotifyFileReceived(Context* ctx_ptr, const FileInfo& file, bool is_ok) {
+        if (cb_on_file_received_ != nullptr) {
+            cb_on_file_received_(ctx_ptr, file, is_ok);
+        } else {
+            OnFileReceived(ctx_ptr, file, is_ok);
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held.
+    // Would the next piece have to wait behind much other data? A user whose packet was refused
+    // goes first : otherwise the pieces would fill the room that OnSendReady() waits for.
+    static bool IsRoomForFile(const Context* ctx_ptr) {
+        return ctx_ptr->pending_send_size <= FILE_CHUNK_LEN && !ctx_ptr->is_send_refused;
+    }
+    static bool IsFileConnectionAlive(const Context* ctx_ptr) {
+        return ctx_ptr->is_connected && !ctx_ptr->is_disconnect_requested &&
+               !ctx_ptr->is_tls_handshaking;
+    }
+
+protected :
+    //-------------------------------------------------------------------------
+    // Implemented for each platform.
+    virtual void SetFileErrMsg(const std::string& err_msg) = 0;
+    // ctx_lock must be held. frames : complete, with the headers. They are sent now or later,
+    // after the packets that were already accepted.
+    // returns false if it failed : the connection is closed.
+    virtual bool SendFileFrames(Context* ctx_ptr, const std::vector<char>& frames) = 0;
+    // ctx_lock must be held, is_sender_active is false.
+    // From now on, the thread that handles this connection calls SendFilePieces() again and
+    // again. returns false if it failed.
+    virtual bool StartFileSender(Context* ctx_ptr) = 0;
+    // ctx_lock must be held, is_sender_active is true. SendFilePieces() has nothing to do now.
+    // is_finished false : much data is waiting. Go on when it was sent.
+    virtual void StopFileSender(Context* ctx_ptr, bool is_finished) = 0;
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must not be held : this uses the disk.
+    // returns nullptr if the file can not be sent, the error message is set.
+    std::shared_ptr<OutgoingFile> OpenFileToSend(const std::string& path) {
+        std::shared_ptr<OutgoingFile> file = std::make_shared<OutgoingFile>();
+        if (!file->reader.Open(path, &file->info)) {
+            SetFileErrMsg(file->reader.GetErrMsg());
+            return nullptr;
+        }
+        return file;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. The file is sent after the ones that were added before.
+    // returns false if there is no connection, the error message is set.
+    bool AddFileToSend(Context* ctx_ptr, const std::shared_ptr<OutgoingFile>& file) {
+        if (!IsFileConnectionAlive(ctx_ptr)) {
+            SetFileErrMsg("send error [not connected]");
+            return false;
+        }
+        if (ctx_ptr->files == nullptr) {
+            ctx_ptr->files = std::make_shared<FileTransfer>();
+        }
+        FileTransfer& files = *ctx_ptr->files;
+        files.to_send.push_back(file);
+        if (!files.is_sender_active && IsRoomForFile(ctx_ptr) && !StartFileSender(ctx_ptr)) {
+            files.to_send.pop_back();
+            return false;
+        }
+        file->info.id = ++files.last_id;
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. Call this after waiting data was sent, and after NotifySendReady().
+    void ResumeFileSender(Context* ctx_ptr) {
+        if (ctx_ptr->files != nullptr && !ctx_ptr->files->is_sender_active &&
+            !ctx_ptr->files->to_send.empty() && IsFileConnectionAlive(ctx_ptr) &&
+            IsRoomForFile(ctx_ptr) && !StartFileSender(ctx_ptr)) {
+            shutdown(ctx_ptr->socket, 2); // both directions : the file would wait forever
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must not be held. Only one thread at a time may call this for a connection.
+    // Sends the next pieces, but not too many : other connections of this thread are waiting.
+    // returns true if this must be called again, false if StopFileSender() was called or there
+    // is nothing to do.
+    bool SendFilePieces(Context* ctx_ptr) {
+        std::vector<char> chunk;
+        std::vector<char> frames;
+        for (int i = 0; i < FILE_PIECES_AT_ONCE; i++) {
+            std::shared_ptr<OutgoingFile> file;
+            {//lock scope
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                if (ctx_ptr->files == nullptr || !ctx_ptr->files->is_sender_active) {
+                    return false;
+                }
+                const bool is_finished = ctx_ptr->files->to_send.empty() ||
+                                         !IsFileConnectionAlive(ctx_ptr);
+                if (is_finished || !IsRoomForFile(ctx_ptr)) {
+                    StopFileSender(ctx_ptr, is_finished);
+                    return false;
+                }
+                file = ctx_ptr->files->to_send.front();
+            }
+            // The disk may be slow : other threads can send packets meanwhile.
+            chunk.resize(FILE_CHUNK_LEN);
+            size_t chunk_len = 0;
+            const bool is_read = file->reader.Read(chunk.data(), chunk.size(), &chunk_len);
+            const bool is_last = !is_read || file->reader.GetRemainingLen() == 0;
+            if (!is_read) {
+                SetFileErrMsg(file->reader.GetErrMsg());
+            }
+            if (is_last) {
+                file->reader.Close();
+            }
+            frames.clear();
+            if (!file->is_begun) { // only this thread changes it
+                AppendFileBegin(&frames, file->info);
+            }
+            if (chunk_len > 0) {
+                AppendFileFrame(&frames, EnumFileFrame::FRAME_DATA, file->info.id,
+                                chunk.data(), chunk_len);
+            }
+            if (is_last) {
+                AppendFileFrame(&frames, is_read ? EnumFileFrame::FRAME_END :
+                                                   EnumFileFrame::FRAME_ABORT, file->info.id);
+            }
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (ctx_ptr->files == nullptr || !IsFileConnectionAlive(ctx_ptr) ||
+                ctx_ptr->files->to_send.empty() || ctx_ptr->files->to_send.front() != file) {
+                continue; // disconnected, or the peer does not want this file
+            }
+            file->is_begun = true;
+            if (is_last) {
+                file->is_aborted = !is_read;
+                ctx_ptr->files->to_answer.push_back(file);
+                ctx_ptr->files->to_send.pop_front();
+            }
+            if (!SendFileFrames(ctx_ptr, frames)) {
+                StopFileSender(ctx_ptr, true);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must not be held. Only the thread that handles the received data calls this.
+    // data : a frame without the header
+    // returns false if this connection must be closed, the error message is set.
+    bool HandleFileFrame(Context* ctx_ptr, const char* data, size_t len) {
+        FileFrame frame;
+        if (!ParseFileFrame(data, len, &frame)) {
+            SetFileErrMsg("invalid file frame received");
+            return false;
+        }
+        std::shared_ptr<FileTransfer> files;
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (!IsFileConnectionAlive(ctx_ptr)) {
+                return true; // the caller checks this too
+            }
+            if (ctx_ptr->files == nullptr) {
+                ctx_ptr->files = std::make_shared<FileTransfer>();
+            }
+            files = ctx_ptr->files;
+        }
+        if (frame.type == EnumFileFrame::FRAME_RESULT) {
+            return HandleFileResult(ctx_ptr, files.get(), frame);
+        }
+        if (frame.type == EnumFileFrame::FRAME_BEGIN) {
+            return HandleFileBegin(ctx_ptr, files.get(), frame);
+        }
+        if (files->state == FileTransfer::EnumState::NO_FILE || files->receiving.id != frame.id) {
+            SetFileErrMsg("unexpected file frame received");
+            return false;
+        }
+        const bool is_saving = files->state == FileTransfer::EnumState::SAVING;
+        if (frame.type == EnumFileFrame::FRAME_DATA) {
+            if (!is_saving) {
+                return true;
+            }
+            if (frame.data_len > files->writer.GetRemainingLen()) {
+                SetFileErrMsg("more file data received than announced");
+                return false;
+            }
+            return files->writer.Write(frame.data, frame.data_len) ||
+                   FinishReceivedFile(ctx_ptr, files.get(), false,
+                                      FileTransfer::EnumState::IGNORING);
+        }
+        // FRAME_END, FRAME_ABORT
+        if (!is_saving) {
+            files->state = FileTransfer::EnumState::NO_FILE;
+            return true;
+        }
+        const bool is_end = frame.type == EnumFileFrame::FRAME_END;
+        if (is_end && files->writer.GetRemainingLen() != 0) {
+            SetFileErrMsg("less file data received than announced");
+            return false;
+        }
+        return FinishReceivedFile(ctx_ptr, files.get(), is_end && files->writer.Commit(),
+                                  FileTransfer::EnumState::NO_FILE);
+    }
+
+    //-------------------------------------------------------------------------
+    // ctx_lock must not be held. The connection is closed : no more files are added.
+    // The user gets the result of the files that are not finished. Must be called before the
+    // disconnected callback.
+    void FailFiles(Context* ctx_ptr) {
+        std::shared_ptr<FileTransfer> files;
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            files.swap(ctx_ptr->files);
+        }
+        if (files == nullptr) {
+            return;
+        }
+        if (files->state == FileTransfer::EnumState::SAVING) {
+            files->state = FileTransfer::EnumState::NO_FILE;
+            files->writer.Discard();
+            NotifyFileReceived(ctx_ptr, files->receiving, false);
+        }
+        for (const std::shared_ptr<OutgoingFile>& file : files->to_answer) {
+            NotifyFileSent(ctx_ptr, file->info, false);
+        }
+        for (const std::shared_ptr<OutgoingFile>& file : files->to_send) {
+            NotifyFileSent(ctx_ptr, file->info, false);
+        }
+    }
+
+private :
+    //-------------------------------------------------------------------------
+    // The peer wants to send a file.
+    bool HandleFileBegin(Context* ctx_ptr, FileTransfer* files, const FileFrame& frame) {
+        if (files->state == FileTransfer::EnumState::SAVING) {
+            SetFileErrMsg("unexpected file frame received");
+            return false;
+        }
+        files->receiving = FileInfo();
+        files->receiving.id = frame.id;
+        files->receiving.name = frame.name;
+        files->receiving.size = frame.file_size;
+        files->receiving.path = cb_on_file_offered_ != nullptr ?
+                                cb_on_file_offered_(ctx_ptr, files->receiving) :
+                                OnFileOffered(ctx_ptr, files->receiving);
+        if (files->receiving.path.empty()) {
+            files->state = FileTransfer::EnumState::IGNORING;
+            return SendFileResult(ctx_ptr, frame.id, EnumFileResult::RESULT_REFUSED);
+        }
+        files->state = FileTransfer::EnumState::SAVING;
+        return files->writer.Open(files->receiving.path, files->receiving.size) ||
+               FinishReceivedFile(ctx_ptr, files, false, FileTransfer::EnumState::IGNORING);
+    }
+
+    //-------------------------------------------------------------------------
+    // The file was saved, or that is not possible. Tells it to the peer and to the user.
+    bool FinishReceivedFile(Context* ctx_ptr, FileTransfer* files, bool is_ok,
+                            FileTransfer::EnumState next_state) {
+        if (!is_ok) {
+            // empty if the peer has sent FRAME_ABORT
+            SetFileErrMsg(files->writer.GetErrMsg().empty() ?
+                          "file error [the peer could not send the complete file]" :
+                          files->writer.GetErrMsg());
+            files->writer.Discard();
+        }
+        files->state = next_state;
+        const bool is_sent = SendFileResult(ctx_ptr, files->receiving.id,
+                                            is_ok ? EnumFileResult::RESULT_SAVED :
+                                                    EnumFileResult::RESULT_FAILED);
+        NotifyFileReceived(ctx_ptr, files->receiving, is_ok);
+        return is_sent;
+    }
+
+    //-------------------------------------------------------------------------
+    // returns false if the connection must be closed
+    bool SendFileResult(Context* ctx_ptr, uint32_t id, EnumFileResult result) {
+        std::vector<char> frames;
+        AppendFileResult(&frames, id, result);
+        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+        // The user may have disconnected in the callback.
+        return !IsFileConnectionAlive(ctx_ptr) || SendFileFrames(ctx_ptr, frames);
+    }
+
+    //-------------------------------------------------------------------------
+    // The peer has saved a file of this side, or it does not want it.
+    bool HandleFileResult(Context* ctx_ptr, FileTransfer* files, const FileFrame& frame) {
+        std::shared_ptr<OutgoingFile> file;
+        bool is_ok = frame.result == EnumFileResult::RESULT_SAVED;
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            // The results arrive in the same order as the files.
+            if (!files->to_answer.empty()) {
+                file = files->to_answer.front();
+                if (file->info.id == frame.id) {
+                    files->to_answer.pop_front();
+                } else {
+                    file = nullptr;
+                }
+            } else if (!files->to_send.empty() && !is_ok) {
+                file = files->to_send.front(); // the rest is not sent any more
+                if (file->is_begun && file->info.id == frame.id) {
+                    files->to_send.pop_front();
+                } else {
+                    file = nullptr;
+                }
+            }
+            is_ok = is_ok && file != nullptr && !file->is_aborted;
+        }
+        if (file == nullptr) {
+            SetFileErrMsg("unexpected file frame received");
+            return false;
+        }
+        NotifyFileSent(ctx_ptr, file->info, is_ok);
+        return true;
+    }
+    /// @endcond
+};
 } //namespace
 #endif
