@@ -123,7 +123,7 @@ streaming.
   fetchcontent_declare(
       asock
       GIT_REPOSITORY https://github.com/jeremyko/ASockLib
-      GIT_TAG        6a7c1a5f8ce5785e20edf608b56a976352a29eb9 #2.3.0
+      GIT_TAG        d88801089a4336c19bab6b67acabbffb523c5ec5 #2.4.0
   )
   fetchcontent_makeavailable(asock)
   ```
