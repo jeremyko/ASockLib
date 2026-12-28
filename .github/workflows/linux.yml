@@ -47,6 +47,7 @@ jobs:
           set -o pipefail
           ./out/test/buffertest 2>&1 | tee test.log
           ./out/test/asocktest 2>&1 | tee -a test.log
+          ./out/test/filetest 2>&1 | tee -a test.log
           ./out/test/tlstest 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="${{ matrix.filter }}" 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log

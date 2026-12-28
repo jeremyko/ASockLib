@@ -12,6 +12,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
+| `internal/asock_file.hpp` | the frames of a file that is sent or received, `FileReader`, `FileWriter` |
 
 `ASockServerBase` and `ASockClientBase` exist twice, for nix and for windows, with the same
 public functions. Change both, and keep their comments equal. The `asock_win_*` files must
