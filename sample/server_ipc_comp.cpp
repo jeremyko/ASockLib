@@ -47,7 +47,7 @@ class Server {
         std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
         if(! server_.SendData(context_ptr, data_ptr, len) ) {
             std::cerr << GetLastErrMsg() <<"\n"; 
-            exit(EXIT_FAILURE);
+            return false; // the server keeps running
         }
         return true;
     }

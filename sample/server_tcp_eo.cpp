@@ -59,7 +59,7 @@ class Server {
         //this is echo server
         if (!server_.SendData(ctx_ptr, data_ptr, len)) {
             ELOG( "error! "<< server_.GetLastErrMsg() ); 
-            exit(EXIT_FAILURE);
+            return false; // the server keeps running
         }
         return true;
     }
