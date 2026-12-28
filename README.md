@@ -6,6 +6,7 @@
 
 - Supports TCP, UDP and Unix Domain Socket(UDS).
 - Supports TLS for TCP (optional, needs OpenSSL).
+- Sends files of any size (TCP, TLS, UDS).
 - It performs buffering internally(TCP,UDS).
 - When all user data is received, the user-specified callback is called.
 - No repeat send calls until all are sent. When send returns
@@ -271,6 +272,9 @@ void SendMore() { // call it once to start, chunk_ is the first chunk
 void OnSendReady(asock::Context*) override { SendMore(); }
 ```
 
+The peer receives normal packets. Begin each one with a byte that tells if it is data or the end.
+Complete programs: [server_tcp_stream.cpp](sample/server_tcp_stream.cpp), [client_tcp_stream.cpp](sample/client_tcp_stream.cpp).
+
 - `OnSendReady()` (or `SetCbOnSendReady()`) is invoked once after a packet was refused, as soon
   as not more than half of the limit is waiting. If a large packet is refused although less was
   waiting, it is invoked when nothing is waiting any more. TCP, TLS and IPC only.
@@ -285,6 +289,44 @@ void OnSendReady(asock::Context*) override { SendMore(); }
   thread that runs your callback usually also has to send this data, and it can only do
   so after your callback has returned. Return from the callback, and check the size
   later, for example in your own thread.
+
+## Sending files (TCP, TLS, IPC)
+
+Servers use `SendFileById()`, clients `SendFileToServer()`. The file is sent in small pieces,
+so it is never completely in memory, and you can send packets meanwhile.
+
+```cpp
+// the sender, here a client
+client.SendFileToServer("logs/app.log"); // returns immediately, the file is sent later
+
+void OnFileSent(asock::Context*, const asock::FileInfo& file, bool is_ok) override {
+    // is_ok : the peer has saved the complete file.path
+}
+```
+
+```cpp
+// the receiver, here a server
+std::string OnFileOffered(asock::Context*, const asock::FileInfo& file) override {
+    if (file.size > MAX_FILE_SIZE) {
+        return "";                       // refuse it
+    }
+    return "received/" + file.name;      // save it here, the folder must exist
+}
+void OnFileReceived(asock::Context*, const asock::FileInfo& file, bool is_ok) override {
+    // is_ok : the complete file is at file.path. Otherwise nothing is left of it.
+}
+```
+
+Complete programs: [server_tcp_file.cpp](sample/server_tcp_file.cpp), [client_tcp_file.cpp](sample/client_tcp_file.cpp).
+
+- All files are refused unless the receiver implements `OnFileOffered()` (or
+  `SetCbOnFileOffered()`).
+- Both sides need asock 2.4.0 or later. A former version closes the connection.
+- The peer chooses `file.name`. It never contains a folder, but **an existing file with the
+  same name is replaced**. If several clients send files, use for example a folder for each.
+- Do not change the file, and do not call `Disconnect()` before `OnFileSent()` was invoked.
+- Packets do not wait for files: a packet that you send after a file may arrive before it.
+- If the connection is lost, the file is not resumed. Send it again.
 
 ## Disconnecting a client (TCP, IPC server)
 

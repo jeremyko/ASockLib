@@ -21,6 +21,9 @@ callback. If both are there, only the callback that was set is invoked.
 | `OnClientConnected()` | `SetCbOnClientConnected()` | server: new client |
 | `OnClientDisconnected()` | `SetCbOnClientDisconnected()` | server: a connection was closed |
 | `OnSendReady()` | `SetCbOnSendReady()` | a packet was refused because too much data was waiting, now there is room again |
+| `OnFileOffered()` | `SetCbOnFileOffered()` | the peer wants to send a file : where to save it, or refuse it |
+| `OnFileReceived()` | `SetCbOnFileReceived()` | a file that you accepted was saved, or it failed |
+| `OnFileSent()` | `SetCbOnFileSent()` | the result of a file that you have sent |
 | `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
 
 They are invoked by the threads of asock, for different clients at the same time. See
@@ -33,6 +36,8 @@ asock::ASockServerBase::SetServerThreadCount().
 | server, within a callback of this client | `SendData()` |
 | server, later or in another thread | `SendDataById()` |
 | client | `SendToServer()` |
+| server, a file | `SendFileById()` |
+| client, a file | `SendFileToServer()` |
 
 ## Errors
 
