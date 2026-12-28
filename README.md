@@ -1,8 +1,14 @@
 # ASockLib
 
-## Features
+**A C++11 header-only library for exchanging messages and files over TCP, UDP and Unix domain sockets.**
 
-**A C++11 header-only, simple and easy cross-platform socket library.**
+You send a message, and the callback of the other side gets the whole message. ASock does the
+rest: splitting the byte stream into messages, waiting when the peer is slow, and sending from
+any thread.
+
+Use it if you write both programs: they must use the same simple [wire format](#wire-format).
+
+## Features
 
 - Supports TCP, UDP and Unix Domain Socket(UDS).
 - Supports TLS for TCP (optional, needs OpenSSL).
