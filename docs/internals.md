@@ -60,9 +60,10 @@ both are 0. `StopServer()` closes the sockets and waits for that.
 1. The data is received into the `CumBuffer` of the connection.
 2. `OnCalculateDataLen()` reads the 4 byte header. A length above `SetMaxPacketLen()` closes
    the connection, before any memory is allocated. A too small buffer is enlarged.
-3. The callback gets every complete packet, usually directly from the receive buffer. A
-   packet that wraps around the end of the buffer is copied first.
-4. The rest stays in the buffer until more data arrives.
+3. The callback gets every complete packet, directly from the receive buffer. Only
+   with TLS, a packet can wrap around the end of the buffer : it is copied first.
+4. The rest stays in the buffer until more data arrives. `MoveToFront()` moves it to the front
+   if the packet would not fit before the end of the buffer.
 
 ## Sending
 

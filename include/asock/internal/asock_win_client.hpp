@@ -584,6 +584,11 @@ protected :
             // Start at the front again : otherwise only the space up to the end of
             // the buffer is used, and one more recv is necessary.
             buffer->ReSet();
+        } else {
+            // The rest of the packet follows : then the packet need not be copied.
+            const PER_IO_DATA* per_io_ctx = client_ctx_.per_recv_io_ctx;
+            buffer->MoveToFront(per_io_ctx->is_packet_len_calculated ?
+                                per_io_ctx->complete_recv_len : HEADER_SIZE);
         }
         size_t want_recv_len = buffer->GetLinearFreeSpace();
         if (want_recv_len == 0) {

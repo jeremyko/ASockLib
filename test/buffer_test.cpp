@@ -1639,3 +1639,75 @@ TEST(ContiguousData, NullIfNotContiguousOrTooShort) {
     ASSERT_EQ(buffer.GetContiguousData(3), storage_begin);
     EXPECT_EQ(std::string(storage_begin, 3), "345");
 }
+
+//-----------------------------------------------------------------------------
+// The rest of the packet is received into the free space behind its first part.
+TEST(MoveToFront, PacketAtTheEndIsNotDivided) {
+    CumBuffer buffer;
+    buffer.MoveToFront(1); // not initialized : does nothing
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    buffer.MoveToFront(1); // no data : does nothing
+    char received[] = "1234567abc";
+    ASSERT_EQ(buffer.Append(10, received), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(7), cumbuffer::OP_RSLT_OK);
+    // |0123456789|
+    // ------------
+    // |       abc|
+    buffer.MoveToFront(7);
+    // |abc       |
+    EXPECT_EQ(buffer.GetCurReadPos(), 0u);
+    ASSERT_EQ(buffer.GetLinearFreeSpace(), 7u);
+    memcpy(buffer.GetLinearAppendPtr(), "defg123", 7);
+    buffer.IncreaseData(7);
+    ASSERT_NE(buffer.GetContiguousData(7), nullptr);
+    EXPECT_EQ(std::string(buffer.GetContiguousData(7), 7), "abcdefg");
+}
+
+TEST(MoveToFront, EveryPositionAndLength) {
+    const size_t capacity = 9;
+    for (size_t read = 0; read <= capacity; read++) {
+        for (size_t len = 0; len <= capacity; len++) {
+            for (size_t packet_len = len; packet_len <= capacity; packet_len++) {
+                SCOPED_TRACE(::testing::Message() << "read=" << read << " len=" << len
+                                                  << " packet_len=" << packet_len);
+                CumBuffer buffer;
+                ASSERT_EQ(buffer.Init(capacity), cumbuffer::OP_RSLT_OK);
+                std::vector<char> skipped(capacity, '-');
+                std::vector<char> data(capacity);
+                for (size_t i = 0; i < capacity; i++) {
+                    data[i] = (char)('a' + i);
+                }
+                if (read > 0) {
+                    ASSERT_EQ(buffer.Append(read, skipped.data()), cumbuffer::OP_RSLT_OK);
+                }
+                // The unread data must not become empty : otherwise it could not wrap around.
+                const size_t first_len = std::min(len, capacity - read);
+                ASSERT_EQ(buffer.Append(first_len, data.data()), cumbuffer::OP_RSLT_OK);
+                if (read > 0) {
+                    ASSERT_EQ(buffer.ConsumeData(read), cumbuffer::OP_RSLT_OK);
+                }
+                ASSERT_EQ(buffer.Append(len - first_len, data.data() + first_len),
+                          cumbuffer::OP_RSLT_OK);
+                const bool is_divided = first_len > 0 && first_len < len;
+                const uint64_t read_pos = buffer.GetCurReadPos();
+
+                buffer.MoveToFront(packet_len);
+                ExpectBufferEquals(buffer, std::deque<char>(data.begin(), data.begin() + len));
+                if (is_divided || packet_len <= capacity - read) {
+                    EXPECT_EQ(buffer.GetCurReadPos(), read_pos); // not moved
+                }
+                if (len > 0 && !is_divided) {
+                    // The whole packet fits behind the read position.
+                    if (packet_len > len) {
+                        ASSERT_GE(buffer.GetLinearFreeSpace(), packet_len - len);
+                        memcpy(buffer.GetLinearAppendPtr(), data.data() + len, packet_len - len);
+                        buffer.IncreaseData(packet_len - len);
+                    }
+                    ASSERT_NE(buffer.GetContiguousData(packet_len), nullptr);
+                    EXPECT_EQ(memcmp(buffer.GetContiguousData(packet_len), data.data(),
+                                     packet_len), 0);
+                }
+            }
+        }
+    }
+}

@@ -1177,6 +1177,10 @@ protected :
             // Start at the front again : otherwise only the space up to the end of
             // the buffer is used, and one more recv is necessary.
             ctx_ptr->recv_buffer.ReSet();
+        } else {
+            // The rest of the packet follows : then the packet need not be copied.
+            ctx_ptr->recv_buffer.MoveToFront(ctx_ptr->is_packet_len_calculated ?
+                                             ctx_ptr->complete_packet_len : HEADER_SIZE);
         }
         size_t free_linear_len = ctx_ptr->recv_buffer.GetLinearFreeSpace();
         if(free_linear_len == 0) {

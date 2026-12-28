@@ -330,6 +330,26 @@ public:
         assert(cumulated_len_ <= buffer_len_);
     }
 
+    //-------------------------------------------------------------------------
+    //for direct buffer write
+    // Call this before receiving the rest of a packet whose first part is stored.
+    // Moves the unread data to the front if a packet of packet_len bytes does not fit between
+    // the read position and the end : otherwise the packet would wrap around the end.
+    // Does nothing if the unread data already wraps around the end.
+    void MoveToFront(size_t packet_len) {
+        const char* data = GetContiguousData(cumulated_len_);
+        if (data == nullptr) {
+            return;
+        }
+        const size_t read = static_cast<size_t>(data - storage_.data());
+        if (packet_len <= buffer_len_ - read) {
+            return;
+        }
+        std::memmove(storage_.data(), data, cumulated_len_);
+        cur_read_ = 0;
+        cur_write_ = cumulated_len_;
+    }
+
 #ifdef CUMBUFFER_DEBUG
     // Prints the state of the buffer.
     void    DebugPos(int line) {

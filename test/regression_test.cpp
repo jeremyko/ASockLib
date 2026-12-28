@@ -2206,6 +2206,71 @@ TEST_F(RegressionTest, PacketsWrapAroundTheBuffer) {
     echo.server.StopServer();
 }
 
+// Is the packet still in the receive buffer, or was it copied? The unread data follows it.
+bool IsInRecvBuffer(Context* ctx_ptr, const char* data, size_t len) {
+    return data + len == ctx_ptr->GetBuffer()->GetUnReadDataPtr();
+}
+
+// Many packets that end at every position of the receive buffer
+std::string MakePacketStream(size_t packet_cnt, size_t max_len) {
+    std::string stream;
+    for (size_t i = 0; i < packet_cnt; i++) {
+        stream += MakePacket(MakePattern(i, i % (max_len + 1)));
+    }
+    return stream;
+}
+
+TEST_F(RegressionTest, ServerDoesNotCopyRecvedPackets) {
+    const int port = FreePort();
+    const std::string stream = MakePacketStream(3000, 60);
+    std::string received;
+    size_t copied_cnt = 0;
+    std::atomic<size_t> recv_cnt{0};
+    ASockTcpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        received += MakePacket(std::string(data, len));
+        if (!IsInRecvBuffer(ctx_ptr, data, len)) {
+            copied_cnt++;
+        }
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, 64));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(stream);
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 3000; }));
+    server.StopServer();
+    EXPECT_TRUE(received == stream);
+    EXPECT_EQ(copied_cnt, 0u);
+}
+
+TEST_F(RegressionTest, ClientDoesNotCopyRecvedPackets) {
+    const unsigned short port = FreePort();
+    const std::string stream = MakePacketStream(3000, 60);
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::string received;
+    size_t copied_cnt = 0;
+    std::atomic<size_t> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        received += MakePacket(std::string(data, len));
+        if (!IsInRecvBuffer(ctx_ptr, data, len)) {
+            copied_cnt++;
+        }
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port, 10, 64));
+    RawSocket peer(listener.Accept());
+    peer.Send(stream);
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 3000; }));
+    client.Disconnect();
+    EXPECT_TRUE(received == stream);
+    EXPECT_EQ(copied_cnt, 0u);
+}
+
 // Slower than the sender : its socket buffer is full again and again.
 std::string RecvSlowly(RawSocket& peer, size_t len) {
     std::string received;

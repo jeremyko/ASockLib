@@ -812,6 +812,10 @@ private :
                 // Start at the front again : otherwise only the space up to the end of
                 // the buffer is used, and one more recv is necessary.
                 ctx->GetBuffer()->ReSet();
+            } else if (ctx->tls == nullptr) {
+                // The rest of the packet follows : then the packet need not be copied.
+                ctx->GetBuffer()->MoveToFront(per_io_ctx->is_packet_len_calculated ?
+                                              per_io_ctx->complete_recv_len : HEADER_SIZE);
             }
             size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
             DBG_LOG("want to recv len = " << free_linear_len);
