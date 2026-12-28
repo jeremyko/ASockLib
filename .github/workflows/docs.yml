@@ -21,7 +21,7 @@ jobs:
             options: ""
           - name: windows
             options: |
-              EXCLUDE_PATTERNS = */asock_nix_* */asock_buffer.hpp
+              EXCLUDE_PATTERNS = */asock_nix_* */asock_buffer.hpp */internal/README.md
               PREDEFINED = WIN32=1 _WIN32=1
     name: ${{ matrix.name }}
     steps:

@@ -16,7 +16,7 @@ STRIP_FROM_INC_PATH     = include
 
 # Linux/macOS and windows have their own classes with the same names and the same
 # comments : only one of them can be shown. The CI also checks the windows files.
-EXCLUDE_PATTERNS        = */asock_win_* */asock_buffer.hpp
+EXCLUDE_PATTERNS        = */asock_win_* */asock_buffer.hpp */internal/README.md
 PREDEFINED              = __linux__=1
 
 # Everything between "@cond INTERNAL" and "@endcond" is left out.
