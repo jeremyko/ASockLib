@@ -2949,6 +2949,237 @@ TEST_F(FileTransferTest, MemoryIsLimited) {
     ASSERT_TRUE(peer.server.SendDataById(peer.client_id, "hi", 2)); // packets are not blocked
 }
 
+// Receives one file and the packets between its pieces, more slowly than they are sent.
+struct SlowReceiver {
+    static const size_t PACKET_CNT = 100; // some may arrive after the file
+    std::string begin; // the frame without the header
+    std::string data;
+    size_t packet_cnt {0};
+    bool is_ok {false};
+    std::atomic<bool> is_done {false};
+
+    void Run(RawSocket& peer) {
+        is_ok = RecvFile(peer);
+        is_done = true;
+    }
+  private:
+    // RecvAll() may receive more.
+    static std::string RecvExactly(RawSocket& peer, size_t len) {
+        std::string received(len, '\0');
+        size_t received_len = 0;
+        while (received_len < len) {
+            const int part_len = peer.Recv(&received[received_len],
+                                           static_cast<int>(len - received_len), 5000);
+            if (part_len <= 0) {
+                break;
+            }
+            received_len += part_len;
+        }
+        received.resize(received_len);
+        return received;
+    }
+    // returns false if something is wrong
+    bool RecvFile(RawSocket& peer) {
+        SleepMs(100);
+        bool is_ended = false;
+        for (size_t i = 0; !is_ended || packet_cnt < PACKET_CNT; i++) {
+            if (i % 2 == 0) {
+                SleepMs(1);
+            }
+            const std::string header = RecvExactly(peer, 4);
+            if (header.length() != 4) {
+                return false;
+            }
+            const size_t value = asock::ParseHeader(header.data());
+            const size_t len = value & 0x7FFFFFFF;
+            const std::string body = RecvExactly(peer, len);
+            if (body.length() != len) {
+                return false;
+            }
+            if (value == len) {
+                packet_cnt++;
+            } else if (len < 5) {
+                return false;
+            } else if (body[0] == 1) {
+                begin = body;
+            } else if (body[0] == 2) {
+                data += body.substr(5);
+            } else if (body[0] == 3) { // everything was sent : answer that it is saved
+                peer.Send(MakeHeader(0x80000006ul) + "\5" + body.substr(1, 4) +
+                          std::string(1, '\0'));
+                is_ended = true;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Otherwise the system takes so much data that the library never has to wait.
+void SetSmallSendBuffer(Context* ctx_ptr) {
+    const int size = 100000;
+    EXPECT_EQ(setsockopt(ctx_ptr->socket, SOL_SOCKET, SO_SNDBUF, (const char*)&size,
+                         sizeof(size)), 0);
+}
+
+// Everything arrives, and only a small part of the file is in memory.
+TEST_F(FileTransferTest, ServerSendsToSlowPeer) {
+    const int port = FreePort();
+    const std::string data = MakePattern(1, 30000000);
+    const std::string path = Create("large", data);
+    FileServer peer;
+    peer.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        SetSmallSendBuffer(ctx_ptr);
+        peer.client_id = ctx_ptr->connection_id;
+    });
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket slow;
+    ASSERT_TRUE(slow.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+    ASSERT_TRUE(peer.server.SendFileById(peer.client_id, path));
+    SlowReceiver receiver;
+    std::thread thread([&] { receiver.Run(slow); });
+    size_t max_size = 0;
+    size_t sent_cnt = 0;
+    while (!receiver.is_done) {
+        size_t size = 0;
+        peer.server.GetPendingSendSizeById(peer.client_id, &size);
+        max_size = std::max<size_t>(max_size, size);
+        if (sent_cnt < SlowReceiver::PACKET_CNT &&
+            peer.server.SendDataById(peer.client_id, "packet", 6)) {
+            sent_cnt++;
+        }
+        SleepMs(1);
+    }
+    thread.join();
+    ASSERT_TRUE(receiver.is_ok);
+    EXPECT_EQ(receiver.begin.substr(13), path);
+    EXPECT_TRUE(receiver.data == data);
+    EXPECT_EQ(receiver.packet_cnt, sent_cnt);
+    EXPECT_GT(max_size, 0u);
+    EXPECT_LT(max_size, 200000u);
+    ASSERT_TRUE(peer.log.WaitForCount("sent", 1));
+    EXPECT_TRUE(peer.log.Get("sent")[0].is_ok);
+}
+
+TEST_F(FileTransferTest, ClientSendsToSlowPeer) {
+    const unsigned short port = FreePort();
+    const std::string data = MakePattern(2, 30000000);
+    const std::string path = Create("large", data);
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    FileClient me;
+    me.client.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        SetSmallSendBuffer(ctx_ptr);
+        me.recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    RawSocket slow(listener.Accept());
+    slow.Send(MakePacket("go"));
+    ASSERT_TRUE(WaitFor([&] { return me.recv_cnt == 1; }));
+    ASSERT_TRUE(me.client.SendFileToServer(path));
+    SlowReceiver receiver;
+    std::thread thread([&] { receiver.Run(slow); });
+    size_t max_size = 0;
+    size_t sent_cnt = 0;
+    while (!receiver.is_done) {
+        max_size = std::max<size_t>(max_size, me.client.GetPendingSendSize());
+        if (sent_cnt < SlowReceiver::PACKET_CNT && me.client.SendToServer("packet", 6)) {
+            sent_cnt++;
+        }
+        SleepMs(1);
+    }
+    thread.join();
+    ASSERT_TRUE(receiver.is_ok);
+    EXPECT_EQ(receiver.begin.substr(13), path);
+    EXPECT_TRUE(receiver.data == data);
+    EXPECT_EQ(receiver.packet_cnt, sent_cnt);
+    EXPECT_GT(max_size, 0u);
+    EXPECT_LT(max_size, 200000u);
+    ASSERT_TRUE(me.log.WaitForCount("sent", 1));
+    EXPECT_TRUE(me.log.Get("sent")[0].is_ok);
+}
+
+// The file has to wait at first, and must be sent later.
+TEST_F(FileTransferTest, SendFileWhilePacketsAreWaiting) {
+    const int port = FreePort();
+    const std::string data = MakePattern(3, 1000000);
+    const std::string path = Create("a", data);
+    FileServer peer;
+    peer.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        SetSmallSendBuffer(ctx_ptr);
+        peer.client_id = ctx_ptr->connection_id;
+    });
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket slow;
+    ASSERT_TRUE(slow.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return peer.client_id != 0; }));
+    const std::string packet = MakePattern(4, 2000000);
+    for (size_t i = 0; i < SlowReceiver::PACKET_CNT; i++) { // windows takes the first one at once
+        ASSERT_TRUE(peer.server.SendDataById(peer.client_id, packet.data(),
+                                             i < 5 ? packet.length() : 1));
+    }
+    size_t size = 0;
+    ASSERT_TRUE(peer.server.GetPendingSendSizeById(peer.client_id, &size));
+    ASSERT_GT(size, 1000000u);
+    ASSERT_TRUE(peer.server.SendFileById(peer.client_id, path));
+    SlowReceiver receiver;
+    receiver.Run(slow);
+    ASSERT_TRUE(receiver.is_ok);
+    EXPECT_EQ(receiver.begin.substr(13), path);
+    EXPECT_TRUE(receiver.data == data);
+    ASSERT_TRUE(peer.log.WaitForCount("sent", 1));
+    EXPECT_TRUE(peer.log.Get("sent")[0].is_ok);
+}
+
+// Needs 9 GB of free disk space, and is not executed by default :
+// regressiontest --gtest_also_run_disabled_tests --gtest_filter=*LargerThan4GB
+TEST_F(FileTransferTest, DISABLED_LargerThan4GB) {
+    const unsigned short port = FreePort();
+    const uint64_t size = 4400000123u;
+    const uint64_t step = 1000000;
+    const std::string path = Path("huge");
+    {
+        std::ofstream file(path, std::ios::binary);
+        for (uint64_t pos = 0; pos < size; pos += step) { // a different content everywhere
+            const std::string number = std::to_string(pos);
+            file.seekp(static_cast<std::streamoff>(pos));
+            file.write(number.data(), static_cast<std::streamsize>(number.length()));
+        }
+        file.seekp(static_cast<std::streamoff>(size - 1));
+        file << "x";
+        ASSERT_TRUE(file.good());
+    }
+    FileServer peer;
+    FileClient me;
+    ASSERT_TRUE(peer.server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.InitTcpClient(LOCAL_IP, port));
+    ASSERT_TRUE(me.client.SendFileToServer(path));
+    ASSERT_TRUE(me.log.WaitForCount("sent", 1, 600000));
+    ASSERT_TRUE(me.log.Get("sent")[0].is_ok);
+    EXPECT_EQ(me.log.Get("sent")[0].file.size, size);
+    ASSERT_TRUE(peer.log.WaitForCount("received", 1));
+    EXPECT_EQ(peer.log.Get("received")[0].file.size, size);
+    std::ifstream sent(path, std::ios::binary);
+    std::ifstream received(Received(path), std::ios::binary);
+    std::vector<char> sent_part(step);
+    std::vector<char> received_part(step);
+    uint64_t compared = 0;
+    while (true) {
+        sent.read(sent_part.data(), static_cast<std::streamsize>(step));
+        received.read(received_part.data(), static_cast<std::streamsize>(step));
+        ASSERT_EQ(sent.gcount(), received.gcount()) << compared;
+        if (sent.gcount() == 0) {
+            break;
+        }
+        ASSERT_TRUE(sent_part == received_part) << compared;
+        compared += static_cast<uint64_t>(sent.gcount());
+    }
+    EXPECT_EQ(compared, size);
+}
+
 // Packets and OnSendReady() work while a file is sent, even with a tiny limit.
 TEST_F(FileTransferTest, PacketsAreNotStarved) {
     const unsigned short port = FreePort();
