@@ -17,6 +17,7 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1882,6 +1883,60 @@ TEST_F(RegressionTest, ServerThreadsClientsComeAndGo) {
     EXPECT_GT(test.connected.size(), 0u);
     EXPECT_TRUE(test.connected == test.disconnected); // each of them exactly once
     test.server.StopServer();
+}
+
+// The peer sends a packet and resets the connection, while the server still has data to send.
+// Windows : one thread gets the packet, another one the failed send.
+TEST_F(RegressionTest, ServerThreadsNoPacketAfterDisconnected) {
+    const int port = FreePort();
+    const std::string data = MakePattern(1, 60000);
+    std::mutex lock;
+    std::set<uint64_t> disconnected;
+    std::atomic<int> late_cnt{0};
+    ASockTcpServer server;
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        for (int i = 0; i < 200 && server.SendData(ctx_ptr, data.data(), data.length()); i++) {
+        }
+    });
+    server.SetCbOnClientDisconnected([&](Context* ctx_ptr) {
+        std::lock_guard<std::mutex> guard(lock);
+        disconnected.insert(ctx_ptr->connection_id);
+    });
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (disconnected.count(ctx_ptr->connection_id) > 0) {
+            late_cnt++;
+        }
+        return true;
+    });
+    ASSERT_TRUE(server.SetServerThreadCount(8));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 8; t++) {
+        clients.push_back(std::thread([&] {
+            for (int i = 0; i < 50; i++) {
+                RawSocket peer;
+                if (peer.Connect(port)) {
+                    char buffer[16];
+                    peer.Recv(buffer, sizeof(buffer), 1000);
+                    SleepMs(1);
+                    peer.Send(MakePacket("x"));
+                    const auto until = std::chrono::steady_clock::now() +
+                                       std::chrono::microseconds(i * 3);
+                    while (std::chrono::steady_clock::now() < until) {
+                    }
+                    peer.CloseHard();
+                }
+            }
+        }));
+    }
+    for (std::thread& client : clients) {
+        client.join();
+    }
+    EXPECT_TRUE(WaitFor([&] { return server.GetCountOfClients() == 0; }));
+    server.StopServer();
+    EXPECT_GT(disconnected.size(), 0u);
+    EXPECT_EQ(late_cnt, 0);
 }
 
 TEST_F(RegressionTest, ServerThreadsStopInCallback) {

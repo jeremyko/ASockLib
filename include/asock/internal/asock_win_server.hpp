@@ -1212,7 +1212,8 @@ private :
         bool is_ok = false;
         { //lock scope
             std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
-            is_ok = RecvData(worker_index, ctx_ptr, bytes_transferred);
+            // Another thread may have closed the connection meanwhile, because a send failed.
+            is_ok = ctx_ptr->is_connected && RecvData(worker_index, ctx_ptr, bytes_transferred);
         }
         // Continue to receive messages.
         if (!is_ok || !IssueRecv(ctx_ptr)) {
