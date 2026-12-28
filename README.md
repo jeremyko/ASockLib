@@ -1,10 +1,10 @@
 # ASockLib
 
-**A C++11 header-only library for exchanging messages and files over TCP, UDP and Unix domain sockets.**
+**A portable C++11 header-only library for exchanging messages and files over TCP, UDP and Unix domain sockets.**
 
 You send a message, and the callback of the other side gets the whole message. ASock does the
 rest: splitting the byte stream into messages, waiting when the peer is slow, and sending from
-any thread.
+any thread. The same code works on Linux, macOS and Windows, and they can talk to each other.
 
 Use it if you write both programs: they must use the same simple [wire format](#wire-format).
 
@@ -13,6 +13,7 @@ Use it if you write both programs: they must use the same simple [wire format](#
 - Supports TCP, UDP and Unix Domain Socket(UDS).
 - Supports TLS for TCP (optional, needs OpenSSL).
 - Sends files of any size (TCP, TLS, UDS).
+- Streams large data with little memory: `OnSendReady()` tells you when to send more (TCP, TLS, UDS).
 - It performs buffering internally(TCP,UDS).
 - When all user data is received, the user-specified callback is called.
 - No repeat send calls until all are sent. When send returns
@@ -23,6 +24,84 @@ WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent la
 
 The functions are described in the headers, and [docs/internals.md](docs/internals.md)
 explains how asock works inside. `doxygen docs/Doxyfile` creates HTML pages in `out/docs/html`.
+
+## Example: TCP echo
+
+The server:
+
+```cpp
+#include <iostream>
+#include "asock/asock_tcp_server.hpp"
+
+class EchoServer : public asock::ASockTcpServer {
+    // called once for every complete message
+    bool OnRecvedCompleteData(asock::Context* context_ptr,
+                              const char* const data_ptr, size_t len) override {
+        std::cout << "received: " << std::string(data_ptr, len) << "\n";
+        return SendData(context_ptr, data_ptr, len); // send it back
+    }
+};
+
+int main() {
+    EchoServer server;
+    if (!server.RunTcpServer("127.0.0.1", 9990)) { // returns immediately
+        std::cerr << server.GetLastErrMsg() << "\n";
+        return 1;
+    }
+    std::cout << "press Enter to stop\n";
+    std::cin.get();
+    server.StopServer();
+    return 0;
+}
+```
+
+The client:
+
+```cpp
+#include <iostream>
+#include "asock/asock_tcp_client.hpp"
+
+class EchoClient : public asock::ASockTcpClient {
+    bool OnRecvedCompleteData(asock::Context*,
+                              const char* const data_ptr, size_t len) override {
+        std::cout << "answer: " << std::string(data_ptr, len) << "\n";
+        return true;
+    }
+    void OnDisconnectedFromServer() override {
+        std::cout << "the server closed the connection\n";
+    }
+};
+
+int main() {
+    EchoClient client;
+    if (!client.InitTcpClient("127.0.0.1", 9990)) {
+        std::cerr << client.GetLastErrMsg() << "\n";
+        return 1;
+    }
+    std::string line; // every line is one message
+    while (std::getline(std::cin, line)) {
+        if (!client.SendToServer(line.data(), line.size())) {
+            std::cerr << client.GetLastErrMsg() << "\n";
+            break;
+        }
+    }
+    client.Disconnect();
+    return 0;
+}
+```
+
+You can also use the classes without inheritance:
+
+```cpp
+asock::ASockTcpServer server;
+server.SetCbOnRecvedCompletePacket(
+    [&server](asock::Context* context_ptr, const char* const data_ptr, size_t len) {
+        return server.SendData(context_ptr, data_ptr, len);
+    });
+```
+
+The [sample](sample/readme.md) folder has complete programs for TCP, TLS, UDP, UDS, files and
+streaming.
 
 ## Install and use asock in your project
 
@@ -438,89 +517,3 @@ python3 ../bench/run_bench.py --bin bench            (Linux, macOS)
 If CMake does not find Asio, add `-DASIO_INCLUDE_DIR=<folder of asio.hpp>`. With vcpkg, add
 `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
 See [bench/README.md](bench/README.md) for the options and how to read the result.
-
-## Sample code
-The following is a tcp echo example using class inheritance. See the sample folder for all examples. 
-You can find composition usage and udp, domain socket example too.
-
-### tcp echo server
-
-```cpp
-//This is an inheritance usage.  
-#include "asock/asock_tcp_server.hpp"
-
-class Server : public asock::ASockTcpServer {
-  private:
-    bool OnRecvedCompleteData(asock::Context* context_ptr,
-                              const char* const data_ptr, size_t len) override {
-        //user specific : - your whole data has arrived.
-        std::cout << "recved [" << std::string(data_ptr, len) << "]\n";
-        if(! SendData(context_ptr, data_ptr, len) ) {
-            std::cerr << GetLastErrMsg() <<"\n"; 
-            return false;
-        }
-        return true;
-    }
-    void OnClientConnected(asock::Context* context_ptr) override {
-        std::cout << "client connected : socket fd ["<< context_ptr->socket <<"]\n";
-    }
-    void OnClientDisconnected(asock::Context* context_ptr) override {
-        std::cout << "client disconnected : socket fd ["<< context_ptr->socket <<"]\n";
-    }
-};
-
-int main(int argc, char* argv[]) {
-    Server Server; 
-    if(!Server.RunTcpServer("127.0.0.1", 9990 )) {
-        std::cerr << Server.GetLastErrMsg() <<"\n"; 
-        exit(EXIT_FAILURE);
-    }
-    std::cout << "server started" << "\n";
-    while( Server.IsServerRunning() ) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
-    std::cout << "server exit...\n";
-    exit(EXIT_SUCCESS);
-}
-
-```
-
-#### tcp echo client
-
-```cpp
-//This is an inheritance usage.  
-#include "asock/asock_tcp_client.hpp"
-
-class Client : public asock::ASockTcpClient {
-  private:
-    bool OnRecvedCompleteData(asock::Context* ,
-                              const char* const data_ptr, size_t len) override {
-        //user specific : - your whole data has arrived.
-        std::cout << "server response [" << std::string(data_ptr, len) << "]\n";
-        return true;
-    }
-    void OnDisconnectedFromServer() override {
-        std::cout << "server disconnected, terminate client\n";
-        Disconnect();
-    }
-};
-
-int main(int argc, char* argv[]) {
-    Client client;
-    if(!client.InitTcpClient("127.0.0.1", 9990 ) ) {
-        std::cerr << client.GetLastErrMsg() <<"\n"; 
-        exit(EXIT_FAILURE);
-    }
-    std::string user_msg;
-    while( getline(std::cin, user_msg) && client.IsConnected() ) {
-        if(user_msg.empty()) {
-            continue;
-        }
-        if(! client.SendToServer(user_msg.c_str(), user_msg.length()) ) {
-            std::cerr << client.GetLastErrMsg() <<"\n"; 
-            exit(EXIT_FAILURE);
-        }
-    } //while
-    exit(EXIT_SUCCESS);
-}
-```
