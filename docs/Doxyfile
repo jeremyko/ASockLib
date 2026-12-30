@@ -7,10 +7,25 @@ OUTPUT_DIRECTORY        = out/docs
 CREATE_SUBDIRS          = NO
 GENERATE_LATEX          = NO
 
-INPUT                   = docs include/asock
+# The pages are shown in this order.
+INPUT                   = README.md \
+                          docs/guide/getting-started.md \
+                          docs/guide/addresses.md \
+                          docs/guide/raw-mode.md \
+                          docs/guide/websocket-server.md \
+                          docs/guide/websocket-client.md \
+                          docs/guide/tls.md \
+                          docs/guide/sending.md \
+                          docs/guide/files.md \
+                          docs/guide/connections.md \
+                          docs/guide/performance.md \
+                          docs/guide/socket-options.md \
+                          docs/guide/errors.md \
+                          docs \
+                          include/asock
 FILE_PATTERNS           = *.hpp *.md
 RECURSIVE               = YES
-USE_MDFILE_AS_MAINPAGE  = docs/mainpage.md
+USE_MDFILE_AS_MAINPAGE  = README.md
 STRIP_FROM_PATH         = . include
 STRIP_FROM_INC_PATH     = include
 
@@ -37,6 +52,14 @@ VERBATIM_HEADERS        = NO
 SHOW_INCLUDE_FILES      = NO
 GENERATE_TREEVIEW       = YES
 HAVE_DOT                = NO
+
+# The theme needs these settings : https://github.com/jothepro/doxygen-awesome-css (2.5.0)
+HTML_EXTRA_STYLESHEET   = docs/doxygen-awesome.css
+HTML_COLORSTYLE         = LIGHT
+DISABLE_INDEX           = NO
+FULL_SIDEBAR            = NO
+# The headings get readable links, like on GitHub.
+MARKDOWN_ID_STYLE       = GITHUB
 
 QUIET                   = YES
 WARN_IF_UNDOCUMENTED    = YES

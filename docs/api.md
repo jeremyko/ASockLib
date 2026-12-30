@@ -1,6 +1,5 @@
-# ASock API
+# API overview
 
-How to install and use asock, with examples: see `README.md` of the repository.
 How it works inside: @ref internals.
 
 | Transport | Server | Client | Header |
@@ -30,7 +29,7 @@ callback. If both are there, only the callback that was set is invoked.
 | `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
 | `OnWebSocketRequest()` | `SetCbOnWebSocketRequest()` | WebSocket server: a client wants to connect, accept or refuse it |
 | `OnRecvedPong()` | `SetCbOnRecvedPong()` | WebSocket: the other side has answered a ping |
-| `OnError()` | `SetCbOnError()` | an error that no function can return, see [Errors](#errors) |
+| `OnError()` | `SetCbOnError()` | an error that no function can return, see [Errors](guide/errors.md) |
 
 They are invoked by the threads of asock, for different clients at the same time. See
 asock::ASockServerBase::SetServerThreadCount().
@@ -62,7 +61,7 @@ all other options. asock::ASockServerBase::SetSocketOptionById() changes one con
 | WebSocket server | `SendText()`, `SendBinary()`, `SendTextById()`, `SendBinaryById()`, `SendTextToAll()`, `SendBinaryToAll()` |
 | WebSocket client | `SendTextToServer()`, `SendBinaryToServer()` |
 
-## Errors {#errors}
+## Errors
 
 Functions return `false` and `GetLastErrMsg()` tells the reason. `OnError()` tells what happens in
 the threads of asock, for example why a connection was closed, see asock::ErrorInfo. asock does not
