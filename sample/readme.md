@@ -13,7 +13,7 @@ programs that do not use asock: [HTTP](#http-sample-server_tcp_http),
 | TCP | `server_tcp_stream.cpp` | `client_tcp_stream.cpp` | inheritance | 127.0.0.1:9990 |
 | TCP | `server_tcp_http.cpp` | a browser or curl | inheritance | 127.0.0.1:9990 |
 | TCP | a Redis server | `client_tcp_redis.cpp` | inheritance | 127.0.0.1:6379 |
-| WebSocket | `server_websocket_inh.cpp` | `client_websocket.html` in a browser | inheritance | 127.0.0.1:9990 |
+| WebSocket | `server_websocket_inh.cpp` | `client_websocket_inh.cpp`, or `client_websocket.html` in a browser | inheritance | 127.0.0.1:9990 |
 | TLS | `server_tls_inh.cpp` | `client_tls_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_inh.cpp` | `client_udp_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_comp.cpp` | `client_udp_comp.cpp` | composition | 127.0.0.1:9990 |
@@ -141,3 +141,10 @@ What you type in one of them appears in both.
 
 `SendTextToAll()` sends each message to every client. `OnWebSocketRequest()` reads the name from the
 path, keeps it in `Context::user_data`, and refuses web pages that are not from this computer.
+
+`client_websocket_inh` takes part in the same chat without a browser. If you restart the server, it
+connects again. It can also connect to another server:
+
+```
+client_websocket_inh ws://example.com/path
+```

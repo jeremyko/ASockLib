@@ -17,6 +17,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
 | `internal/asock_websocket.hpp` | `WebSocketReader`, `WebSocketRequest`, and `ASockWebSocketServerBase`: the WebSocket server for all platforms |
+| `internal/asock_websocket_client.hpp` | `WebSocketUrl`, `WebSocketResponse`, and `ASockWebSocketClientBase`: the WebSocket client for all platforms |
 | `internal/asock_file.hpp` | the frames of a file, `FileReader`, `FileWriter`, and `ASockFileBase`: file transfer for all platforms |
 
 `ASockServerBase` and `ASockClientBase` exist twice, for nix and for windows, with the same
@@ -194,6 +195,18 @@ protocol in `OnRecvedRawData()`. The base classes know nothing about it, except 
   The server closes its direction first, as RFC 6455 demands.
 
 `WebSocketReader` and `WebSocketRequest` need no socket, `websocket_test.cpp` tests them directly.
+
+`ASockWebSocketClientBase` derives from `ASockTcpClient` or `ASockTlsClient` in the same way, and
+uses the same `WebSocketReader`, which then refuses frames with a mask.
+
+- **Handshake:** the client thread does it in `PerformWebSocketHandshake()`, before it invokes
+  `OnConnectedToServer()`. It belongs to connecting: it has the same time limit, and if it fails,
+  the function for connecting returns `false`, or `SetAutoReconnect()` tries again later.
+- **Sending:** every frame has its own mask, which nobody can predict. `frame_lock_` makes sure that
+  nothing is sent behind a close frame. It is taken before `ctx_lock`.
+- **Time:** the client thread calls `CheckWebSocketTime()` regularly. It sends the pings of
+  `SetAutoPing()`, and closes the connection if the server does not do it after a close frame.
+- **`Disconnect()`** sends a close frame if that is possible without waiting: `EndWebSocket()`.
 
 ## Closing after sending
 

@@ -8,7 +8,8 @@ any thread. The same code works on Linux, macOS and Windows, and they can talk t
 
 To communicate with a program that uses another library, see [Wire format](#wire-format). For
 protocols like HTTP, see [Raw mode](#raw-mode-tcp-tls-ipc). For web pages, see
-[WebSocket server](#websocket-server).
+[WebSocket server](#websocket-server). To connect to a WebSocket server, see
+[WebSocket client](#websocket-client).
 
 ## Features
 
@@ -20,6 +21,7 @@ protocols like HTTP, see [Raw mode](#raw-mode-tcp-tls-ipc). For web pages, see
 - Raw mode for other protocols such as HTTP or Redis: only your bytes are sent (TCP, TLS, UDS).
   Messages with a delimiter or a length field are put together for you.
 - WebSocket server: the scripts of web pages can connect to your program (`ws://`, and `wss://` with TLS).
+- WebSocket client: your program can connect to any WebSocket server (`ws://`, and `wss://` with TLS).
 - Clients can connect again by themselves if the connection is lost (TCP, TLS, UDS).
 - Socket options such as keep alive and `TCP_NODELAY`, with the same functions on all systems.
 - One callback for all errors, for your own log: `OnError()` also tells which client it was.
@@ -331,8 +333,8 @@ Set `uncounted_len` only if the length does not count exactly what is behind it:
 - What you send is not changed: add the delimiter or the header yourself.
 - The connection is closed if a message is larger than `SetMaxPacketLen()`, or if its length is
   invalid.
-- For other formats, such as HTTP, Redis or MQTT, use `OnRecvedRawData()`. For WebSocket, there is
-  the following server.
+- For other formats, such as HTTP, Redis or MQTT, use `OnRecvedRawData()`. For WebSocket, there are
+  the following server and client.
 
 ## WebSocket server
 
@@ -409,9 +411,71 @@ server.RunTlsWebSocketServer("0.0.0.0", 9990, options);
 Tested with the [Autobahn Testsuite](https://github.com/crossbario/autobahn-testsuite): no failed
 case on Windows and Linux (without the cases for compression and performance).
 
-Not supported: compression (`permessage-deflate`, clients then send uncompressed), a WebSocket
-client, and answering ordinary HTTP requests on the same port. The
+Not supported: compression (`permessage-deflate`, clients then send uncompressed), and answering
+ordinary HTTP requests on the same port. The
 [sample](sample/readme.md#websocket-sample-server_websocket_inh) is a small chat with its web page.
+
+## WebSocket client
+
+With `ASockWebSocketClient`, your program connects to a WebSocket server, for example to get the
+prices of an exchange or the events of a chat service. The server can be made with any library.
+
+```cpp
+#include "asock/asock_websocket_client.hpp"
+
+class PriceClient : public asock::ASockWebSocketClient {
+    // called for every new connection
+    void OnConnectedToServer() override {
+        const std::string text = "{\"subscribe\":\"prices\"}";
+        SendTextToServer(text.data(), text.length());
+    }
+    // called once for every complete message
+    bool OnRecvedCompleteData(asock::Context*,
+                              const char* const data_ptr, size_t len) override {
+        std::cout << std::string(data_ptr, len) << "\n";
+        return true;
+    }
+};
+
+PriceClient client;
+client.SetAutoPing(30);               // every 30 seconds
+client.SetAutoReconnect(1000, 30000); // see "Connecting again"
+if (!client.InitWebSocketClient("ws://127.0.0.1:9990/prices?id=1")) {
+    std::cerr << client.GetLastErrMsg() << "\n";
+}
+```
+
+Most servers on the internet need `wss://`. That is the same with TLS, see
+[Encryption](#encryption-tls) for the build and for the certificates. By default, the certificate of
+the server is verified with the CAs that the system trusts:
+
+```cpp
+#include "asock/asock_tls_websocket_client.hpp"
+
+asock::ASockTlsWebSocketClient client;
+client.InitTlsWebSocketClient("wss://www.example.com/prices");
+```
+
+- `SendTextToServer()` and `SendBinaryToServer()` send a message, also from other threads. A text
+  must be UTF-8. `IsTextMessage()` tells which kind of message `OnRecvedCompleteData()` was given.
+- `SetWebSocketHeader("Authorization", "Bearer ...")` adds a header to the request. You can change
+  it at any time, the next connection uses it. `SetWebSocketProtocols()` offers subprotocols.
+- If the server refuses the connection, `InitWebSocketClient()` returns `false`, and
+  `GetLastErrMsg()` contains its answer, for example `HTTP/1.1 401 Unauthorized`.
+- `SetAutoPing()` keeps the connection alive, and finds out that it is lost: if nothing has
+  arrived until the next ping, the connection is closed.
+- `CloseWebSocket(code, reason)` closes the connection after everything was sent.
+  `Disconnect()` does it at once.
+- In `OnDisconnectedFromServer()`, `GetWebSocketCloseCode()` and `GetWebSocketCloseReason()` tell
+  why the server has closed the connection. 1006 means that it was lost.
+- The limits, `OnSendReady()` and `SetSendBatching()` work as usual. Files can not be sent.
+
+Tested with the [Autobahn Testsuite](https://github.com/crossbario/autobahn-testsuite) too: no
+failed case on Windows and Linux (without the cases for compression).
+
+Not supported: compression (it is not offered to the server), redirects and proxies. The
+[sample](sample/readme.md#websocket-sample-server_websocket_inh) takes part in the chat of the
+server above.
 
 ## Encryption (TLS)
 
