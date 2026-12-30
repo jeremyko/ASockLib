@@ -1301,20 +1301,25 @@ TEST_F(WebSocketClientTest, Disconnect) {
 // A frame that was sent only in part must not be followed by a close frame.
 TEST_F(WebSocketClientTest, DisconnectWhileDataIsWaiting) {
     std::atomic<bool> is_reading {false};
+    std::atomic<int> sent_cnt {0};
     FakeServer server({[&](Connection& connection) {
         connection.Accept();
         EXPECT_TRUE(WaitFor([&] { return is_reading.load(); }));
         std::string payload;
         int opcode = 0;
+        int received_cnt = 0;
         while ((opcode = connection.ReadFrame(&payload)) == BINARY) {
+            received_cnt++;
         }
-        EXPECT_EQ(opcode, -1);
+        // The system may have taken all of it just before Disconnect().
+        EXPECT_TRUE(opcode == -1 || (opcode == CLOSE && received_cnt == sent_cnt)) << opcode;
     }});
     TestClient client;
     client.SetMaxPendingSendSize(0);
     ASSERT_TRUE(client.InitWebSocketClient(server.GetUrl())) << client.GetLastErrMsg();
     while (client.GetPendingSendSize() == 0) {
         ASSERT_TRUE(client.SendBinary(MakePattern(1000000))) << client.GetLastErrMsg();
+        sent_cnt++;
     }
     client.Disconnect();
     is_reading = true;
@@ -1419,7 +1424,8 @@ TEST_F(WebSocketClientTest, AutoPingWhileSendingMuch) {
     for (int i = 0; i < cnt; i++) {
         ASSERT_TRUE(client.SendBinary(message));
     }
-    EXPECT_TRUE(client.WaitForEvent("text:got it"));
+    // This takes a long time with a sanitizer.
+    EXPECT_TRUE(WaitFor([&] { return client.Count("text:got it") == 1; }, 60000));
     EXPECT_EQ(client.Count("disconnected"), 0);
     EXPECT_EQ(client.GetErrors(), Events());
 }

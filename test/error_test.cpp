@@ -932,18 +932,23 @@ TEST_F(ErrorTest, TooManyOpenFiles) {
     ASSERT_TRUE(echo.server.RunTcpServer(IP, port));
     FileLimit limit;
     for (int round = 0; round < 2; round++) {
-        RawSocket peer;
+        std::unique_ptr<RawSocket> peer(new RawSocket);
         limit.Reach();
-        ASSERT_TRUE(peer.Connect(port));
+        ASSERT_TRUE(peer->Connect(port));
         ASSERT_TRUE(echo.log.Wait(round + 1));
         SleepMs(200);
         EXPECT_EQ(echo.log.GetCount(), static_cast<size_t>(round + 1));
         EXPECT_EQ(echo.log.GetLast().level, LEVEL_ERROR);
         EXPECT_EQ(echo.log.GetLast().msg.find("accept error ["), 0u) << echo.log.GetLast().msg;
         limit.Restore();
+#ifdef __APPLE__
+        // macOS has closed the connection, because it could not be accepted.
+        peer.reset(new RawSocket);
+        ASSERT_TRUE(peer->Connect(port));
+#endif
         ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == round + 1; }));
         // Closing the connection makes room for a file : not during the next round.
-        peer.Close();
+        peer->Close();
         ASSERT_TRUE(WaitFor([&] { return echo.server.GetCountOfClients() == 0; }));
         SleepMs(50);
     }
