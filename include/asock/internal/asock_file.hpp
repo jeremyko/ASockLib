@@ -32,6 +32,7 @@ SOFTWARE.
 #include <system_error>
 
 #include "asock_comm.hpp"
+#include "asock_error.hpp"
 
 #if defined __APPLE__ || defined __linux__
 #include <sys/stat.h>
@@ -595,7 +596,7 @@ const size_t MAX_FILE_ANSWER_SIZE = 1024 * 1024;
 /// The callbacks for sending and receiving files, for all servers and clients.
 /// To send a file, see SendFileById() of the servers and SendFileToServer() of the clients.
 /// TCP, TLS, IPC only. Both sides need asock 2.4.0 or later : a former version disconnects.
-class ASockFileBase {
+class ASockFileBase : public ASockErrorBase {
 public :
     /// @cond INTERNAL
     virtual ~ASockFileBase() {}
@@ -751,8 +752,13 @@ protected :
     void ResumeFileSender(Context* ctx_ptr) {
         if (ctx_ptr->files != nullptr && !ctx_ptr->files->is_sender_active &&
             !ctx_ptr->files->to_send.empty() && IsFileConnectionAlive(ctx_ptr) &&
-            IsRoomForFile(ctx_ptr) && !StartFileSender(ctx_ptr)) {
-            shutdown(ctx_ptr->socket, 2); // both directions : the file would wait forever
+            IsRoomForFile(ctx_ptr)) {
+            ErrMsgRecorder recorder;
+            if (!StartFileSender(ctx_ptr)) {
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, recorder.GetMsg(),
+                               EnumErrorLevel::LEVEL_ERROR);
+                shutdown(ctx_ptr->socket, 2); // both directions : the file would wait forever
+            }
         }
     }
 
@@ -785,7 +791,7 @@ protected :
             const bool is_read = file->reader.Read(chunk.data(), chunk.size(), &chunk_len);
             const bool is_last = !is_read || file->reader.GetRemainingLen() == 0;
             if (!is_read) {
-                SetFileErrMsg(file->reader.GetErrMsg());
+                ReportWarning(ASOCK_WHERE, file->reader.GetErrMsg(), ctx_ptr);
             }
             if (is_last) {
                 file->reader.Close();
@@ -824,11 +830,11 @@ protected :
     //-------------------------------------------------------------------------
     // ctx_lock must not be held. Only the thread that handles the received data calls this.
     // data : a frame without the header
-    // returns false if this connection must be closed, the error message is set.
+    // returns false if this connection must be closed.
     bool HandleFileFrame(Context* ctx_ptr, const char* data, size_t len) {
         FileFrame frame;
         if (!ParseFileFrame(data, len, &frame)) {
-            SetFileErrMsg("invalid file frame received");
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, "invalid file frame received");
             return false;
         }
         std::shared_ptr<FileTransfer> files;
@@ -849,7 +855,7 @@ protected :
             return HandleFileBegin(ctx_ptr, files.get(), frame);
         }
         if (files->state == FileTransfer::EnumState::NO_FILE || files->receiving.id != frame.id) {
-            SetFileErrMsg("unexpected file frame received");
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, "unexpected file frame received");
             return false;
         }
         const bool is_saving = files->state == FileTransfer::EnumState::SAVING;
@@ -858,7 +864,7 @@ protected :
                 return true;
             }
             if (frame.data_len > files->writer.GetRemainingLen()) {
-                SetFileErrMsg("more file data received than announced");
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, "more file data received than announced");
                 return false;
             }
             return files->writer.Write(frame.data, frame.data_len) ||
@@ -872,7 +878,7 @@ protected :
         }
         const bool is_end = frame.type == EnumFileFrame::FRAME_END;
         if (is_end && files->writer.GetRemainingLen() != 0) {
-            SetFileErrMsg("less file data received than announced");
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, "less file data received than announced");
             return false;
         }
         return FinishReceivedFile(ctx_ptr, files.get(), is_end && files->writer.Commit(),
@@ -910,7 +916,7 @@ private :
     // The peer wants to send a file.
     bool HandleFileBegin(Context* ctx_ptr, FileTransfer* files, const FileFrame& frame) {
         if (files->state == FileTransfer::EnumState::SAVING) {
-            SetFileErrMsg("unexpected file frame received");
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, "unexpected file frame received");
             return false;
         }
         files->receiving = FileInfo();
@@ -935,9 +941,9 @@ private :
                             FileTransfer::EnumState next_state) {
         if (!is_ok) {
             // empty if the peer has sent FRAME_ABORT
-            SetFileErrMsg(files->writer.GetErrMsg().empty() ?
+            ReportWarning(ASOCK_WHERE, files->writer.GetErrMsg().empty() ?
                           "file error [the peer could not send the complete file]" :
-                          files->writer.GetErrMsg());
+                          files->writer.GetErrMsg(), ctx_ptr);
             files->writer.Discard();
         }
         files->state = next_state;
@@ -991,7 +997,7 @@ private :
             is_ok = is_ok && file != nullptr && !file->is_aborted;
         }
         if (file == nullptr) {
-            SetFileErrMsg("unexpected file frame received");
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, "unexpected file frame received");
             return false;
         }
         NotifyFileSent(ctx_ptr, file->info, is_ok);

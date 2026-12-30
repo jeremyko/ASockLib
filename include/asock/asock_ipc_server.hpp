@@ -33,7 +33,7 @@ public :
         server_ipc_socket_path_ = sock_path;
         max_event_ = max_event;
         if(max_event_==0){
-            ASOCK_ELOG("max client is 0");
+            err_msg_="max event is 0";
             return false;
         }
         SetUsage();

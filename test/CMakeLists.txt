@@ -48,6 +48,9 @@ target_link_libraries(socketoptiontest PRIVATE GTest::gtest GTest::gtest_main as
 add_executable(reconnecttest reconnect_test.cpp)
 target_link_libraries(reconnecttest PRIVATE GTest::gtest GTest::gtest_main asock)
 
+add_executable(errortest error_test.cpp)
+target_link_libraries(errortest PRIVATE GTest::gtest GTest::gtest_main asock)
+
 if(TARGET asock::tls)
   add_executable(tlstest tls_test.cpp)
   target_link_libraries(tlstest PRIVATE GTest::gtest GTest::gtest_main asock::tls)

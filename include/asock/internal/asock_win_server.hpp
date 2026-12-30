@@ -66,7 +66,9 @@ public :
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
         // 서버에서만 사용
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
-            send_data_checker_.Check(ctx_ptr);
+            if (send_data_checker_.IsWarningNecessary(ctx_ptr)) {
+                ReportError(ASOCK_WHERE, SEND_DATA_WARNING);
+            }
         }
         if (!IsValidSendLen(data_ptr, len)) {
             return false;
@@ -216,7 +218,7 @@ public :
     }
     //-------------------------------------------------------------------------
     /// Is the server running?
-    /// It also becomes false if the server had to stop because of an error, see GetLastErrMsg().
+    /// It also becomes false if the server had to stop because of an error, see OnError().
     bool IsServerRunning(){
         return is_server_running_;
     }
@@ -722,7 +724,8 @@ private :
         }
         shutdown(ctx_ptr->socket, SD_BOTH);
         if (0 != closesocket(ctx_ptr->socket)) {
-            ASOCK_ELOG("sock=" << ctx_ptr->socket << ",close socket error! : " << WSAGetLastError());
+            ASOCK_DBG_ELOG("sock=" << ctx_ptr->socket
+                           << ",close socket error! : " << WSAGetLastError());
         }
         ctx_ptr->socket = INVALID_SOCKET;
     }
@@ -815,7 +818,6 @@ private :
         //buffer 가 각각 필요함(전송 여부 비동기 통지, 중첩)
         PER_IO_DATA* per_send_io_data = PopPerIoDataFromCache();
         if (per_send_io_data == nullptr) {
-            ASOCK_ELOG("mem alloc failed");
             delete [] send_buffer;
             return false;
         }
@@ -885,11 +887,13 @@ private :
             int last_err = WSAGetLastError();
             if (WSA_IO_PENDING != last_err) {
                 ctx_ptr->send_ref_cnt--;
-                BuildErrMsgString(last_err);
                 ReleaseSendIoData(ctx_ptr, per_io_ctx);
                 if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+                    KeepSocketError(ctx_ptr, ASOCK_WHERE, "send", last_err);
                     // The outstanding recv completes -> TerminateClient is invoked there.
                     shutdown(ctx_ptr->socket, SD_BOTH);
+                } else {
+                    BuildErrMsgString(last_err);
                 }
                 return false;
             }
@@ -960,6 +964,9 @@ private :
             // The user does not know this connection.
             ASOCK_DBG_LOG("handshake was not completed");
             tls_handshakes_.Remove(ctx_ptr);
+            if (!is_stopping_) {
+                ReportCloseReason(ctx_ptr);
+            }
             ctx_ptr->user_data.reset(); // see OnWebSocketRequest()
             CloseCtxSocket(ctx_ptr, is_graceful);
             return;
@@ -974,6 +981,7 @@ private :
             if (!is_stopping_) {
                 std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
                 CallbackScope callback_scope(ctx_ptr);
+                ReportCloseReason(ctx_ptr);
                 FailFiles(ctx_ptr);
                 if (cb_on_client_disconnected_ != nullptr) {
                     cb_on_client_disconnected_(ctx_ptr);
@@ -1032,7 +1040,7 @@ private :
             size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
             ASOCK_DBG_LOG("want to recv len = " << free_linear_len);
             if (ctx->tls == nullptr && free_linear_len == 0) {
-                err_msg_ = "no linear free space left";
+                SetCloseReason(ctx, ASOCK_WHERE, "no linear free space left");
                 return false;
             }
             DWORD dw_flags = 0;
@@ -1075,7 +1083,7 @@ private :
                  last_err == WSAEMSGSIZE)) {
                 continue; // concerns one datagram only, the socket is still usable
             }
-            BuildErrMsgString(last_err);
+            KeepSocketError(ctx, ASOCK_WHERE, "recv", last_err);
             return false;
         }
     }
@@ -1101,7 +1109,6 @@ private :
                     std::string(ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg());
                 delete ctx_ptr->per_recv_io_ctx;
                 delete ctx_ptr;
-                ASOCK_ELOG(err_msg_);
                 return false;
             }
             ctx_ptr->pending_send_deque.clear();
@@ -1174,6 +1181,7 @@ private :
         ctx_ptr->is_ws_handshaking = false;
         ctx_ptr->websocket.reset();
         ctx_ptr->files.reset();
+        TakeCloseReason(ctx_ptr);
         while(!ctx_ptr->pending_send_deque.empty() ) {
             PENDING_SENT pending_sent= ctx_ptr->pending_send_deque.front();
             delete [] pending_sent.pending_sent_data;
@@ -1205,7 +1213,6 @@ private :
             per_io_data_ptr = new (std::nothrow) PER_IO_DATA;
             if (nullptr == per_io_data_ptr) {
                 err_msg_ = "per_io_data alloc failed !";
-                ASOCK_ELOG(err_msg_);
                 return false;
             }
             // send 에서만 사용되므로 현재 cumbuffer 불필요.
@@ -1281,12 +1288,17 @@ private :
     // It also disconnects clients that do not complete the handshake in time.
     void AcceptThreadRoutine() {
         CurrentServer() = this;
+        // Out of resources : it is tried again and again, but the user is told only once.
+        bool is_accept_error_reported = false;
         while(is_need_accept_) {
             const auto disconnect = [this](Context* ctx_ptr) {
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
                 RequestTerminate(ctx_ptr);
             };
-            tls_handshakes_.DisconnectExpired(disconnect);
+            tls_handshakes_.DisconnectExpired([this, &disconnect](Context* ctx_ptr) {
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, "handshake error [not completed in time]");
+                disconnect(ctx_ptr);
+            });
             closing_clients_.DisconnectExpired(disconnect);
             SocketAddress client_addr = {};
             int client_addr_len = sizeof(client_addr);
@@ -1305,25 +1317,34 @@ private :
                     WSAPoll(&fdArray, 1, 10);
                     continue;
                 }
-                BuildErrMsgString(last_err);
+                const std::string err_msg = "accept error [" + GetErrorText(last_err) + "]";
                 if (last_err == WSAECONNRESET || last_err == WSAECONNABORTED ||
                     last_err == WSAEINTR || last_err == WSATRY_AGAIN ||
                     last_err == WSAEMFILE || last_err == WSAENOBUFS) {
                     // Only this connection is affected, or temporarily out of resources.
+                    if ((last_err == WSAEMFILE || last_err == WSAENOBUFS) &&
+                        !is_accept_error_reported) {
+                        is_accept_error_reported = true;
+                        ReportError(ASOCK_WHERE, err_msg);
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     continue;
                 }
                 is_server_running_ = false; // no more accept is possible
+                ReportError(ASOCK_WHERE, "the server can not accept clients any more : " + err_msg);
                 break;
             }
+            is_accept_error_reported = false;
+            ErrMsgRecorder recorder; // the reason if it fails
             if (!SetSocketNonBlocking(client_sock)) {
                 closesocket(client_sock);
+                ReportWarning(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
                 continue;
             }
             Context* ctx_ptr = PopClientContextFromCache();
             if (ctx_ptr == nullptr) {
-                ASOCK_ELOG(err_msg_);
                 closesocket(client_sock);
+                ReportError(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
                 continue;
             }
             ctx_ptr->recv_ref_cnt++; // released below
@@ -1336,12 +1357,13 @@ private :
             if (!AssociateWithPort(ctx_ptr)) {
                 CloseCtxSocket(ctx_ptr);
                 ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+                ReportError(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
                 continue;
             }
             if (!CreateTlsSession(&ctx_ptr->tls)) {
-                ASOCK_ELOG(err_msg_);
                 CloseCtxSocket(ctx_ptr);
                 ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
+                ReportError(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
                 continue;
             }
             ctx_ptr->is_tls_handshaking = ctx_ptr->tls != nullptr;
@@ -1426,8 +1448,8 @@ private :
             int err = is_ok ? 0 : (int)GetLastError();
             if (lp_overlapped == NULL) {
                 // posted by StopServer, or the completion port is not usable any more
-                if (!is_ok && err != ERROR_ABANDONED_WAIT_0) {
-                    BuildErrMsgString(err);
+                if (!is_ok && err != ERROR_ABANDONED_WAIT_0 && !is_stopping_) {
+                    ReportError(ASOCK_WHERE, "a server thread has stopped : " + GetErrorText(err));
                 }
                 return;
             }
@@ -1456,16 +1478,23 @@ private :
             if (err == 0) {
                 RecvfromData(worker_index, ctx_ptr, bytes_transferred);
             }
+            ErrMsgRecorder recorder;
             if (ctx_ptr->is_connected && !IssueRecv(ctx_ptr)) {
-                ASOCK_ELOG("udp server can not receive any more : " << err_msg_);
                 TerminateClient(ctx_ptr);
                 is_server_running_ = false;
+                if (!recorder.GetMsg().empty()) { // otherwise StopServer() was called
+                    ReportError(ASOCK_WHERE, "udp server can not receive any more : " +
+                                             recorder.GetMsg());
+                }
             }
             return;
         }
         if (err != 0) {
             // client hard close(ERROR_NETNAME_DELETED), or closed by this server
             ASOCK_DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", recv failed, err=" << err);
+            if (!IsClosedByPeer(err)) {
+                KeepSocketError(ctx_ptr, ASOCK_WHERE, "recv", err);
+            }
             TerminateClient(ctx_ptr, ctx_ptr->is_disconnect_requested); //force close
             return;
         }
@@ -1494,6 +1523,14 @@ private :
         if (err != 0) {
             ASOCK_DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
             ReleaseSendIoData(ctx_ptr, per_io_ctx);
+            if (!IsClosedByPeer(err)) {
+                if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
+                    KeepSocketError(ctx_ptr, ASOCK_WHERE, "send", err);
+                } else if (!is_stopping_) {
+                    // This datagram is lost. SendData() has returned true.
+                    ReportWarning(ASOCK_WHERE, "send error [" + GetErrorText(err) + "]");
+                }
+            }
             if (ctx_ptr->tls != nullptr) {
                 // Another thread may be about to invoke the connected callback.
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
@@ -1588,7 +1625,10 @@ private :
         if (SendFilePieces(ctx_ptr)) {
             std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
             if (ctx_ptr->is_connected && ctx_ptr->files != nullptr) {
+                ErrMsgRecorder recorder;
                 if (!PostFileSender(ctx_ptr, per_io_ctx)) {
+                    SetCloseReason(ctx_ptr, ASOCK_WHERE, recorder.GetMsg(),
+                                   EnumErrorLevel::LEVEL_ERROR);
                     RequestTerminate(ctx_ptr);
                 }
                 return;

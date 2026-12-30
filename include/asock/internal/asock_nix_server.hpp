@@ -215,7 +215,7 @@ public :
 
     //-------------------------------------------------------------------------
     /// Is the server running?
-    /// It also becomes false if the server had to stop because of an error, see GetLastErrMsg().
+    /// It also becomes false if the server had to stop because of an error, see OnError().
     bool  IsServerRunning(){
         return is_server_running_;
     }
@@ -364,6 +364,8 @@ private:
     TlsHandshakeTable closing_clients_ ; // everything was sent, see DisconnectAfterSendById()
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::atomic<bool> is_need_server_run_ {true}; // false : the server threads must end
+    // Out of resources : it is tried again and again, but the user is told only once.
+    std::atomic<bool> is_accept_error_reported_ {false};
 #if defined __APPLE__ || defined __linux__
     Context*  listen_context_ptr_ {nullptr}; // for listen_socket_
 
@@ -471,7 +473,11 @@ private:
                 } else if (errno == EMFILE || errno == ENFILE ||
                            errno == ENOBUFS || errno == ENOMEM) {
                     // Out of resources : keep serving the existing clients, retry later.
-                    err_msg_ = "accept error [" + std::string(strerror(errno)) + "]";
+                    const std::string err_msg =
+                        "accept error [" + std::string(strerror(errno)) + "]";
+                    if(!is_accept_error_reported_.exchange(true)) {
+                        ReportError(ASOCK_WHERE, err_msg);
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     break;
                 } else {
@@ -480,6 +486,7 @@ private:
                     return false;
                 }
             }
+            is_accept_error_reported_ = false;
             // The clients are distributed evenly, whichever thread accepts them.
             ServerLoop* target = loops_[next_loop_++ % loops_.size()].get();
             new_client.fd = client_fd;
@@ -495,18 +502,23 @@ private:
     //-------------------------------------------------------------------------
     // Another thread will handle this client.
     void HandOverClient(const NewClient& new_client, ServerLoop* target) {
-        std::lock_guard<std::mutex> lock(target->lock);
+        std::unique_lock<std::mutex> lock(target->lock);
         target->new_clients.push_back(new_client);
 #ifdef __linux__
         const uint64_t one = 1;
         if(write(target->wake_fd, &one, sizeof(one)) < 0) {
-            err_msg_ = "eventfd write error [" + std::string(strerror(errno)) + "]";
+            const std::string err_msg =
+                "eventfd write error [" + std::string(strerror(errno)) + "]";
+            lock.unlock();
+            ReportError(ASOCK_WHERE, err_msg);
         }
 #else
         struct kevent wake_event;
         EV_SET(&wake_event, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
         if(kevent(target->kq_fd, &wake_event, 1, NULL, 0, NULL) == -1) {
-            err_msg_ = "kevent error [" + std::string(strerror(errno)) + "]";
+            const std::string err_msg = "kevent error [" + std::string(strerror(errno)) + "]";
+            lock.unlock();
+            ReportError(ASOCK_WHERE, err_msg);
         }
 #endif
     }
@@ -535,9 +547,11 @@ private:
     // If it fails, only this client is closed.
     void AddNewClient(const NewClient& new_client, ServerLoop* loop) {
         const SOCKET_T client_fd = new_client.fd;
+        ErrMsgRecorder recorder; // the reason if it fails
         DisableSigPipe(client_fd);
         if(!SetSocketNonBlocking(client_fd)) {
             close(client_fd);
+            ReportWarning(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
             return;
         }
         if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
@@ -548,6 +562,7 @@ private:
         Context* client_context_ptr = PopClientContextFromCache();
         if(client_context_ptr==nullptr) {
             close(client_fd);
+            ReportError(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
             return;
         }
         bool is_ok = false;
@@ -566,9 +581,9 @@ private:
             client_context_ptr->is_ws_handshaking = is_websocket_;
         }
         if(!is_ok) {
-            ASOCK_ELOG(err_msg_);
             PushClientContextToCache(client_context_ptr);
             close(client_fd);
+            ReportError(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
             return;
         }
         {//lock scope
@@ -588,6 +603,7 @@ private:
             }
             PushClientContextToCache(client_context_ptr);
             close(client_fd);
+            ReportWarning(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
             return;
         }
         if(client_context_ptr->IsHandshaking()) {
@@ -688,6 +704,7 @@ private:
         // The socket is closed after the callback :
         // the fd number must not be reused while the user is still referring to it.
         CallbackScope callback_scope(client_ctx);
+        ReportCloseReason(client_ctx);
         if (is_notified) {
             FailFiles(client_ctx);
         }
@@ -725,6 +742,15 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // The calling thread can not go on, so all threads of this server end : see ServerThreadMain().
+    void ReportServerStopped(const std::string& where, const std::string& err_msg) {
+        // Only one thread tells it. false : StopServer() was called, or another thread was faster.
+        if (is_need_server_run_.exchange(false)) {
+            ReportError(where, "the server has stopped : " + err_msg);
+        }
+    }
+
+    //-------------------------------------------------------------------------
     // TCP, IPC : handles the events until the server is stopped. It wakes up at least every
     // 100 ms to check that, and to disconnect clients that do not complete the handshake.
     void ServerThreadRoutine(ServerLoop* loop) {
@@ -743,7 +769,8 @@ private:
                 if (errno == EINTR) {
                     continue; // interrupted by a signal
                 }
-                err_msg_ = "kevent error [" + std::string(strerror(errno))+"]";
+                ReportServerStopped(ASOCK_WHERE,
+                                    "kevent error [" + std::string(strerror(errno))+"]");
                 return;
             }
 #elif __linux__
@@ -756,8 +783,8 @@ private:
                 if (errno == EINTR) {
                     continue; // interrupted by a signal
                 }
-                err_msg_ = "epoll wait error [" 
-                     + std::string(strerror(errno)) + "]";
+                ReportServerStopped(ASOCK_WHERE,
+                                    "epoll wait error [" + std::string(strerror(errno)) + "]");
                 return;
             }
 #endif
@@ -766,7 +793,10 @@ private:
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
                 shutdown(ctx_ptr->socket, SHUT_RDWR); // wakes up the thread that handles it
             };
-            tls_handshakes_.DisconnectExpired(disconnect);
+            tls_handshakes_.DisconnectExpired([this, &disconnect](Context* ctx_ptr) {
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, "handshake error [not completed in time]");
+                disconnect(ctx_ptr);
+            });
             closing_clients_.DisconnectExpired(disconnect);
             for (int i = 0; i < event_cnt; i++) {
 #ifdef __APPLE__
@@ -782,8 +812,9 @@ private:
                 }
                 if (((Context*)ep_events[i].data.ptr)->socket == listen_socket_){
 #endif
+                    ErrMsgRecorder recorder;
                     if(!AcceptNewClient(loop)) {
-                        ASOCK_ELOG(err_msg_);
+                        ReportServerStopped(ASOCK_WHERE, recorder.GetMsg());
                         return;
                     }
                 } else {
@@ -847,8 +878,8 @@ private:
 #endif
         if (cumbuffer::OP_RSLT_OK != 
             listen_context_ptr_->recv_buffer.Init(max_data_len_) ) {
-            err_msg_  = "cumBuffer Init error : " +
-                    std::string(listen_context_ptr_->recv_buffer.GetErrMsg());
+            ReportServerStopped(ASOCK_WHERE, "cumBuffer Init error : " +
+                    std::string(listen_context_ptr_->recv_buffer.GetErrMsg()));
             return ;
         }
         while(is_need_server_run_) {
@@ -860,7 +891,8 @@ private:
                 if (errno == EINTR) {
                     continue; // interrupted by a signal
                 }
-                err_msg_ = "kevent error ["  + std::string(strerror(errno)) + "]";
+                ReportServerStopped(ASOCK_WHERE,
+                                    "kevent error ["  + std::string(strerror(errno)) + "]");
                 return;
             }
 #elif __linux__
@@ -873,8 +905,8 @@ private:
                 if (errno == EINTR) {
                     continue; // interrupted by a signal
                 }
-                err_msg_ = "epoll wait error [" 
-                     + std::string(strerror(errno)) + "]";
+                ReportServerStopped(ASOCK_WHERE,
+                                    "epoll wait error [" + std::string(strerror(errno)) + "]");
                 return;
             }
 #endif
@@ -891,12 +923,19 @@ private:
                     getsockopt(listen_socket_, SOL_SOCKET, SO_ERROR, &sock_err, &err_len);
                 }
 #endif
-                if (is_readable && !RecvfromData(listen_context_ptr_)) {
-                    ASOCK_ELOG(err_msg_);
+                if (is_readable) {
+                    RecvfromData(listen_context_ptr_);
                 }
-                if (is_writable && !SendPendingData(listen_context_ptr_)) {
-                    ASOCK_ELOG(err_msg_);
-                    return; //error!
+                if (is_writable) {
+                    ErrMsgRecorder recorder;
+                    if (!SendPendingData(listen_context_ptr_)) {
+                        ReportServerStopped(ASOCK_WHERE, recorder.GetMsg());
+                        return; //error!
+                    }
+                    if (!recorder.GetMsg().empty()) {
+                        // A datagram that was waiting is lost. SendData() has returned true.
+                        ReportWarning(ASOCK_WHERE, recorder.GetMsg());
+                    }
                 }
             }
         }//while
@@ -1154,9 +1193,11 @@ private:
         }
 
         if ( result < 0 ) {
-            err_msg_ = "bind error ["+ std::string(strerror(errno))+"]";
+            const std::string reason = strerror(errno);
             if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
-                ASOCK_ELOG(server_ipc_socket_path_.c_str());
+                err_msg_ = "bind error [" + reason + " : " + server_ipc_socket_path_ + "]";
+            } else {
+                err_msg_ = "bind error [" + reason + "]";
             }
             return false ;
         }
@@ -1186,6 +1227,7 @@ private:
             return false;
         }
         is_need_server_run_ = true;
+        is_accept_error_reported_ = false;
         is_server_running_  = true;
         running_thread_cnt_ = loops_.size();
         try {

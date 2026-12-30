@@ -1208,8 +1208,8 @@ TEST_F(RegressionTest, SendByIdWithinCallback) {
 
 int CountSendDataWarnings(const std::string& output) {
     int cnt = 0;
-    for (size_t pos = output.find("asock warning"); pos != std::string::npos;
-         pos = output.find("asock warning", pos + 1)) {
+    for (size_t pos = output.find("SendData() was called outside"); pos != std::string::npos;
+         pos = output.find("SendData() was called outside", pos + 1)) {
         cnt++;
     }
     return cnt;

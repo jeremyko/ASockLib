@@ -1075,6 +1075,44 @@ TEST_F(TlsSocketTest, ClientRefusesExpiredCertificate) {
     client.Disconnect();
 }
 
+// The user does not know these connections, but the error tells who it was.
+TEST_F(TlsSocketTest, HandshakeErrorsAreReported) {
+    std::mutex lock;
+    std::vector<asock::ErrorInfo> errors;
+    std::atomic<size_t> error_cnt{0};
+    EchoServer echo;
+    ASSERT_TRUE(echo.server.SetCbOnError([&](const asock::ErrorInfo& error) {
+        std::lock_guard<std::mutex> guard(lock);
+        errors.push_back(error);
+        error_cnt++;
+    }));
+    Run(echo, 1);
+    asock::ASockTcpClient plain_client; // no TLS
+    ASSERT_TRUE(plain_client.InitTcpClient(LOCAL_IP, port_));
+    ASSERT_TRUE(plain_client.SendToServer("this is not a handshake", 23));
+    ASSERT_TRUE(WaitFor([&] { return error_cnt == 1; }));
+    asock::ASockTlsClient client; // does not trust the server
+    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions(SERVER_NAME, "other_ca")));
+    ASSERT_TRUE(WaitFor([&] { return error_cnt == 2; }));
+    asock::ASockTcpClient silent_client;
+    ASSERT_TRUE(silent_client.InitTcpClient(LOCAL_IP, port_));
+    ASSERT_TRUE(WaitFor([&] { return error_cnt == 3; }));
+    EXPECT_TRUE(IsServing());
+    plain_client.Disconnect();
+    silent_client.Disconnect();
+    echo.server.StopServer();
+
+    ASSERT_EQ(errors.size(), 3u);
+    EXPECT_EQ(errors[0].msg.find("tls handshake error ["), 0u) << errors[0].msg;
+    EXPECT_NE(errors[1].msg.find("unknown ca"), std::string::npos) << errors[1].msg;
+    EXPECT_EQ(errors[2].msg, "handshake error [not completed in time]");
+    for (const asock::ErrorInfo& error : errors) {
+        EXPECT_EQ(error.level, asock::EnumErrorLevel::LEVEL_WARNING);
+        EXPECT_EQ(error.connection_id, 0u);
+        EXPECT_EQ(error.client_address.find("127.0.0.1:"), 0u) << error.client_address;
+    }
+}
+
 // Every new connection has its own handshake, and the certificate is verified again.
 TEST_F(TlsSocketTest, AutoReconnect) {
     EchoServer echo;

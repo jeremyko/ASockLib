@@ -32,6 +32,7 @@ SOFTWARE.
 #include <mutex>
 #include <string>
 #include "asock_comm.hpp"
+#include "asock_error.hpp"
 #include "asock_file.hpp"
 #include "asock_address.hpp"
 #include "asock_socket_option.hpp"
@@ -48,26 +49,6 @@ const size_t DEFAULT_MAX_PACKET_LEN = 64 * 1024 * 1024;
 /// @cond INTERNAL
 // OnCalculateDataLen() returns this if the connection must be closed.
 const size_t INVALID_PACKET_LEN     = static_cast<size_t>(-1);
-
-// The last error message is written by several threads.
-class LastErrMsg {
-public :
-    LastErrMsg& operator=(const std::string& msg) {
-        std::lock_guard<std::mutex> lock(lock_);
-        msg_ = msg;
-        return *this;
-    }
-    operator std::string() const {
-        std::lock_guard<std::mutex> lock(lock_);
-        return msg_;
-    }
-private :
-    mutable std::mutex lock_;
-    std::string msg_;
-};
-inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
-    return os << static_cast<std::string>(msg);
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 /// @endcond
@@ -286,7 +267,6 @@ protected :
     size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
     bool    is_send_batching_ {false}; // see SetSendBatching()
     bool    is_winsock_init_ {false}; // see InitWinsock()
-    LastErrMsg  err_msg_ ; // see GetLastErrMsg()
     // TCP, UDP or IPC, server or client. TLS uses the values of TCP.
     ENUM_SOCK_USAGE sock_usage_ {asock::SOCK_USAGE_UNKNOWN};
     // nullptr : OnRecvedCompleteData() is invoked instead.
@@ -381,7 +361,7 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // Sets err_msg_ to the description of a windows error code, and prints it.
+    // Sets err_msg_ to the description of a windows error code.
     void BuildErrMsgString(int err_no) {
         LPSTR msg_buf = NULL;
         // FormatMessageA : works regardless of the UNICODE setting
@@ -398,18 +378,47 @@ protected :
             LocalFree(msg_buf);
         }
         err_msg_ = msg;
-        ASOCK_ELOG(msg);
     }
 
     //-------------------------------------------------------------------------
     // One line, for a message that contains more than this.
     std::string GetErrorText(int err_no) {
+        ErrMsgRecorder recorder;
         BuildErrMsgString(err_no);
-        std::string text = GetLastErrMsg();
+        std::string text = recorder.GetMsg();
         while (!text.empty() && (text.back() == '\r' || text.back() == '\n')) {
             text.pop_back();
         }
         return text;
+    }
+
+    //-------------------------------------------------------------------------
+    // See ASockErrorBase.
+    bool IsServer() const override {
+        return sock_usage_ == SOCK_USAGE_TCP_SERVER || sock_usage_ == SOCK_USAGE_UDP_SERVER ||
+               sock_usage_ == SOCK_USAGE_IPC_SERVER;
+    }
+
+    //-------------------------------------------------------------------------
+    // The peer has closed the connection, or this side did : the disconnected callback tells it.
+    // The error code has other values if there is a real problem, for example with the network.
+    static bool IsClosedByPeer(int err) {
+        return err == WSAECONNRESET || err == WSAECONNABORTED || err == WSAESHUTDOWN ||
+               err == WSAENOTCONN || err == ERROR_NETNAME_DELETED ||
+               err == ERROR_CONNECTION_ABORTED || err == ERROR_BROKEN_PIPE ||
+               err == ERROR_OPERATION_ABORTED;
+    }
+
+    //-------------------------------------------------------------------------
+    // TCP, IPC only. Sending or receiving has failed, the connection must be closed.
+    // what : "send" or "recv". err : the windows error code
+    void KeepSocketError(Context* ctx_ptr, const std::string& where, const std::string& what,
+                         int err) {
+        const std::string err_msg = what + " error [" + GetErrorText(err) + "]";
+        err_msg_ = err_msg;
+        if (!IsClosedByPeer(err)) {
+            SetCloseReason(ctx_ptr, where, err_msg);
+        }
     }
 
     //-------------------------------------------------------------------------
@@ -454,7 +463,7 @@ protected :
     bool SendEncrypted(Context* ctx_ptr) {
         std::vector<char> encrypted;
         if (!ctx_ptr->tls->TakeEncrypted(&encrypted)) {
-            err_msg_ = ctx_ptr->tls->GetErrMsg();
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, ctx_ptr->tls->GetErrMsg());
             shutdown(ctx_ptr->socket, SD_BOTH);
             return false;
         }
@@ -466,7 +475,7 @@ protected :
     // The peer needs everything that was encrypted : if this fails, the connection is broken.
     bool EncryptAndSend(Context* ctx_ptr, const char* data, size_t len) {
         if (!ctx_ptr->tls->Encrypt(data, len)) {
-            err_msg_ = ctx_ptr->tls->GetErrMsg();
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, ctx_ptr->tls->GetErrMsg());
             shutdown(ctx_ptr->socket, SD_BOTH);
             return false;
         }
@@ -643,11 +652,14 @@ protected :
         {//lock scope
             std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
             if (!ctx_ptr->tls->PutEncrypted(data, len)) {
-                err_msg_ = ctx_ptr->tls->GetErrMsg();
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, ctx_ptr->tls->GetErrMsg());
                 return false;
             }
             if (ctx_ptr->is_tls_handshaking) {
                 const EnumTlsResult result = ctx_ptr->tls->Handshake();
+                if (result == EnumTlsResult::TLS_FAILED) {
+                    SetCloseReason(ctx_ptr, ASOCK_WHERE, ctx_ptr->tls->GetErrMsg());
+                }
                 // If it failed, this tells the peer why.
                 if (!SendEncrypted(ctx_ptr) || !ctx_ptr->is_connected) {
                     return false;
@@ -656,7 +668,6 @@ protected :
                     return true;
                 }
                 if (result != EnumTlsResult::TLS_OK) {
-                    err_msg_ = ctx_ptr->tls->GetErrMsg();
                     return false;
                 }
                 ctx_ptr->is_tls_handshaking = false;
@@ -688,7 +699,7 @@ protected :
                 buffer->ReSet();
             }
             if (buffer->GetLinearFreeSpace() == 0) {
-                err_msg_ = "no linear free space left";
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, "no linear free space left");
                 return false;
             }
             EnumTlsResult result = EnumTlsResult::TLS_OK;
@@ -704,7 +715,7 @@ protected :
                     buffer->IncreaseData(decrypted_len);
                 }
                 if (result == EnumTlsResult::TLS_FAILED) {
-                    err_msg_ = ctx_ptr->tls->GetErrMsg();
+                    SetCloseReason(ctx_ptr, ASOCK_WHERE, ctx_ptr->tls->GetErrMsg());
                 }
                 // for example the answer to a key update
                 if (!SendEncrypted(ctx_ptr)) {
@@ -765,7 +776,8 @@ protected :
             if(packet_format_.IsSet()) {
                 if(!packet_format_.GetPacketLen(data, len, max_packet_len_,
                                                 &ctx_ptr->searched_len, &used_len)) {
-                    err_msg_ = "raw mode error [packet length is invalid or too large]";
+                    SetCloseReason(ctx_ptr, ASOCK_WHERE,
+                                   "raw mode error [packet length is invalid or too large]");
                     return false;
                 }
                 if(used_len == asock::MORE_TO_COME) {
@@ -793,8 +805,9 @@ protected :
                 return true; // Disconnect() was called in the callback
             }
             if(used_len > len) {
-                err_msg_ = "raw mode error [the callback has returned more than it was given]";
-                ASOCK_ELOG(err_msg_);
+                SetCloseReason(ctx_ptr, ASOCK_WHERE,
+                               "raw mode error [the callback has returned more than it was given]",
+                               EnumErrorLevel::LEVEL_ERROR);
                 return false;
             }
             if(used_len == 0) {
@@ -806,7 +819,8 @@ protected :
             return true;
         }
         if(buffer->GetCumulatedLen() >= max_packet_len_) {
-            err_msg_ = "raw mode error [too much received data is unused]";
+            SetCloseReason(ctx_ptr, ASOCK_WHERE,
+                           "raw mode error [too much received data is unused]");
             return false;
         }
         buffer->MoveToFront(buffer->GetCapacity());
@@ -814,7 +828,8 @@ protected :
             const size_t doubled_len = buffer->GetCapacity() * 2;
             if(!buffer->IncreaseBufferAndCopyExisting(
                     doubled_len < max_packet_len_ ? doubled_len : max_packet_len_)) {
-                err_msg_ = buffer->GetErrMsg();
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, buffer->GetErrMsg(),
+                               EnumErrorLevel::LEVEL_ERROR);
                 return false;
             }
         }
@@ -860,16 +875,17 @@ protected :
                     // It wraps around the end of the buffer : copy it.
                     copied_packet.reset(new (std::nothrow) char [packet_len]);
                     if (copied_packet == nullptr) {
-                        err_msg_ = "mem alloc failed";
-                        ASOCK_ELOG(err_msg_);
+                        SetCloseReason(ctx_ptr, ASOCK_WHERE, "mem alloc failed",
+                                       EnumErrorLevel::LEVEL_ERROR);
                         return false;
                     }
                     if (cumbuffer::OP_RSLT_OK !=
                         ctx_ptr->per_recv_io_ctx->cum_buffer.GetData(
                             packet_len, copied_packet.get())) {
                         //error !
-                        err_msg_ = ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg();
-                        ASOCK_ELOG(err_msg_);
+                        SetCloseReason(ctx_ptr, ASOCK_WHERE,
+                                       ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg(),
+                                       EnumErrorLevel::LEVEL_ERROR);
                         ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
                         return false;
                     }
@@ -961,7 +977,8 @@ protected :
         if (max_pending_send_size_ != 0 &&
             ctx_ptr->files->waiting_answer_size > MAX_FILE_ANSWER_SIZE &&
             ctx_ptr->pending_send_size > max_pending_send_size_ + MAX_FILE_ANSWER_SIZE) {
-            err_msg_ = "send error [the peer offers files, but does not receive the answers]";
+            SetCloseReason(ctx_ptr, ASOCK_WHERE,
+                           "send error [the peer offers files, but does not receive the answers]");
             return false;
         }
         // The collected packets must be sent before.
@@ -975,7 +992,7 @@ protected :
     // UDP only. bytes_transferred bytes were received into the receive buffer.
     bool RecvfromData(size_t /*worker_id*/, Context* ctx_ptr, DWORD bytes_transferred) {
         if (bytes_transferred < ASOCK_HEADER_SIZE) {
-            err_msg_ = "invalid datagram received (too short)";
+            ReportWarning(ASOCK_WHERE, "invalid datagram received (too short)", ctx_ptr);
             ctx_ptr->GetBuffer()->ReSet();
             return true; // drop it
         }
@@ -988,15 +1005,14 @@ protected :
         //);
         char* complete_packet_data = new (std::nothrow) char[bytes_transferred]; //XXX TODO !!!
         if (complete_packet_data == nullptr) {
-            err_msg_ = "mem alloc failed";
-            ASOCK_ELOG(err_msg_);
+            ReportError(ASOCK_WHERE, "mem alloc failed", ctx_ptr);
             ctx_ptr->GetBuffer()->ReSet();
             return true; // drop it
         }
         if (cumbuffer::OP_RSLT_OK != ctx_ptr->per_recv_io_ctx->cum_buffer.
             GetData(bytes_transferred, complete_packet_data)) {
             //error !
-            err_msg_ = ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg();
+            ReportError(ASOCK_WHERE, ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg(), ctx_ptr);
             //ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
             delete[] complete_packet_data; //XXX
             ASOCK_DBG_ELOG("error! ");
@@ -1011,8 +1027,8 @@ protected :
 
         const size_t data_len = ParseHeader(complete_packet_data);
         if(data_len != (size_t)bytes_transferred - ASOCK_HEADER_SIZE) {
-            err_msg_ = "invalid datagram received (malformed or truncated)";
-            ASOCK_ELOG(err_msg_);
+            ReportWarning(ASOCK_WHERE, "invalid datagram received (malformed or truncated)",
+                          ctx_ptr);
             delete[] complete_packet_data;
             return true; // drop it
         }
@@ -1052,11 +1068,11 @@ protected :
         if(IsFileFrame(data_len)) {
             data_len = GetFileFrameLen(data_len);
             if(data_len > MAX_FILE_FRAME_LEN) {
-                err_msg_ = "invalid file frame received";
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, "invalid file frame received");
                 return INVALID_PACKET_LEN;
             }
         } else if(data_len > max_packet_len_) {
-            err_msg_ = "invalid packet header received";
+            SetCloseReason(ctx_ptr, ASOCK_WHERE, "invalid packet header received");
             return INVALID_PACKET_LEN;
         }
         size_t supposed_total_len = data_len + ASOCK_HEADER_SIZE;
@@ -1069,7 +1085,8 @@ protected :
             // increase the buffer capacity. This applies to this connection only.
             size_t new_buffer_len= supposed_total_len * 2;
             if(!ctx_ptr->GetBuffer()->IncreaseBufferAndCopyExisting(new_buffer_len)){
-                err_msg_ = ctx_ptr->GetBuffer()->GetErrMsg();
+                SetCloseReason(ctx_ptr, ASOCK_WHERE, ctx_ptr->GetBuffer()->GetErrMsg(),
+                               EnumErrorLevel::LEVEL_ERROR);
                 return INVALID_PACKET_LEN;
             }
 
@@ -1094,7 +1111,7 @@ protected :
     /// @return ignored. To close the connection, use DisconnectById() (server) or
     ///         Disconnect() (client).
     virtual bool OnRecvedCompleteData(Context* ,const char* const, size_t) {
-        PrintErrMsg("ERROR! OnRecvedCompleteData not implemented!\n");
+        ReportNotImplemented(ASOCK_WHERE, "OnRecvedCompleteData");
         return false;
     }
 
@@ -1121,7 +1138,7 @@ protected :
     /// If SetMaxPacketLen() bytes or more are left, the connection is closed : use large data
     /// piece by piece. It is also closed if you return more than len.
     virtual size_t OnRecvedRawData(Context*, const char* const, size_t len) {
-        ASOCK_ELOG("OnRecvedRawData not implemented");
+        ReportNotImplemented(ASOCK_WHERE, "OnRecvedRawData");
         return len;
     }
 

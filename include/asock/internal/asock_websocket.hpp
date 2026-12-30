@@ -943,8 +943,8 @@ private :
             break;
         default : { // WEBSOCKET_EVENT_CLOSE : the answer has the same code
             if (event == WEBSOCKET_EVENT_FAILED) {
-                this->err_msg_ = "websocket error [closed with code " +
-                                 std::to_string(reader.GetCloseCode()) + "]";
+                this->ReportWarning(ASOCK_WHERE, "websocket error [closed with code " +
+                                    std::to_string(reader.GetCloseCode()) + "]", ctx_ptr);
             }
             const std::string frame = BuildWebSocketCloseFrame(reader.GetCloseCode(), "");
             this->SendLastData(ctx_ptr, frame.data(), frame.length());
@@ -962,24 +962,23 @@ private :
         const size_t head_end = received.find("\r\n\r\n", former_len < 3 ? 0 : former_len - 3);
         if (head_end == std::string::npos) {
             if (received.length() == MAX_WEBSOCKET_REQUEST_LEN) {
-                RefuseRequest(ctx_ptr, "431 Request Header Fields Too Large");
+                RefuseInvalidRequest(ctx_ptr, "431 Request Header Fields Too Large");
             }
             return len;
         }
         WebSocketRequest request;
-        std::string refuse_status = request.Parse(received.substr(0, head_end + 2));
+        const std::string refuse_status = request.Parse(received.substr(0, head_end + 2));
         std::string().swap(received); // not necessary any more
-        if (refuse_status.empty()) {
-            request.protocol = ChooseProtocol(request);
-            const bool is_accepted = cb_on_websocket_request_ != nullptr ?
-                                     cb_on_websocket_request_(ctx_ptr, request) :
-                                     OnWebSocketRequest(ctx_ptr, request);
-            if (!is_accepted) {
-                refuse_status = "403 Forbidden";
-            }
-        }
         if (!refuse_status.empty()) {
-            RefuseRequest(ctx_ptr, refuse_status);
+            RefuseInvalidRequest(ctx_ptr, refuse_status);
+            return len;
+        }
+        request.protocol = ChooseProtocol(request);
+        const bool is_accepted = cb_on_websocket_request_ != nullptr ?
+                                 cb_on_websocket_request_(ctx_ptr, request) :
+                                 OnWebSocketRequest(ctx_ptr, request);
+        if (!is_accepted) {
+            RefuseRequest(ctx_ptr, "403 Forbidden");
             return len;
         }
         const std::string answer = "HTTP/1.1 101 Switching Protocols\r\n"
@@ -993,6 +992,11 @@ private :
             this->CompleteWebSocketHandshake(ctx_ptr);
         }
         return head_end + 4 - former_len;
+    }
+    // Not if the user has refused it : that is not an error.
+    void RefuseInvalidRequest(Context* ctx_ptr, const std::string& status) {
+        this->ReportWarning(ASOCK_WHERE, "websocket handshake error [" + status + "]", ctx_ptr);
+        RefuseRequest(ctx_ptr, status);
     }
     void RefuseRequest(Context* ctx_ptr, const std::string& status) {
         const std::string body = status + "\nThis is a WebSocket server.\n";

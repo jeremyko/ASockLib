@@ -96,7 +96,7 @@ public :
     ///    as long as before, but not longer than max_wait_ms. The times vary a little (up to a
     ///    quarter less) : the clients of a server that was restarted should not come all at once.
     ///  - It tries until it succeeds, or until you call Disconnect(). Then OnConnectedToServer() is
-    ///    invoked. GetLastErrMsg() tells why the last try failed.
+    ///    invoked. OnError() tells why a try has failed.
     ///  - Until then, SendToServer() returns false. Data that was still waiting to be sent is
     ///    dropped : asock does not know what the server has handled already.
     ///  - The first connection is yours : if InitTcpClient() (or the function of the other
@@ -298,6 +298,7 @@ private :
         client_ctx_.searched_len = 0;
         client_ctx_.files.reset();
         client_ctx_.user_data.reset();
+        TakeCloseReason(&client_ctx_);
     }
 
     //-------------------------------------------------------------------------
@@ -387,6 +388,7 @@ private :
         CloseSocket();
         reconnect_wait_.OnConnectionLost(std::chrono::steady_clock::now() - start);
         if(!is_closed_by_user) {
+            ReportCloseReason(&client_ctx_);
             FailFiles(&client_ctx_);
             InvokeServerDisconnectedHandler();
         }
@@ -401,10 +403,14 @@ private :
         }
         CloseClient();
         while (reconnect_wait_.Wait(is_stop_requested_)) {
+            ErrMsgRecorder recorder;
             if (TryConnect()) {
                 return true;
             }
             CloseClient();
+            if (!is_stop_requested_) {
+                ReportWarning(ASOCK_WHERE, "connecting again failed : " + recorder.GetMsg());
+            }
         }
         return false;
     }
@@ -427,11 +433,14 @@ private :
                 return true; // interrupted by a signal
             }
 #ifdef __APPLE__
-            err_msg_ = "kevent error ["  + std::string(strerror(errno)) + "]";
+            SetCloseReason(&client_ctx_, ASOCK_WHERE,
+                           "kevent error ["  + std::string(strerror(errno)) + "]",
+                           EnumErrorLevel::LEVEL_ERROR);
 #elif __linux__
-            err_msg_ = "epoll wait error [" + std::string(strerror(errno)) + "]";
+            SetCloseReason(&client_ctx_, ASOCK_WHERE,
+                           "epoll wait error [" + std::string(strerror(errno)) + "]",
+                           EnumErrorLevel::LEVEL_ERROR);
 #endif
-            ASOCK_ELOG(err_msg_);
             return false;
         }
         if (event_cnt == 0) {

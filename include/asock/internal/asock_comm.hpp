@@ -233,6 +233,7 @@ public :
 // Encrypted data is received in pieces of this size (at most).
 const size_t TLS_RECV_LEN = 16 * 1024;
 
+struct ErrorInfo; // see asock_error.hpp
 struct FileTransfer; // see asock_file.hpp
 struct WebSocketSession; // see asock_websocket.hpp
 
@@ -321,6 +322,8 @@ typedef struct _Context_ {
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     // nullptr : no file was sent or received yet. Needs ctx_lock.
     std::shared_ptr<FileTransfer> files;
+    // nullptr : there is no error. See ASockErrorBase::SetCloseReason().
+    std::shared_ptr<ErrorInfo> close_reason;
     /// @endcond
 } Context ;
 /// @cond INTERNAL
@@ -437,6 +440,8 @@ typedef struct _Context_ {
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     // nullptr : no file was sent or received yet. Needs ctx_lock.
     std::shared_ptr<FileTransfer> files;
+    // nullptr : there is no error. See ASockErrorBase::SetCloseReason().
+    std::shared_ptr<ErrorInfo> close_reason;
     std::vector<char> tls_recv_buffer; //must be valid until WSARecv completes
     /// @endcond
 } Context ;
@@ -565,17 +570,18 @@ private :
     const Context* former_;
 };
 
-// Once per server object, otherwise every packet would print it.
+const char* const SEND_DATA_WARNING =
+    "SendData() was called outside of the callbacks of this connection. The data may go to "
+    "another client if the connection is closed. Keep Context::connection_id and use "
+    "SendDataById() instead. (reported once per server)";
+
+// Once per server object, otherwise every packet would be reported.
 class SendDataChecker {
 public :
-    // Prints the warning if ctx_ptr is not the connection whose callback is running.
-    void Check(const Context* ctx_ptr) {
-        if (CallbackScope::Current() != ctx_ptr && !is_warned_.exchange(true)) {
-            PrintErrMsg("asock warning : SendData() was called outside of the callbacks "
-                        "of this connection. The data may go to another client if the "
-                        "connection is closed. Keep Context::connection_id and use "
-                        "SendDataById() instead. (reported once per server)\n");
-        }
+    // returns true if the user must be warned : ctx_ptr is not the connection whose callback is
+    // running.
+    bool IsWarningNecessary(const Context* ctx_ptr) {
+        return CallbackScope::Current() != ctx_ptr && !is_warned_.exchange(true);
     }
 private :
     std::atomic<bool> is_warned_{false};
@@ -586,9 +592,10 @@ class CallbackScope {
 public :
     explicit CallbackScope(const Context*) {}
 };
+const char* const SEND_DATA_WARNING = "";
 class SendDataChecker {
 public :
-    void Check(const Context*) {}
+    bool IsWarningNecessary(const Context*) { return false; }
 };
 #endif
 

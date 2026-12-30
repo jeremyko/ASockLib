@@ -175,7 +175,7 @@ public :
     ///    as long as before, but not longer than max_wait_ms. The times vary a little (up to a
     ///    quarter less) : the clients of a server that was restarted should not come all at once.
     ///  - It tries until it succeeds, or until you call Disconnect(). Then OnConnectedToServer() is
-    ///    invoked. GetLastErrMsg() tells why the last try failed.
+    ///    invoked. OnError() tells why a try has failed.
     ///  - Until then, SendToServer() returns false. Data that was still waiting to be sent is
     ///    dropped : asock does not know what the server has handled already.
     ///  - The first connection is yours : if InitTcpClient() (or the function of the other
@@ -363,8 +363,10 @@ protected :
                 client_ctx_.is_sent_pending = true; //send later
                 break;
             }
-            BuildErrMsgString(last_err);
-            if (sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
+            if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+                BuildErrMsgString(last_err);
+            } else {
+                KeepSocketError(&client_ctx_, ASOCK_WHERE, "send", last_err);
                 // The client thread detects this, closes the socket
                 // and invokes the disconnected callback.
                 shutdown(client_ctx_.socket, SD_BOTH);
@@ -432,6 +434,7 @@ protected :
         client_ctx_.searched_len = 0;
         client_ctx_.files.reset();
         client_ctx_.user_data.reset();
+        TakeCloseReason(&client_ctx_);
     }
 
     //-------------------------------------------------------------------------
@@ -449,11 +452,12 @@ protected :
                 if (WSAEWOULDBLOCK == last_err) {
                     return true; //next time
                 }
-                BuildErrMsgString(last_err);
                 if ( sock_usage_ != SOCK_USAGE_UDP_CLIENT ) {
+                    KeepSocketError(&client_ctx_, ASOCK_WHERE, "send", last_err);
                     return false;
                 }
                 // udp : drop this datagram only
+                BuildErrMsgString(last_err);
             } else if((size_t)sent_len < pending_sent.pending_sent_len) {
                 //TCP : partial sent ---> 남은 부분을 앞으로 이동
                 pending_sent.pending_sent_len -= sent_len;
@@ -575,13 +579,11 @@ protected :
         client_ctx_.per_recv_io_ctx = new (std::nothrow) PER_IO_DATA; // see CloseClient()
         if (client_ctx_.per_recv_io_ctx == nullptr) {
             err_msg_ = "mem alloc failed";
-            ASOCK_ELOG(err_msg_);
             return false;
         }
         if (cumbuffer::OP_RSLT_OK != client_ctx_.per_recv_io_ctx->cum_buffer.Init(max_data_len_)) {
             err_msg_ = std::string("cumBuffer Init error :") +
                         client_ctx_.per_recv_io_ctx->cum_buffer.GetErrMsg();
-            ASOCK_ELOG(err_msg_);
             return false;
         }
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
@@ -789,6 +791,7 @@ protected :
         CloseSocket();
         reconnect_wait_.OnConnectionLost(std::chrono::steady_clock::now() - start);
         if (!is_closed_by_user) {
+            ReportCloseReason(&client_ctx_);
             FailFiles(&client_ctx_);
             InvokeServerDisconnectedHandler();
         }
@@ -803,10 +806,14 @@ protected :
         }
         CloseClient();
         while (reconnect_wait_.Wait(is_stop_requested_)) {
+            ErrMsgRecorder recorder;
             if (TryConnect()) {
                 return true;
             }
             CloseClient();
+            if (!is_stop_requested_) {
+                ReportWarning(ASOCK_WHERE, "connecting again failed : " + recorder.GetMsg());
+            }
         }
         return false;
     }
@@ -828,14 +835,17 @@ protected :
         }
         int result = WSAPoll(&fdArray, 1, 10);
         if (SOCKET_ERROR == result) {
-            BuildErrMsgString(WSAGetLastError());
+            SetCloseReason(&client_ctx_, ASOCK_WHERE,
+                           "poll error [" + GetErrorText(WSAGetLastError()) + "]",
+                           EnumErrorLevel::LEVEL_ERROR);
             return false;
         }
         if (result == 0) {
             return true; //timeout
         }
         if (fdArray.revents & POLLNVAL) {
-            err_msg_ = "invalid socket";
+            SetCloseReason(&client_ctx_, ASOCK_WHERE, "invalid socket",
+                           EnumErrorLevel::LEVEL_ERROR);
             return false;
         }
         // POLLERR, POLLHUP : unread data may still remain. recv reports the end or the error.
@@ -848,8 +858,13 @@ protected :
             }
         }
         if (fdArray.revents & POLLWRNORM) {
+            ErrMsgRecorder recorder;
             if (!ClientSendPendingData()) {
                 return false;
+            }
+            if (sock_usage_ == SOCK_USAGE_UDP_CLIENT && !recorder.GetMsg().empty()) {
+                // A datagram that was waiting is lost. SendToServer() has returned true.
+                ReportWarning(ASOCK_WHERE, "send error [" + recorder.GetMsg() + "]");
             }
             NotifySendReady(&client_ctx_);
             {//lock scope
@@ -881,8 +896,7 @@ protected :
         }
         size_t want_recv_len = buffer->GetLinearFreeSpace();
         if (want_recv_len == 0) {
-            err_msg_ = "no linear free space left ";
-            ASOCK_ELOG(err_msg_);
+            SetCloseReason(&client_ctx_, ASOCK_WHERE, "no linear free space left");
             return false;
         }
         const bool is_udp = (sock_usage_ == SOCK_USAGE_UDP_CLIENT);
@@ -907,7 +921,7 @@ protected :
                 // Result of a former send, or a truncated datagram : not fatal.
                 return true;
             }
-            BuildErrMsgString(last_err);
+            KeepSocketError(&client_ctx_, ASOCK_WHERE, "recv", last_err);
             return false;
         }
         ASOCK_DBG_LOG("client recved : " << ret <<" bytes");
@@ -931,7 +945,7 @@ protected :
             if (last_err == WSAEWOULDBLOCK || last_err == WSAEINTR) {
                 return true;
             }
-            BuildErrMsgString(last_err);
+            KeepSocketError(&client_ctx_, ASOCK_WHERE, "recv", last_err);
             return false;
         }
         if (ret == 0) {
