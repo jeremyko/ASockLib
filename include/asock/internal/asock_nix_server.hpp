@@ -869,6 +869,10 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // UDP only. After that many datagrams, the server looks for other events.
+    static const size_t MAX_RECV_DATAGRAMS = 32;
+
+    //-------------------------------------------------------------------------
     // UDP : the same for the only socket. There are no connections, one thread handles everything.
     void ServerThreadUdpRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
@@ -924,7 +928,13 @@ private:
                 }
 #endif
                 if (is_readable) {
-                    RecvfromData(listen_context_ptr_);
+                    // Until nothing is left : waiting for every datagram costs much more time.
+                    // But not without a limit, the data that is waiting must be sent too.
+                    for (size_t cnt = 0; cnt < MAX_RECV_DATAGRAMS && is_need_server_run_; cnt++) {
+                        if (!RecvfromData(listen_context_ptr_)) {
+                            break;
+                        }
+                    }
                 }
                 if (is_writable) {
                     ErrMsgRecorder recorder;

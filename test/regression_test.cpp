@@ -572,6 +572,141 @@ TEST_F(RegressionTest, UdpPeerDisappears) {
     server.StopServer();
 }
 
+// Many datagrams are waiting, some of them are invalid. The callback gets the data in the receive
+// buffer : it must not change before the callback has returned.
+TEST_F(RegressionTest, UdpBurst) {
+    const size_t DATAGRAM_CNT = 100;
+    const int port = FreePort(SOCK_DGRAM);
+    std::atomic<bool> is_all_sent{false};
+    std::atomic<size_t> recv_cnt{0};
+    std::vector<std::string> recved; // the callbacks are invoked one after another
+    std::set<std::thread::id> thread_ids;
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        recved.push_back(std::string(data, len));
+        thread_ids.insert(std::this_thread::get_id());
+        EXPECT_TRUE(server.SendData(ctx_ptr, data, len));
+        WaitFor([&] { return is_all_sent.load(); });
+        EXPECT_TRUE(std::string(data, len) == recved.back());
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(server.SetSocketBufferSize(0, 1024 * 1024));
+    ASSERT_TRUE(server.SetServerThreadCount(4)); // no effect
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port, SOCK_DGRAM));
+    std::vector<std::string> sent;
+    for (size_t i = 0; i < DATAGRAM_CNT; i++) {
+        sent.push_back(MakePattern(i, (i * 137) % 600)); // the first one has no data
+        peer.Send(MakePacket(sent.back()));
+        if (i % 10 == 0) {
+            peer.Send("x");
+        }
+    }
+    is_all_sent = true;
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == DATAGRAM_CNT; }));
+    char buffer[1024];
+    for (const std::string& data : sent) {
+        const int len = peer.Recv(buffer, sizeof(buffer), 3000);
+        ASSERT_GT(len, 0);
+        ASSERT_TRUE(std::string(buffer, len) == MakePacket(data));
+    }
+    server.StopServer();
+    EXPECT_TRUE(recved == sent);
+    EXPECT_EQ(thread_ids.size(), 1u);
+}
+
+// There is always one more datagram.
+TEST_F(RegressionTest, UdpStopServerUnderLoad) {
+    const int port = FreePort(SOCK_DGRAM);
+    std::atomic<int> recv_cnt{0};
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        recv_cnt++;
+        return server.SendData(ctx_ptr, data, len);
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    std::atomic<bool> is_stop{false};
+    std::vector<std::thread> senders;
+    for (int i = 0; i < 2; i++) {
+        senders.push_back(std::thread([&] {
+            RawSocket peer;
+            EXPECT_TRUE(peer.Connect(port, SOCK_DGRAM));
+            while (!is_stop) {
+                peer.Send(MakePacket("x"));
+            }
+        }));
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt > 1000; }));
+    EXPECT_LT(ElapsedMs([&] { server.StopServer(); }), 2000);
+    const int stopped_cnt = recv_cnt;
+    SleepMs(100);
+    EXPECT_EQ(recv_cnt, stopped_cnt);
+    is_stop = true;
+    for (std::thread& sender : senders) {
+        sender.join();
+    }
+}
+
+// The data must stay usable until the callback has returned.
+TEST_F(RegressionTest, UdpDisconnectInCallback) {
+    const std::string answer(1000, 'd');
+    const unsigned short port = FreePort(SOCK_DGRAM);
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        return server.SendData(ctx_ptr, answer.data(), answer.length()) &&
+               server.SendData(ctx_ptr, answer.data(), answer.length());
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    std::atomic<int> recv_cnt{0};
+    ASockUdpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        client.Disconnect();
+        SleepMs(20);
+        EXPECT_TRUE(std::string(data, len) == answer);
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(client.InitUdpClient(LOCAL_IP, port, 1024));
+    EXPECT_TRUE(client.SendToServer("x", 1));
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == 1; }));
+    EXPECT_FALSE(client.SendToServer("x", 1));
+    client.Disconnect();
+    EXPECT_EQ(recv_cnt, 1);
+    server.StopServer();
+}
+
+#if defined(__linux__)
+// The system reports only once that nobody has received the former datagram.
+TEST_F(RegressionTest, UdpSendErrorIsReported) {
+    std::atomic<bool> is_in_callback{false};
+    std::atomic<bool> is_done{false};
+    const unsigned short port = FreePort(SOCK_DGRAM);
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        return server.SendData(ctx_ptr, data, len);
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    ASockUdpClient client;
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        is_in_callback = true;
+        WaitFor([&] { return is_done.load(); }); // otherwise this thread gets the error
+        return true;
+    });
+    ASSERT_TRUE(client.InitUdpClient(LOCAL_IP, port, 1024));
+    EXPECT_TRUE(client.SendToServer("x", 1));
+    EXPECT_TRUE(WaitFor([&] { return is_in_callback.load(); }));
+    server.StopServer();
+    EXPECT_TRUE(client.SendToServer("x", 1));
+    EXPECT_FALSE(client.SendToServer("x", 1));
+    EXPECT_EQ(client.GetLastErrMsg(), "send error [Connection refused]");
+    EXPECT_TRUE(client.SendToServer("x", 1));
+    is_done = true;
+    client.Disconnect();
+}
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////
 // server start / stop
 ////////////////////////////////////////////////////////////////////////////////

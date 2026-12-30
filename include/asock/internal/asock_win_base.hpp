@@ -626,11 +626,13 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // ctx_lock must be held. TCP, IPC only, and no former send may be outstanding.
+    // ctx_lock must be held. No former send may be outstanding.
     // Sends the header and the data without copying them into one buffer.
     // The socket is non-blocking : this never waits.
-    // returns the number of bytes sent. The caller must send the rest.
-    size_t TrySendNow(SOCKET_T sock, ST_HEADER& header, const char* data_ptr, size_t len) const {
+    // to : UDP only, the address of the receiver
+    // returns the number of bytes sent. The caller must send the rest. UDP : all or nothing.
+    size_t TrySendNow(SOCKET_T sock, ST_HEADER& header, const char* data_ptr, size_t len,
+                      const SocketAddress* to) const {
         WSABUF parts[2];
         parts[0].buf = header.data_len;
         parts[0].len = (ULONG)GetHeaderLen();
@@ -638,10 +640,11 @@ protected :
         parts[1].len = (ULONG)len;
         DWORD sent_len = 0;
         // without OVERLAPPED : no completion is reported
-        if (WSASend(sock, parts, (len > 0) ? 2 : 1, &sent_len, 0, NULL, NULL) != 0) {
-            return 0;
-        }
-        return sent_len;
+        const int result = (to != nullptr) ?
+            WSASendTo(sock, parts, (len > 0) ? 2 : 1, &sent_len, 0,
+                      (const SOCKADDR*)to, to->GetLen(), NULL, NULL) :
+            WSASend(sock, parts, (len > 0) ? 2 : 1, &sent_len, 0, NULL, NULL);
+        return (result == 0) ? sent_len : 0;
     }
 
     //-------------------------------------------------------------------------
@@ -989,38 +992,22 @@ protected :
 
     //-------------------------------------------------------------------------
     // An invalid datagram is dropped, it must not affect the others.
-    // UDP only. bytes_transferred bytes were received into the receive buffer.
+    // UDP only. bytes_transferred bytes were received into the receive buffer. The callback gets
+    // the data there, without copying it.
     bool RecvfromData(size_t /*worker_id*/, Context* ctx_ptr, DWORD bytes_transferred) {
         if (bytes_transferred < ASOCK_HEADER_SIZE) {
             ReportWarning(ASOCK_WHERE, "invalid datagram received (too short)", ctx_ptr);
             ctx_ptr->GetBuffer()->ReSet();
             return true; // drop it
         }
-        ctx_ptr->GetBuffer()->IncreaseData(bytes_transferred);
         //ASOCK_DBG_LOG(asock::GetSockUsageName(sock_usage_) << ": worker="<< worker_id 
         //  <<",sock="<<ctx_ptr->socket
         //  <<",GetCumulatedLen = " << ctx_ptr->GetBuffer()->GetCumulatedLen() 
         //  << ",recv_ref_cnt=" << ctx_ptr->recv_ref_cnt 
         //  << ",bytes_transferred=" << bytes_transferred
         //);
-        char* complete_packet_data = new (std::nothrow) char[bytes_transferred]; //XXX TODO !!!
-        if (complete_packet_data == nullptr) {
-            ReportError(ASOCK_WHERE, "mem alloc failed", ctx_ptr);
-            ctx_ptr->GetBuffer()->ReSet();
-            return true; // drop it
-        }
-        if (cumbuffer::OP_RSLT_OK != ctx_ptr->per_recv_io_ctx->cum_buffer.
-            GetData(bytes_transferred, complete_packet_data)) {
-            //error !
-            ReportError(ASOCK_WHERE, ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg(), ctx_ptr);
-            //ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
-            delete[] complete_packet_data; //XXX
-            ASOCK_DBG_ELOG("error! ");
-            //exit(1);
-            return false;
-        }
-        //XXX UDP 이므로 받는 버퍼를 초기화해서, linear free space를 초기화 상태로 
-        ctx_ptr->GetBuffer()->ReSet(); //this is udp. all data has arrived!
+        // IncreaseData() is not called : the next datagram is received to the same place.
+        const char* complete_packet_data = ctx_ptr->GetBuffer()->GetLinearAppendPtr();
         //ASOCK_DBG_LOG("worker=" << worker_id << ",sock=" << ctx_ptr->sock_id_copy 
         //  << ",recv_ref_cnt=" << ctx_ptr->recv_ref_cnt 
         //  << ":got complete data [" << complete_packet_data << "]");
@@ -1029,7 +1016,6 @@ protected :
         if(data_len != (size_t)bytes_transferred - ASOCK_HEADER_SIZE) {
             ReportWarning(ASOCK_WHERE, "invalid datagram received (malformed or truncated)",
                           ctx_ptr);
-            delete[] complete_packet_data;
             return true; // drop it
         }
 
@@ -1042,7 +1028,6 @@ protected :
             OnRecvedCompleteData(ctx_ptr, complete_packet_data+ASOCK_HEADER_SIZE, 
                                  bytes_transferred-ASOCK_HEADER_SIZE); //udp
         }
-        delete[] complete_packet_data; //XXX
         return true;
     }
 

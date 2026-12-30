@@ -29,7 +29,7 @@ have CRLF line endings.
 |---|---|
 | Server, Linux and macOS | `SetServerThreadCount()` threads, each with its own epoll/kqueue (`ServerLoop`). Every thread accepts, and the clients are distributed evenly. A client stays with one thread. |
 | Server, Windows | one accept thread and the worker threads of one completion port. Only one receive per connection is outstanding, so its packets are handled in order, by any worker. |
-| UDP server | one datagram after another |
+| UDP server | one thread, it handles one datagram after another |
 | Client | one thread |
 
 User callbacks run in these threads. asock never holds a `ctx_lock` while it invokes one.
@@ -140,6 +140,10 @@ these error codes, they are not a reason.
    with TLS, a packet can wrap around the end of the buffer : it is copied first.
 4. The rest stays in the buffer until more data arrives. `MoveToFront()` moves it to the front
    if the packet would not fit before the end of the buffer.
+
+UDP: every datagram is a complete packet. The callback gets it directly from the receive buffer,
+and the next one is received to the same place. On Linux and macOS, the server receives until
+nothing is left (at most `MAX_RECV_DATAGRAMS`) before it waits for the next event.
 
 With `SetRawMode(true)`, `HandleRecvedRawData()` replaces steps 2 to 4. The callback gets
 everything that is in the buffer, and returns how much of it was used. After that, the rest is

@@ -86,14 +86,15 @@ public :
             return true;
         }
         size_t sent_len = 0;
-        if (sock_usage_ != SOCK_USAGE_UDP_CLIENT && !client_ctx_.is_sent_pending &&
-            client_ctx_.tls == nullptr) {
-            sent_len = TrySendNow(client_ctx_.socket, header, data, len);
+        if (!client_ctx_.is_sent_pending && client_ctx_.tls == nullptr) {
+            sent_len = TrySendNow(client_ctx_.socket, header, data, len,
+                                  sock_usage_ == SOCK_USAGE_UDP_CLIENT ? &udp_server_addr_ :
+                                                                         nullptr);
             if (sent_len == total_len) {
                 return true;
             }
         }
-        // TLS, the socket buffer is full, UDP, or an error : SendBuffer handles it.
+        // TLS, the socket buffer is full, or an error : SendBuffer handles it.
         char* data_buffer = new char[total_len];
         memcpy(data_buffer, (char*)&header, header_len);
         if (len > 0) {

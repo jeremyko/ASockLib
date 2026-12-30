@@ -782,7 +782,9 @@ private :
         }
         size_t sent_len = 0;
         if (ctx_ptr->tls == nullptr && IsSendNowPossible(ctx_ptr)) {
-            sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len);
+            sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len,
+                                  sock_usage_ == SOCK_USAGE_UDP_SERVER ? &ctx_ptr->client_addr :
+                                                                         nullptr);
             if (sent_len == total_len) {
                 return true;
             }
@@ -805,7 +807,7 @@ private :
     // ctx_lock must be held.
     // Former sends that are not completed yet must be sent first : keep the order.
     bool IsSendNowPossible(Context* ctx_ptr) const {
-        return sock_usage_ != SOCK_USAGE_UDP_SERVER && ctx_ptr->send_ref_cnt == 0;
+        return ctx_ptr->send_ref_cnt == 0;
     }
     //-------------------------------------------------------------------------
     // ctx_lock must be held. send_buffer is released when it was sent.
@@ -995,6 +997,7 @@ private :
     }
     //-------------------------------------------------------------------------
     // Starts as many as SetServerThreadCount() has set, by default one for each cpu core.
+    // UDP : always one. There is only one outstanding recv, more threads would only take turns.
     // returns false if it failed, err_msg_ is set.
     bool StartWorkerThreads() {
         SYSTEM_INFO system_info;
@@ -1002,6 +1005,9 @@ private :
         size_t worker_cnt = system_info.dwNumberOfProcessors ;
         if (server_thread_cnt_ > 0) {
             worker_cnt = server_thread_cnt_;
+        }
+        if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
+            worker_cnt = 1;
         }
         ASOCK_DBG_LOG("(server) worker cnt = " << worker_cnt);
         try {

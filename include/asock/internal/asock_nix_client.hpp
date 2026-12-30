@@ -465,9 +465,9 @@ private :
             return false;
         }
         if (is_readable) {
-            bool is_recved = (sock_usage_ == SOCK_USAGE_UDP_CLIENT) ?
-                             RecvfromData(&client_ctx_) : RecvData(&client_ctx_);
-            if (!is_recved) {
+            if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+                RecvfromData(&client_ctx_);
+            } else if (!RecvData(&client_ctx_)) {
                 return false;
             }
             if (!is_connected_) {

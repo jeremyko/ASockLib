@@ -326,13 +326,15 @@ private:
     }
 
     //-------------------------------------------------------------------------
-    // ctx_lock must be held. TCP, IPC only.
+    // ctx_lock must be held.
     // Sends the header and the data without copying them into one buffer.
-    // returns the number of bytes sent. The caller must send the rest.
-    size_t TrySendNow(Context* ctx_ptr, ST_HEADER& header, const char* data_ptr, size_t len) {
+    // err : 0, or errno after sending
+    // returns the number of bytes sent. The caller must send the rest. UDP : all or nothing.
+    size_t TrySendNow(Context* ctx_ptr, ST_HEADER& header, const char* data_ptr, size_t len,
+                      int* err) {
+        *err = 0;
         if(ctx_ptr->is_sent_pending || // keep the order
-           ctx_ptr->tls != nullptr || // must be encrypted first
-           sock_usage_ == SOCK_USAGE_UDP_SERVER || sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+           ctx_ptr->tls != nullptr) { // must be encrypted first
             return 0;
         }
         struct iovec parts[2];
@@ -344,9 +346,16 @@ private:
         memset(&msg, 0x00, sizeof(msg));
         msg.msg_iov    = parts;
         msg.msg_iovlen = (len > 0) ? 2 : 1;
+        if(sock_usage_ == SOCK_USAGE_UDP_SERVER) { // client : already set! (via connect)
+            msg.msg_name    = &ctx_ptr->client_addr;
+            msg.msg_namelen = ctx_ptr->client_addr.GetLen();
+        }
         const ssize_t sent_len = sendmsg(ctx_ptr->socket, &msg, SEND_FLAGS);
         if(sent_len < 0) {
-            KeepSendError(ctx_ptr, errno); // the next call would report another one
+            *err = errno;
+            if(sock_usage_ != SOCK_USAGE_UDP_SERVER && sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
+                KeepSendError(ctx_ptr, *err); // the next call would report another one
+            }
         }
         return (sent_len > 0) ? (size_t)sent_len : 0;
     }
@@ -845,11 +854,18 @@ protected :
         if(is_batched) {
             return true;
         }
-        const size_t sent_len = TrySendNow(ctx_ptr, header, data_ptr, len);
+        int err = 0;
+        const size_t sent_len = TrySendNow(ctx_ptr, header, data_ptr, len, &err);
         if(sent_len == total_len) {
             return true;
         }
-        // TLS, the socket buffer is full, UDP, or an error : SendBuffer handles it.
+        if((sock_usage_ == SOCK_USAGE_UDP_SERVER || sock_usage_ == SOCK_USAGE_UDP_CLIENT) &&
+           err != 0 && err != EWOULDBLOCK && err != EAGAIN && err != EINTR) {
+            // The system reports it only once : sending again could succeed and hide it.
+            err_msg_ = "send error [" + std::string(strerror(err)) + "]";
+            return false;
+        }
+        // TLS, the socket buffer is full, or an error : SendBuffer handles it.
         // header 를 앞에 추가한다. 
         char* data_buffer = new char[total_len];
         memcpy(data_buffer, (char*)&header, header_len);
@@ -1501,8 +1517,10 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // UDP only. Invoked if the socket is readable. Receives one datagram and invokes the callback.
+    // UDP only. Invoked if the socket is readable. Receives one datagram and invokes the callback,
+    // which gets the data where it was received, without copying it.
     // An invalid datagram is dropped, it must not affect the others.
+    // returns false if nothing was left to receive
     bool RecvfromData(Context* ctx_ptr) {
 
         // udp 인 경우에는 미리 최대 수신가능한 크기를 알아서 버퍼를 할당해야함.
@@ -1523,31 +1541,15 @@ protected :
             // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
             //     << " / actual recved :" << recved_len );
 
-            ctx_ptr->recv_buffer.IncreaseData(recved_len);
             //udp got complete packet
-            char* complete_packet_data = new (std::nothrow) char [recved_len] ;
-            if(complete_packet_data == NULL) {
-                ReportError(ASOCK_WHERE, "memory alloc failed!", ctx_ptr);
-                ctx_ptr->recv_buffer.ReSet();
-                return true; // drop it
-            }
-            if(cumbuffer::OP_RSLT_OK!= 
-            ctx_ptr->recv_buffer.GetData(recved_len, complete_packet_data )) {
-                //error !
-                ReportError(ASOCK_WHERE, ctx_ptr->recv_buffer.GetErrMsg(), ctx_ptr);
-                ctx_ptr->is_packet_len_calculated = false;
-                delete[] complete_packet_data; 
-                return false;
-            }
-            // UDP 이므로 받는 버퍼를 초기화해서, linear free space를 초기화 상태로 
-            ctx_ptr->recv_buffer.ReSet(); //this is udp. all data has arrived!
+            // IncreaseData() is not called : the next datagram is received to the same place.
+            const char* complete_packet_data = ctx_ptr->recv_buffer.GetLinearAppendPtr();
 
             // malformed, or truncated because the buffer is smaller than the datagram
             const size_t data_len = ParseHeader(complete_packet_data);
             if(data_len != (size_t)recved_len - ASOCK_HEADER_SIZE) {
                 ReportWarning(ASOCK_WHERE, "invalid datagram received (malformed or truncated)",
                               ctx_ptr);
-                delete[] complete_packet_data;
                 return true; // drop it
             }
 
@@ -1560,7 +1562,6 @@ protected :
                 OnRecvedCompleteData(ctx_ptr,complete_packet_data + ASOCK_HEADER_SIZE ,
                              recved_len - ASOCK_HEADER_SIZE);
             }
-            delete[] complete_packet_data;
 
             // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
             //     << " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()
@@ -1568,7 +1569,7 @@ protected :
             //     << " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace()
             //     << " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen());
         }
-        return true;
+        return recved_len >= 0;
     } //udp
 
 #ifdef __APPLE__
