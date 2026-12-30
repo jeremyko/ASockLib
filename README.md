@@ -16,6 +16,7 @@ protocols like HTTP, see [Raw mode](#raw-mode-tcp-tls-ipc).
 - Sends files of any size (TCP, TLS, UDS).
 - Streams large data with little memory: `OnSendReady()` tells you when to send more (TCP, TLS, UDS).
 - Raw mode for other protocols such as HTTP or Redis: only your bytes are sent (TCP, TLS, UDS).
+  Messages with a delimiter or a length field are put together for you.
 - It performs buffering internally(TCP,UDS).
 - When all user data is received, the user-specified callback is called.
 - No repeat send calls until all are sent. When send returns
@@ -224,6 +225,62 @@ Complete programs: [server_tcp_http.cpp](sample/server_tcp_http.cpp), [client_tc
 - Without inheritance, use `SetCbOnRecvedRawData()`.
 - TLS, `SendDataById()`, `OnSendReady()` and the limits work as usual. Files can not be sent, and
   UDP is not supported.
+
+### Let ASock find the end of a message
+
+Many protocols use one of two simple formats. For these, one call replaces `SetRawMode(true)`, and
+you get complete messages in `OnRecvedCompleteData()`, like without the raw mode:
+
+```cpp
+class LineServer : public asock::ASockTcpServer {
+  public:
+    LineServer() { SetPacketDelimiter("\n"); } // before running the server
+  private:
+    // invoked once for every line, without the newline
+    bool OnRecvedCompleteData(asock::Context* context_ptr,
+                              const char* const data_ptr, size_t len) override {
+        const std::string answer = std::string(data_ptr, len) + "\n"; // send it back
+        return SendData(context_ptr, answer.data(), answer.length());
+    }
+};
+```
+
+| Every message | Call | You get |
+|---|---|---|
+| ends with the same bytes | `SetPacketDelimiter("\r\n")` | the message without these bytes |
+| contains its length at the same position | `SetPacketLengthField(field)` | the whole message, with its header |
+
+`asock::PacketLengthField` describes where the length is and what it counts:
+
+```cpp
+asock::PacketLengthField field;
+field.offset = 4; // Modbus TCP : the length is behind the first 4 bytes,
+field.size   = 2; // and has 2 bytes. It counts everything behind it.
+server.SetPacketLengthField(field);
+```
+
+| Member | Default | Meaning |
+|---|---|---|
+| `offset` | 0 | how many bytes are in front of the length field |
+| `size` | 4 | the size of the length field, 1 to 4 bytes |
+| `is_little_endian` | `false` | `true`: the least significant byte is the first one |
+| `uncounted_len` | `offset + size` | how many bytes of the message the length does not count |
+
+Set `uncounted_len` only if the length does not count exactly what is behind it:
+
+| Protocol | Settings |
+|---|---|
+| Kafka | the defaults |
+| DNS over TCP | `size = 2` |
+| MongoDB: the length counts the whole message | `is_little_endian = true`, `uncounted_len = 0` |
+| MySQL: a sequence number follows, it is not counted | `size = 3`, `is_little_endian = true`, `uncounted_len = 4` |
+
+- All messages of a connection must have this format, from the first byte. A PostgreSQL client, for
+  example, begins with a different message: such a server needs `OnRecvedRawData()`.
+- What you send is not changed: add the delimiter or the header yourself.
+- The connection is closed if a message is larger than `SetMaxPacketLen()`, or if its length is
+  invalid.
+- For other formats, such as HTTP, Redis, WebSocket or MQTT, use `OnRecvedRawData()`.
 
 ## Encryption (TLS)
 

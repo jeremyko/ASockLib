@@ -7,7 +7,7 @@ For those who change asock itself. Users of the library do not need this.
 | File in `include/asock` | Content |
 |---|---|
 | `asock_*_server.hpp`, `asock_*_client.hpp` | the public classes: check the arguments, choose the transport |
-| `internal/asock_comm.hpp` | `Context`, packet header, `ConnectionTable`, `TlsHandshakeTable`, `TlsSession`, log macros |
+| `internal/asock_comm.hpp` | `Context`, packet header, `PacketFormat`, `ConnectionTable`, `TlsHandshakeTable`, `TlsSession`, log macros |
 | `internal/asock_buffer.hpp` | `CumBuffer`, the circular receive buffer |
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
@@ -70,6 +70,11 @@ everything that is in the buffer, and returns how much of it was used. After tha
 always at the front of the buffer, and there is free space behind it: the buffer is enlarged if
 necessary, up to `SetMaxPacketLen()`. So the code that receives is the same in both modes, and
 the data never wraps around the end of the buffer.
+
+`SetPacketDelimiter()` and `SetPacketLengthField()` turn the raw mode on and fill `PacketFormat`.
+Then `HandleRecvedRawData()` calls `PacketFormat::GetPacketLen()` instead of the raw callback, and
+gives complete packets to the usual one. `Context::searched_len` keeps how much was searched for
+the delimiter, so a long packet that arrives in many pieces is searched only once.
 
 ## Sending
 
