@@ -116,6 +116,20 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
+    /// Raw mode : asock neither adds nor expects the 4 byte header. Use it to communicate with
+    /// programs that do not use asock (HTTP, Redis, your own protocol...). TCP, TLS, IPC only.
+    /// Off by default. If both sides use asock, both must have the same setting.
+    ///  - SendData(), SendDataById() and SendToServer() send exactly your bytes.
+    ///  - OnRecvedRawData() gets the received bytes, instead of OnRecvedCompleteData(). They
+    ///    arrive in arbitrary pieces : you decide where a message ends.
+    ///  - SetMaxPacketLen() limits what you leave unused in OnRecvedRawData().
+    ///  - Files can not be sent : SendFileById() and SendFileToServer() return false.
+    /// Call this before running the server / connecting the client.
+    /// @param is_use  true : on
+    void SetRawMode(bool is_use) {
+        is_raw_mode_ = is_use;
+    }
+    //-------------------------------------------------------------------------
     /// Upper limit of the memory for data that waits to be sent, for each connection.
     /// Data waits if the peer receives more slowly than you send.
     /// If a packet does not fit, SendData(), SendDataById() and SendToServer() return
@@ -177,6 +191,21 @@ public :
         return true;
     }
     //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for received data, for SetRawMode(true).
+    /// It is invoked instead of OnRecvedRawData(), see there for the details.
+    /// Call this before running the server / connecting the client.
+    /// @param cb  (context, data, length of the data). Returns how many bytes it has used.
+    /// @return false if cb is null
+    bool SetCbOnRecvedRawData(std::function<size_t(Context*,const char* const,size_t)> cb) {
+        if(cb != nullptr) {
+            cb_on_recved_raw_data_ = cb;
+        } else {
+            err_msg_ = "callback is null";
+            return false;
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
     /// Composition usage : sets the callback for sending again after a packet was refused.
     /// It is invoked instead of OnSendReady(), see there for the details.
     /// Call this before running the server / connecting the client.
@@ -198,6 +227,7 @@ protected :
     // UDP : it does not grow, this is the maximum size of a datagram with the header.
     size_t  max_data_len_ {0};
     size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN}; // see SetMaxPacketLen()
+    bool    is_raw_mode_ {false}; // see SetRawMode()
     size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
     bool    is_send_batching_ {false}; // see SetSendBatching()
     bool    is_winsock_init_ {false}; // see InitWinsock()
@@ -208,6 +238,8 @@ protected :
     std::function<bool(Context*,const char* const,size_t)>cb_on_recved_complete_packet_{nullptr};
     // nullptr : OnSendReady() is invoked instead.
     std::function<void(Context*)> cb_on_send_ready_ {nullptr};
+    // nullptr : OnRecvedRawData() is invoked instead.
+    std::function<size_t(Context*,const char* const,size_t)> cb_on_recved_raw_data_ {nullptr};
     // UDP server only : it has one socket, so one Context is enough.
     Context* udp_server_ctx_ptr = nullptr;
 
@@ -394,7 +426,7 @@ protected :
         }
         // The collected packets were already accepted, they will be waiting too.
         const size_t batch_len = ctx_ptr->send_batch ? ctx_ptr->send_batch->size() : 0;
-        if (pending_size + batch_len + HEADER_SIZE + len + PENDING_SEND_ITEM_SIZE <=
+        if (pending_size + batch_len + GetHeaderLen() + len + PENDING_SEND_ITEM_SIZE <=
             max_pending_send_size_) {
             return false;
         }
@@ -466,7 +498,7 @@ protected :
         if (batch == nullptr) {
             return true;
         }
-        const size_t total_len = HEADER_SIZE + len;
+        const size_t total_len = GetHeaderLen() + len;
         const bool is_batch_thread =
             ctx_ptr->send_batch_thread_id == std::this_thread::get_id();
         if (!is_batch_thread || batch->size() + total_len > MAX_SEND_BATCH_LEN) {
@@ -478,7 +510,7 @@ protected :
         if (!is_batch_thread || total_len > MAX_SEND_BATCH_LEN) {
             return true; // send it directly
         }
-        batch->insert(batch->end(), header.data_len, header.data_len + HEADER_SIZE);
+        batch->insert(batch->end(), header.data_len, header.data_len + GetHeaderLen());
         if (len > 0) {
             batch->insert(batch->end(), data_ptr, data_ptr + len);
         }
@@ -503,14 +535,20 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // SetRawMode(true) : the packets have no header.
+    size_t GetHeaderLen() const {
+        return is_raw_mode_ ? 0 : HEADER_SIZE;
+    }
+
+    //-------------------------------------------------------------------------
     // ctx_lock must be held. TCP, IPC only, and no former send may be outstanding.
     // Sends the header and the data without copying them into one buffer.
     // The socket is non-blocking : this never waits.
     // returns the number of bytes sent. The caller must send the rest.
-    static size_t TrySendNow(SOCKET_T sock, ST_HEADER& header, const char* data_ptr, size_t len) {
+    size_t TrySendNow(SOCKET_T sock, ST_HEADER& header, const char* data_ptr, size_t len) const {
         WSABUF parts[2];
         parts[0].buf = header.data_len;
-        parts[0].len = (ULONG)HEADER_SIZE;
+        parts[0].len = (ULONG)GetHeaderLen();
         parts[1].buf = const_cast<char*>(data_ptr); // it is not modified
         parts[1].len = (ULONG)len;
         DWORD sent_len = 0;
@@ -563,6 +601,9 @@ protected :
             if (ctx_ptr->is_disconnect_requested) {
                 return false; // DisconnectById() was called
             }
+            if (ctx_ptr->is_disconnect_after_send) {
+                return true; // the rest is not used, see DisconnectAfterSendById()
+            }
             if (!ctx_ptr->is_connected) {
                 return true; // Disconnect() was called in the callback
             }
@@ -614,6 +655,12 @@ protected :
         if (ctx_ptr->is_disconnect_requested) {
             return false; // DisconnectById() was called
         }
+        if (ctx_ptr->is_disconnect_after_send) {
+            // Nobody needs what the peer still sends. But it must be received : if a socket with
+            // unread data is closed, the peer may lose what was sent to it.
+            ctx_ptr->GetBuffer()->ReSet();
+            return true;
+        }
         if (ctx_ptr->tls != nullptr) {
             return HandleEncryptedData(ctx_ptr, ctx_ptr->tls_recv_buffer.data(), bytes_transferred);
         }
@@ -628,11 +675,66 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // SetRawMode(true) only. Invokes the callback until it needs more data or nothing is left.
+    // What is left is moved to the front of the buffer, and there is always free space behind it :
+    // the next data is received there, so the user always gets the data in one piece.
+    // returns false if this connection must be closed
+    bool HandleRecvedRawData(Context* ctx_ptr) {
+        CumBuffer* buffer = ctx_ptr->GetBuffer();
+        while(buffer->GetCumulatedLen() > 0) {
+            const size_t len = buffer->GetCumulatedLen();
+            const char* data = buffer->GetContiguousData(len);
+            const size_t used_len = cb_on_recved_raw_data_ != nullptr ?
+                                    cb_on_recved_raw_data_(ctx_ptr, data, len) :
+                                    OnRecvedRawData(ctx_ptr, data, len);
+            if(ctx_ptr->is_disconnect_requested) {
+                return false; // DisconnectById() was called
+            }
+            if(ctx_ptr->is_disconnect_after_send) {
+                buffer->ReSet();
+                return true; // DisconnectAfterSendById() was called
+            }
+            if(!ctx_ptr->is_connected) {
+                return true; // Disconnect() was called in the callback
+            }
+            if(used_len > len) {
+                err_msg_ = "raw mode error [the callback has returned more than it was given]";
+                ELOG(err_msg_);
+                return false;
+            }
+            if(used_len == 0) {
+                break; // need to recv more
+            }
+            buffer->ConsumeData(used_len);
+        }
+        if(buffer->GetCumulatedLen() == 0) {
+            return true;
+        }
+        if(buffer->GetCumulatedLen() >= max_packet_len_) {
+            err_msg_ = "raw mode error [too much received data is unused]";
+            return false;
+        }
+        buffer->MoveToFront(buffer->GetCapacity());
+        if(buffer->GetLinearFreeSpace() == 0) {
+            const size_t doubled_len = buffer->GetCapacity() * 2;
+            if(!buffer->IncreaseBufferAndCopyExisting(
+                    doubled_len < max_packet_len_ ? doubled_len : max_packet_len_)) {
+                err_msg_ = buffer->GetErrMsg();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     // Invokes the callback for every complete packet in the receive buffer.
     // returns false if this connection must be closed
     bool HandleRecvedPackets(Context* ctx_ptr) {
         SendBatchScope send_batch_scope(this, ctx_ptr);
         CallbackScope callback_scope(ctx_ptr);
+        if(is_raw_mode_) {
+            return HandleRecvedRawData(ctx_ptr);
+        }
         while (ctx_ptr->per_recv_io_ctx->cum_buffer.GetCumulatedLen()) {
             if (!ctx_ptr->per_recv_io_ctx->is_packet_len_calculated){ 
                 //only when calculation is necessary
@@ -697,6 +799,10 @@ protected :
                 if (ctx_ptr->is_disconnect_requested) {
                     return false; // DisconnectById() was called
                 }
+                if (ctx_ptr->is_disconnect_after_send) {
+                    ctx_ptr->GetBuffer()->ReSet();
+                    return true; // DisconnectAfterSendById() was called
+                }
                 if (!ctx_ptr->is_connected) {
                     return true; // Disconnect() was called in the callback
                 }
@@ -710,7 +816,7 @@ protected :
     // Was a packet refused, and is there room again?
     static bool IsSendReady(Context* ctx_ptr) {
         return ctx_ptr->is_send_refused && ctx_ptr->is_connected &&
-               !ctx_ptr->is_disconnect_requested &&
+               !ctx_ptr->is_disconnect_requested && !ctx_ptr->is_disconnect_after_send &&
                ctx_ptr->pending_send_size <= ctx_ptr->send_ready_size;
     }
 
@@ -890,6 +996,22 @@ protected :
     /// was closed. If you send from your own thread, it may be invoked before the function that
     /// refused the packet has returned there.
     virtual void OnSendReady(Context*) {}
+
+    /// Inheritance usage : override this to get the received bytes, for SetRawMode(true).
+    /// TCP, TLS, IPC only. Parameters : the connection, all bytes that are not used yet, and their
+    /// length (at least 1). The data is valid only until this returns.
+    /// Do not wait here : other clients of the same thread are not handled meanwhile.
+    /// @return How many bytes you have used. The rest stays in the buffer.
+    ///  - 0 : the message is not complete yet. This is invoked again when more data has arrived,
+    ///    with the same bytes in front.
+    ///  - otherwise : this is invoked again at once if there is a rest. So use one message, and
+    ///    return its length.
+    /// If SetMaxPacketLen() bytes or more are left, the connection is closed : use large data
+    /// piece by piece. It is also closed if you return more than len.
+    virtual size_t OnRecvedRawData(Context*, const char* const, size_t len) {
+        ELOG("OnRecvedRawData not implemented");
+        return len;
+    }
 
 protected :
     /// @cond INTERNAL

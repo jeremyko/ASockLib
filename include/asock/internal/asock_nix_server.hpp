@@ -109,6 +109,10 @@ public :
     ///                       Windows : UTF-8
     /// @return false if that connection is closed, or if the file can not be opened
     bool SendFileById(uint64_t connection_id, const std::string& path) {
+        if (is_raw_mode_) {
+            err_msg_ = "send error [raw mode can not send files]";
+            return false;
+        }
         const std::shared_ptr<OutgoingFile> file = OpenFileToSend(path);
         if (file == nullptr) {
             return false;
@@ -158,6 +162,32 @@ public :
         }
         RequestDisconnect(ctx_ptr);
         return true;
+    }
+
+    //-------------------------------------------------------------------------
+    /// Closes the connection of a client after everything was sent that is waiting, for example
+    /// after the last answer of a protocol like HTTP.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// Returns without waiting. From now on, SendData() fails and no more data of this client is
+    /// given to you. Files that are not completely sent or received yet are given up.
+    /// If the client closes the connection before it has received everything, the rest is dropped.
+    /// The disconnected callback is invoked when the client has closed the connection too, or if
+    /// it does not do that within 10 seconds after everything was given to the system.
+    /// There is no time limit for a client that receives slowly : call DisconnectById() if it
+    /// takes too long, see GetPendingSendSizeById().
+    /// @param connection_id  Context::connection_id
+    /// @return false if that connection is already closed
+    bool DisconnectAfterSendById(uint64_t connection_id) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        if (ctx_ptr->is_disconnect_requested || ctx_ptr->is_disconnect_after_send) {
+            return true;
+        }
+        return RequestDisconnectAfterSend(ctx_ptr);
     }
 
     //-------------------------------------------------------------------------
@@ -270,6 +300,7 @@ private:
     std::mutex        stop_lock_ ; // several threads may call StopServer() at once
     ConnectionTable   connections_ ; // for the functions that need a connection_id
     TlsHandshakeTable tls_handshakes_ ; // TLS only : the user does not know these yet
+    TlsHandshakeTable closing_clients_ ; // everything was sent, see DisconnectAfterSendById()
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::atomic<bool> is_need_server_run_ {true}; // false : the server threads must end
 #if defined __APPLE__ || defined __linux__
@@ -325,6 +356,7 @@ private:
             bound_ipc_path_.clear();
         }
         tls_handshakes_.Clear();
+        closing_clients_.Clear();
         ClearClientCache();
         client_cnt_ = 0;
         if(listen_context_ptr_){
@@ -517,6 +549,31 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // Only the thread that handles this client may call this. ctx_lock must not be held.
+    // After DisconnectAfterSendById(), and if nothing is waiting any more : tells the peer that no
+    // more data follows. The connection is closed when the peer closes it, or after some time.
+    void CloseIfAllSent(Context* client_ctx) {
+        {//lock scope
+            std::lock_guard<std::mutex> lock(client_ctx->ctx_lock);
+            if (!client_ctx->is_disconnect_after_send || client_ctx->is_write_closed ||
+                client_ctx->is_disconnect_requested || client_ctx->pending_send_size != 0) {
+                return;
+            }
+            client_ctx->is_write_closed = true;
+            // Otherwise the event for writing would arrive again and again.
+#ifdef __APPLE__
+            // EV_DELETE would report an error if SendPendingData() has deleted the event already.
+            ControlKq(client_ctx, EVFILT_WRITE, EV_ADD|EV_DISABLE );
+#elif __linux__
+            ControlEpoll (client_ctx, EPOLLIN, EPOLL_CTL_MOD);
+#endif
+            CloseTls(client_ctx);
+            shutdown(client_ctx->socket, SHUT_WR);
+        }
+        closing_clients_.Add(client_ctx, close_timeout_secs_);
+    }
+
+    //-------------------------------------------------------------------------
     // Closes the connection and invokes the disconnected callback. Only the thread that handles
     // this client may call this. The Context must not be used afterwards.
     // is_graceful false : the peer gets an error (RST) instead of a normal end.
@@ -532,6 +589,9 @@ private:
             client_cnt_--;
         } else {
             tls_handshakes_.Remove(client_ctx);
+        }
+        if (client_ctx->is_write_closed) {
+            closing_clients_.Remove(client_ctx);
         }
         // DBG_LOG(" socket : "<< client_ctx->socket 
         //  <<", connection closing ,graceful=" << (is_graceful ? "TRUE" : "FALSE"));
@@ -564,6 +624,7 @@ private:
         } else {
             OnClientDisconnected(client_ctx);
         }
+        client_ctx->user_data.reset();
         SOCKET_T client_fd = client_ctx->socket;
         {//lock scope
             std::lock_guard<std::mutex> lock(map_lock_);
@@ -627,10 +688,12 @@ private:
             }
 #endif
             //DBG_LOG("--->> event count : " << event_cnt);
-            tls_handshakes_.DisconnectExpired([](Context* ctx_ptr) {
+            const auto disconnect = [](Context* ctx_ptr) {
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
                 shutdown(ctx_ptr->socket, SHUT_RDWR); // wakes up the thread that handles it
-            });
+            };
+            tls_handshakes_.DisconnectExpired(disconnect);
+            closing_clients_.DisconnectExpired(disconnect);
             for (int i = 0; i < event_cnt; i++) {
 #ifdef __APPLE__
                 if (kq_events[i].filter == EVFILT_USER) {
@@ -677,6 +740,9 @@ private:
                     }
                     if (is_ok && is_writable) {
                         is_ok = HandleWritable(ctx_ptr);
+                        if (is_ok) {
+                            CloseIfAllSent(ctx_ptr);
+                        }
                     }
                     if (!is_ok) {
                         // only this client is closed. the server keeps running.
@@ -839,6 +905,7 @@ protected :
     std::string server_ipc_socket_path_ ="";
     int         server_port_ {-1};
     int         tls_handshake_timeout_secs_ {10}; // see TlsServerOptions
+    int         close_timeout_secs_ {10}; // see DisconnectAfterSendById()
 
     //-------------------------------------------------------------------------
     // Starts the server. The derived class has set the address and the options before.

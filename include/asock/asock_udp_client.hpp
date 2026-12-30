@@ -25,6 +25,10 @@ public :
     /// @return false if it failed, see GetLastErrMsg()
     bool InitUdpClient(const char* server_ip, unsigned short server_port, size_t  max_data_len) {
 
+        if(is_raw_mode_) {
+            err_msg_ = "error [udp does not support the raw mode]";
+            return false;
+        }
 #if defined __APPLE__ || defined __linux__
         if(IsConnected()) {
             return true;

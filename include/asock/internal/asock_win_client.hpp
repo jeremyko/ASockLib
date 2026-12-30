@@ -65,6 +65,11 @@ public :
         if (IsPendingSendFull(&client_ctx_, len)) {
             return false;
         }
+        const size_t header_len = GetHeaderLen();
+        size_t total_len = len + header_len;
+        if (total_len == 0) {
+            return true; // raw mode : there is nothing to send
+        }
         ST_HEADER header;
         BuildHeader(&header, len);
         bool is_batched = false;
@@ -74,7 +79,6 @@ public :
         if (is_batched) {
             return true;
         }
-        size_t total_len = len + HEADER_SIZE;
         size_t sent_len = 0;
         if (sock_usage_ != SOCK_USAGE_UDP_CLIENT && !client_ctx_.is_sent_pending &&
             client_ctx_.tls == nullptr) {
@@ -85,9 +89,9 @@ public :
         }
         // TLS, the socket buffer is full, UDP, or an error : SendBuffer handles it.
         char* data_buffer = new char[total_len];
-        memcpy(data_buffer, (char*)&header, HEADER_SIZE);
+        memcpy(data_buffer, (char*)&header, header_len);
         if (len > 0) {
-            memcpy(data_buffer + HEADER_SIZE, data, len);
+            memcpy(data_buffer + header_len, data, len);
         }
         bool is_ok = client_ctx_.tls != nullptr ?
                      EncryptAndSend(&client_ctx_, data_buffer, total_len) :
@@ -108,6 +112,10 @@ public :
     /// @param path  the server gets only the name of the file, without folders. Windows : UTF-8
     /// @return false if not connected, or if the file can not be opened
     bool SendFileToServer(const std::string& path) {
+        if (is_raw_mode_) {
+            err_msg_ = "send error [raw mode can not send files]";
+            return false;
+        }
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
             err_msg_ = "send error [udp can not send files]";
             return false;
@@ -177,6 +185,7 @@ public :
             client_ctx_.per_recv_io_ctx = NULL; // 소멸자에서도 호출되기 때문
         }
         client_ctx_.files.reset();
+        client_ctx_.user_data.reset();
     }
 
 protected :

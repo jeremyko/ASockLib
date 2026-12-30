@@ -1728,6 +1728,597 @@ TEST_F(RegressionTest, DisconnectByIdIpc) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// DisconnectAfterSendById
+////////////////////////////////////////////////////////////////////////////////
+// The peer receives slowly, and sends data that nobody needs. It still gets everything.
+TEST_F(RegressionTest, DisconnectAfterSendDeliversEverything) {
+    for (const bool is_batching : {false, true}) {
+        const int port = FreePort();
+        const std::string answer = MakePattern(1, 8 * 1024 * 1024);
+        DisconnectServer test;
+        test.server.SetSendBatching(is_batching);
+        test.server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+            test.recv_cnt++;
+            EXPECT_TRUE(test.server.SendData(ctx_ptr, "first", 5));
+            EXPECT_TRUE(test.server.SendData(ctx_ptr, answer.data(), answer.length()));
+            EXPECT_TRUE(test.server.SendData(ctx_ptr, "last", 4));
+            EXPECT_TRUE(test.server.DisconnectAfterSendById(ctx_ptr->connection_id));
+            EXPECT_TRUE(test.server.DisconnectAfterSendById(ctx_ptr->connection_id));
+            EXPECT_FALSE(test.server.SendData(ctx_ptr, "late", 4));
+            return true;
+        });
+        ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        const uint64_t id = test.Connect(peer, port);
+        peer.Send(MakePacket("1") + MakePacket("2"));
+        EXPECT_TRUE(WaitFor([&] { return test.recv_cnt == 1; }));
+        SleepMs(200);
+        peer.Send(MakePacket(std::string(20000, 'x')));
+        EXPECT_FALSE(test.server.SendDataById(id, "late", 4));
+        EXPECT_EQ(test.Count(test.disconnected), 0u); // data is still waiting
+        const std::string expected =
+            MakePacket("first") + MakePacket(answer) + MakePacket("last");
+        EXPECT_TRUE(RecvAll(peer, expected.length() + 1) == expected);
+        EXPECT_TRUE(peer.IsClosedByPeer(1000));
+        EXPECT_EQ(test.Count(test.disconnected), 0u); // the peer has not closed it yet
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == 1; }, 1000));
+        EXPECT_FALSE(test.server.DisconnectAfterSendById(id));
+        EXPECT_EQ(test.recv_cnt, 1);
+        EXPECT_EQ(test.server.GetCountOfClients(), 0);
+        test.server.StopServer();
+    }
+}
+
+// Called by another thread, and nothing is waiting.
+TEST_F(RegressionTest, DisconnectAfterSendIdleClient) {
+    const int port = FreePort();
+    DisconnectServer test;
+    EXPECT_FALSE(test.server.DisconnectAfterSendById(1)); // never run
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    RawSocket other;
+    const uint64_t other_id = test.Connect(other, port);
+    for (size_t i = 0; i < 5; i++) {
+        RawSocket peer;
+        const uint64_t id = test.Connect(peer, port);
+        EXPECT_TRUE(test.server.SendDataById(id, "bye", 3));
+        EXPECT_TRUE(test.server.DisconnectAfterSendById(id));
+        EXPECT_TRUE(RecvAll(peer, 1000) == MakePacket("bye"));
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == i + 1; }, 1000));
+    }
+    EXPECT_FALSE(test.server.DisconnectAfterSendById(0));
+    EXPECT_EQ(test.server.GetCountOfClients(), 1);
+    EXPECT_TRUE(test.server.SendDataById(other_id, "mine", 4));
+    EXPECT_TRUE(RecvAll(other, MakePacket("mine").length()) == MakePacket("mine"));
+    test.server.StopServer();
+    EXPECT_FALSE(test.server.DisconnectAfterSendById(other_id));
+}
+
+TEST_F(RegressionTest, DisconnectAfterSendWithinConnectedCallback) {
+    const int port = FreePort();
+    DisconnectServer test;
+    test.server.SetCbOnClientConnected([&](Context* ctx_ptr) {
+        EXPECT_TRUE(test.server.SendData(ctx_ptr, "full", 4));
+        EXPECT_TRUE(test.server.DisconnectAfterSendById(ctx_ptr->connection_id));
+    });
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    for (size_t i = 0; i < 20; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        EXPECT_TRUE(RecvAll(peer, 1000) == MakePacket("full"));
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == i + 1; }, 1000));
+    }
+    EXPECT_EQ(test.server.GetCountOfClients(), 0);
+    test.server.StopServer();
+}
+
+// The peer got everything, but it never closes the connection.
+TEST_F(RegressionTest, DisconnectAfterSendTimeLimit) {
+    struct Server : public ASockTcpServer {
+        Server() { close_timeout_secs_ = 1; }
+    };
+    const int port = FreePort();
+    std::atomic<uint64_t> id{0};
+    std::atomic<int> disconnected_cnt{0};
+    Server server;
+    server.SetCbOnRecvedCompletePacket([](Context*, const char*, size_t) { return true; });
+    server.SetCbOnClientConnected([&](Context* ctx_ptr) { id = ctx_ptr->connection_id; });
+    server.SetCbOnClientDisconnected([&](Context*) { disconnected_cnt++; });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    EXPECT_TRUE(server.DisconnectAfterSendById(id));
+    EXPECT_TRUE(peer.IsClosedByPeer(500));
+    EXPECT_EQ(disconnected_cnt, 0);
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }, 3000));
+    EXPECT_EQ(server.GetCountOfClients(), 0);
+
+    // DisconnectById() does not wait.
+    id = 0;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    EXPECT_TRUE(server.DisconnectAfterSendById(id));
+    EXPECT_TRUE(server.DisconnectById(id));
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 2; }, 500));
+
+    // StopServer() does not wait either.
+    id = 0;
+    ASSERT_TRUE(peer.Connect(port));
+    ASSERT_TRUE(WaitFor([&] { return id != 0; }));
+    EXPECT_TRUE(server.DisconnectAfterSendById(id));
+    EXPECT_LT(ElapsedMs([&] { server.StopServer(); }), 900);
+    EXPECT_EQ(disconnected_cnt, 2);
+}
+
+// Peers disappear, and several threads disconnect them at the same time.
+TEST_F(RegressionTest, DisconnectAfterSendManyClients) {
+    const int port = FreePort();
+    const std::string answer = MakePattern(2, 300000);
+    DisconnectServer test;
+    ASSERT_TRUE(test.server.RunTcpServer(LOCAL_IP, port));
+    const size_t round_cnt = 100;
+    for (size_t i = 0; i < round_cnt; i++) {
+        RawSocket peer;
+        const uint64_t id = test.Connect(peer, port);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; t++) {
+            threads.push_back(std::thread([&, t] {
+                test.server.SendDataById(id, answer.data(), answer.length());
+                if (t == 3 && i % 3 == 0) {
+                    test.server.DisconnectById(id);
+                } else {
+                    test.server.DisconnectAfterSendById(id);
+                }
+            }));
+        }
+        if (i % 2 == 0) {
+            peer.CloseHard();
+        } else {
+            RecvAll(peer, answer.length() * 5);
+            peer.Close();
+        }
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+        EXPECT_TRUE(WaitFor([&] { return test.Count(test.disconnected) == i + 1; }, 3000));
+    }
+    EXPECT_TRUE(test.connected == test.disconnected); // each of them exactly once
+    test.server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// SetRawMode
+////////////////////////////////////////////////////////////////////////////////
+// A protocol without a header : every message ends with a newline. The answer is the message.
+// Every connection has its own state in Context::user_data.
+class RawLineServer : public ASockTcpServer {
+  public:
+    struct State {
+        explicit State(std::atomic<int>* cnt) : alive_cnt(cnt) { (*alive_cnt)++; }
+        ~State() { (*alive_cnt)--; }
+        std::atomic<int>* alive_cnt;
+        size_t line_cnt {0};
+        size_t unused_len {0}; // what was left at the end of the last call
+    };
+    ~RawLineServer() { StopServer(); }
+    std::atomic<int> state_cnt{0};
+    std::atomic<int> framed_cnt{0}; // must not be invoked
+    std::atomic<int> connected_cnt{0};
+    std::atomic<int> disconnected_cnt{0};
+    std::atomic<int> error_cnt{0};
+    std::atomic<size_t> line_cnt_at_end{0};
+
+  private:
+    void OnClientConnected(Context* ctx_ptr) override {
+        if (ctx_ptr->user_data != nullptr) { // left by a former client
+            error_cnt++;
+        }
+        ctx_ptr->user_data = std::make_shared<State>(&state_cnt);
+        connected_cnt++;
+    }
+    void OnClientDisconnected(Context* ctx_ptr) override {
+        line_cnt_at_end = static_cast<State*>(ctx_ptr->user_data.get())->line_cnt;
+        disconnected_cnt++;
+    }
+    bool OnRecvedCompleteData(Context*, const char* const, size_t) override {
+        framed_cnt++;
+        return true;
+    }
+    size_t OnRecvedRawData(Context* ctx_ptr, const char* const data, size_t len) override {
+        State* state = static_cast<State*>(ctx_ptr->user_data.get());
+        if (len == 0 || len <= state->unused_len) { // 0 was returned : there must be more now
+            error_cnt++;
+        }
+        const char* end = static_cast<const char*>(memchr(data, '\n', len));
+        if (end == nullptr) {
+            state->unused_len = len;
+            return 0;
+        }
+        const size_t line_len = end - data + 1;
+        state->unused_len = 0;
+        state->line_cnt++;
+        SendData(ctx_ptr, data, line_len);
+        return line_len;
+    }
+};
+
+TEST_F(RegressionTest, RawModeMessages) {
+    for (const bool is_batching : {false, true}) {
+        for (const size_t buffer_len : {1u, 16u, 100000u}) {
+            const int port = FreePort();
+            RawLineServer server;
+            server.SetRawMode(true);
+            server.SetSendBatching(is_batching);
+            ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, buffer_len));
+            RawSocket peer;
+            ASSERT_TRUE(peer.Connect(port));
+
+            // Byte by byte. The bytes that look like a header have no meaning.
+            const std::string slow("\0\0\0\1abc\n\xFF\xFF\xFF\xFF\n", 13);
+            for (const char ch : slow) {
+                peer.Send(std::string(1, ch));
+                SleepMs(2);
+            }
+            EXPECT_TRUE(RecvAll(peer, slow.length()) == slow);
+
+            // Many messages at once, the last one is not complete.
+            std::string lines;
+            for (size_t i = 0; i < 2000; i++) {
+                lines += MakePattern(i, i % 700) + "\n";
+            }
+            peer.Send(lines + "rest");
+            EXPECT_TRUE(RecvAll(peer, lines.length()) == lines);
+            char ch = 0;
+            EXPECT_LT(peer.Recv(&ch, 1, 50), 0); // nothing more
+            peer.Send(" of it\n");
+            EXPECT_TRUE(RecvAll(peer, 11) == "rest of it\n");
+            peer.Close();
+            EXPECT_TRUE(WaitFor([&] { return server.disconnected_cnt == 1; }));
+            EXPECT_EQ(server.line_cnt_at_end, 2003u);
+            EXPECT_EQ(server.framed_cnt, 0);
+            EXPECT_EQ(server.error_cnt, 0);
+        }
+    }
+}
+
+// The buffer grows for a long message, but not more than SetMaxPacketLen() allows.
+TEST_F(RegressionTest, RawModeMaxPacketLen) {
+    const int port = FreePort();
+    RawLineServer server;
+    server.SetRawMode(true);
+    ASSERT_TRUE(server.SetMaxPacketLen(1000));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, 16));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    const std::string longest = MakePattern(0, 999) + "\n";
+    for (int i = 0; i < 3; i++) {
+        peer.Send(longest);
+        EXPECT_TRUE(RecvAll(peer, longest.length()) == longest);
+    }
+    peer.Send(MakePattern(0, 1000) + "\n");
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+    EXPECT_TRUE(WaitFor([&] { return server.disconnected_cnt == 1; }));
+    EXPECT_TRUE(server.IsServerRunning());
+
+    // The buffer is larger than the limit, the message arrives at once.
+    server.StopServer();
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, 100000));
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(longest);
+    EXPECT_TRUE(RecvAll(peer, longest.length()) == longest);
+    peer.Send(MakePattern(0, 1000));
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+    EXPECT_EQ(server.error_cnt, 0);
+
+    // SendData() has the same limit.
+    ASockTcpClient client;
+    client.SetRawMode(true);
+    ASSERT_TRUE(client.SetMaxPacketLen(10));
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, static_cast<unsigned short>(port)));
+    EXPECT_TRUE(client.SendToServer("0123456789", 10));
+    EXPECT_FALSE(client.SendToServer("0123456789a", 11));
+    client.Disconnect();
+}
+
+TEST_F(RegressionTest, RawModeInvalidResult) {
+    const int port = FreePort();
+    ASockTcpServer server;
+    std::atomic<int> recv_cnt{0};
+    EXPECT_FALSE(server.SetCbOnRecvedRawData(nullptr));
+    server.SetRawMode(true);
+    EXPECT_TRUE(server.SetCbOnRecvedRawData([&](Context*, const char*, size_t len) {
+        recv_cnt++;
+        return len + 1;
+    }));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send("hello");
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+    EXPECT_NE(server.GetLastErrMsg().find("raw mode error"), std::string::npos);
+    EXPECT_EQ(recv_cnt, 1);
+    EXPECT_TRUE(server.IsServerRunning());
+    server.StopServer();
+}
+
+// Much data in both directions, and the callback uses arbitrary parts of it.
+TEST_F(RegressionTest, RawModeLargeStream) {
+    const int port = FreePort();
+    const std::string stream = MakePattern(3, 20 * 1024 * 1024);
+    ASockTcpServer server;
+    server.SetRawMode(true);
+    server.SetMaxPendingSendSize(0);
+    server.SetCbOnRecvedRawData([&](Context* ctx_ptr, const char* data, size_t len) {
+        const size_t used_len = len > 10 ? len / 3 : len;
+        EXPECT_TRUE(server.SendData(ctx_ptr, data, used_len));
+        return used_len;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, 50000));
+
+    std::string received;
+    std::atomic<size_t> received_len{0};
+    ASockTcpClient client;
+    client.SetRawMode(true);
+    client.SetMaxPendingSendSize(0);
+    client.SetCbOnRecvedRawData([&](Context*, const char* data, size_t len) {
+        const size_t used_len = len % 5 == 4 && len < 30000 ? 0 : len; // sometimes wait for more
+        received.append(data, used_len);
+        received_len = received.length() + (len - used_len);
+        return used_len;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, static_cast<unsigned short>(port)));
+    for (size_t sent_len = 0, i = 0; sent_len < stream.length(); i++) {
+        const size_t len = (std::min)(i * 7919 % 100000, stream.length() - sent_len);
+        ASSERT_TRUE(client.SendToServer(stream.data() + sent_len, len)); // also 0 bytes
+        sent_len += len;
+    }
+    EXPECT_TRUE(WaitFor([&] { return received_len == stream.length(); }, 20000));
+    client.Disconnect();
+    server.StopServer();
+    EXPECT_GE(received.length() + 30000, stream.length());
+    EXPECT_TRUE(stream.compare(0, received.length(), received) == 0);
+}
+
+// The client talks to a program that does not use asock.
+TEST_F(RegressionTest, RawModeClient) {
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::mutex lock;
+    std::string received;
+    std::atomic<int> state_cnt{0};
+    ASockTcpClient client;
+    client.SetRawMode(true);
+    client.SetCbOnRecvedRawData([&](Context* ctx_ptr, const char* data, size_t len) -> size_t {
+        if (ctx_ptr->user_data == nullptr) {
+            ctx_ptr->user_data = std::make_shared<RawLineServer::State>(&state_cnt);
+        }
+        if (len < 5) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> guard(lock);
+        received.append(data, 5);
+        return 5;
+    });
+    for (int i = 0; i < 3; i++) { // the same client connects again
+        ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+        EXPECT_EQ(state_cnt, 0);
+        RawSocket peer(listener.Accept());
+        EXPECT_TRUE(client.SendToServer("GET / HTTP/1.1\r\n", 16));
+        EXPECT_TRUE(client.SendToServer("", 0));
+        EXPECT_TRUE(client.SendToServer("\r\n", 2));
+        EXPECT_TRUE(RecvAll(peer, 18) == "GET / HTTP/1.1\r\n\r\n");
+        peer.Send("ab");
+        EXPECT_TRUE(WaitFor([&] { return state_cnt == 1; }));
+        peer.Send("cde12"); // the rest is dropped with the connection
+        EXPECT_TRUE(WaitFor([&] {
+            std::lock_guard<std::mutex> guard(lock);
+            return received == "abcde";
+        }));
+        {//lock scope
+            std::lock_guard<std::mutex> guard(lock);
+            received.clear();
+        }
+        if (i == 1) {
+            peer.Close();
+            EXPECT_TRUE(WaitFor([&] { return !client.IsConnected(); }));
+        }
+        client.Disconnect();
+        EXPECT_EQ(state_cnt, 0);
+    }
+}
+
+// The default does not change : both sides have the header.
+TEST_F(RegressionTest, RawModeIsOptional) {
+    const int port = FreePort();
+    RawLineServer server;
+    server.SetRawMode(true);
+    server.SetRawMode(false);
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send(MakePacket("a\n"));
+    EXPECT_TRUE(WaitFor([&] { return server.framed_cnt == 1; }));
+    peer.Send("GET / HTTP/1.1\r\n\r\n"); // "GET " is a length that is too large
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+    EXPECT_EQ(server.framed_cnt, 1);
+}
+
+TEST_F(RegressionTest, RawModeIpc) {
+    ASockIpcServer server;
+    server.SetRawMode(true);
+    server.SetCbOnRecvedRawData([&](Context* ctx_ptr, const char* data, size_t len) {
+        server.SendData(ctx_ptr, data, len);
+        return len;
+    });
+    ASSERT_TRUE(server.RunIpcServer(ipc_path_.c_str()));
+    std::string received;
+    std::atomic<size_t> received_len{0};
+    ASockIpcClient client;
+    client.SetRawMode(true);
+    client.SetCbOnRecvedRawData([&](Context*, const char* data, size_t len) {
+        received.append(data, len);
+        received_len = received.length();
+        return len;
+    });
+    ASSERT_TRUE(client.InitIpcClient(ipc_path_.c_str()));
+    std::string sent;
+    for (size_t i = 0; i < 500; i++) {
+        const std::string data = MakePattern(i, i * 13 % 3000);
+        ASSERT_TRUE(client.SendToServer(data.data(), data.length()));
+        sent += data;
+    }
+    EXPECT_TRUE(WaitFor([&] { return received_len == sent.length(); }));
+    client.Disconnect();
+    server.StopServer();
+    EXPECT_TRUE(received == sent);
+}
+
+TEST_F(RegressionTest, RawModeRefusesFilesAndUdp) {
+    const int port = FreePort();
+    RawLineServer server;
+    server.SetRawMode(true);
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    ASockTcpClient client;
+    client.SetRawMode(true);
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, static_cast<unsigned short>(port)));
+    EXPECT_FALSE(client.SendFileToServer("any"));
+    EXPECT_NE(client.GetLastErrMsg().find("raw mode"), std::string::npos);
+    EXPECT_FALSE(server.SendFileById(1, "any"));
+    EXPECT_NE(server.GetLastErrMsg().find("raw mode"), std::string::npos);
+    client.Disconnect();
+
+    ASockUdpServer udp_server;
+    udp_server.SetRawMode(true);
+    EXPECT_FALSE(udp_server.RunUdpServer(LOCAL_IP, FreePort(SOCK_DGRAM), 1000));
+    EXPECT_NE(udp_server.GetLastErrMsg().find("raw mode"), std::string::npos);
+    EXPECT_FALSE(udp_server.IsServerRunning());
+    ASockUdpClient udp_client;
+    udp_client.SetRawMode(true);
+    EXPECT_FALSE(udp_client.InitUdpClient(LOCAL_IP, FreePort(SOCK_DGRAM), 1000));
+    EXPECT_NE(udp_client.GetLastErrMsg().find("raw mode"), std::string::npos);
+    EXPECT_FALSE(udp_client.IsConnected());
+}
+
+// The Context of a closed connection is used again : the next client must not find the state
+// or the unused data of the former one.
+TEST_F(RegressionTest, RawModeUserData) {
+    const int port = FreePort();
+    RawLineServer server;
+    server.SetRawMode(true);
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, 1000, 1));
+    for (int i = 0; i < 50; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send("hello\nunused");
+        EXPECT_TRUE(RecvAll(peer, 6) == "hello\n");
+        EXPECT_EQ(server.state_cnt, 1);
+        if (i % 2 == 0) {
+            peer.CloseHard();
+        } else {
+            peer.Close();
+        }
+        EXPECT_TRUE(WaitFor([&] { return server.state_cnt == 0; }));
+        EXPECT_EQ(server.disconnected_cnt, i + 1);
+        EXPECT_EQ(server.line_cnt_at_end, 1u);
+    }
+    EXPECT_EQ(server.error_cnt, 0);
+
+    // Without the disconnected callback.
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    EXPECT_TRUE(WaitFor([&] { return server.state_cnt == 1; }));
+    server.StopServer();
+    EXPECT_EQ(server.state_cnt, 0);
+}
+
+// The messages that arrived together with the last one are not given to the user any more.
+TEST_F(RegressionTest, RawModeDisconnectWithinCallback) {
+    for (const bool is_after_send : {false, true}) {
+        const int port = FreePort();
+        std::atomic<int> recv_cnt{0};
+        std::atomic<int> disconnected_cnt{0};
+        ASockTcpServer server;
+        server.SetRawMode(true);
+        server.SetCbOnRecvedRawData([&](Context* ctx_ptr, const char*, size_t) -> size_t {
+            recv_cnt++;
+            EXPECT_TRUE(server.SendData(ctx_ptr, "bye", 3));
+            EXPECT_TRUE(is_after_send ? server.DisconnectAfterSendById(ctx_ptr->connection_id) :
+                                        server.DisconnectById(ctx_ptr->connection_id));
+            return 1;
+        });
+        server.SetCbOnClientDisconnected([&](Context*) { disconnected_cnt++; });
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send("12345");
+        EXPECT_TRUE(RecvAll(peer, 1000) == "bye");
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }, 1000));
+        EXPECT_EQ(recv_cnt, 1);
+        server.StopServer();
+    }
+
+    // The client disconnects itself.
+    const unsigned short port = FreePort();
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::atomic<int> recv_cnt{0};
+    ASockTcpClient client;
+    client.SetRawMode(true);
+    client.SetCbOnRecvedRawData([&](Context*, const char*, size_t) -> size_t {
+        recv_cnt++;
+        client.Disconnect();
+        return 1;
+    });
+    ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+    RawSocket peer(listener.Accept());
+    peer.Send("12345");
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+    client.Disconnect();
+    EXPECT_EQ(recv_cnt, 1);
+}
+
+// SendData() refuses data if too much is waiting, and OnSendReady() reports that it can go on.
+TEST_F(RegressionTest, RawModePendingSendLimit) {
+    const int port = FreePort();
+    const std::string stream = MakePattern(4, 30 * 1024 * 1024);
+    size_t sent_len = 0; // the callbacks of one connection never run at the same time
+    std::atomic<int> refused_cnt{0};
+    ASockTcpServer server;
+    server.SetRawMode(true);
+    server.SetMaxPendingSendSize(1024 * 1024);
+    const auto send_more = [&](Context* ctx_ptr) {
+        while (sent_len < stream.length()) {
+            const size_t len = std::min<size_t>(100000, stream.length() - sent_len);
+            if (!server.SendData(ctx_ptr, stream.data() + sent_len, len)) {
+                refused_cnt++;
+                return;
+            }
+            sent_len += len;
+        }
+        server.DisconnectAfterSendById(ctx_ptr->connection_id);
+    };
+    server.SetCbOnSendReady(send_more);
+    server.SetCbOnRecvedRawData([&](Context* ctx_ptr, const char*, size_t len) {
+        send_more(ctx_ptr);
+        return len;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send("go");
+    SleepMs(200);
+    EXPECT_TRUE(RecvAll(peer, stream.length() + 1) == stream);
+    EXPECT_GT(refused_cnt, 0);
+    peer.Close();
+    server.StopServer();
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // SetServerThreadCount
 ////////////////////////////////////////////////////////////////////////////////
 TEST_F(RegressionTest, ServerThreadCountIsChecked) {

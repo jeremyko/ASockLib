@@ -259,10 +259,20 @@ typedef struct _Context_ {
     size_t send_ready_size {0};
     // See DisconnectById(). The server thread closes the connection as soon as it can.
     std::atomic<bool> is_disconnect_requested {false};
+    // See DisconnectAfterSendById(). No more data is given to the user or accepted from the user.
+    std::atomic<bool> is_disconnect_after_send {false};
+    bool is_write_closed {false}; // everything was sent, the peer knows it. Needs ctx_lock.
     /// @endcond
     /// Set for each client connection of a TCP, IPC server. It is never used again, not
     /// even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t        connection_id {0};
+    /// For you : anything that belongs to this connection, for example the state of your parser.
+    /// ctx_ptr->user_data = std::make_shared<State>();
+    /// State* state = static_cast<State*>(ctx_ptr->user_data.get());
+    /// Use it only within the callbacks of this connection, then no lock is necessary.
+    /// The server releases it after the disconnected callback, the client in Disconnect() or when
+    /// it connects again. Not for UDP servers : all peers share one Context.
+    std::shared_ptr<void> user_data;
     /// @cond INTERNAL
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
     // Server only : the user does not know this connection until the handshake is completed.
@@ -349,10 +359,20 @@ typedef struct _Context_ {
     size_t send_ready_size {0};
     // See DisconnectById(). The server thread closes the connection as soon as it can.
     std::atomic<bool> is_disconnect_requested {false};
+    // See DisconnectAfterSendById(). No more data is given to the user or accepted from the user.
+    std::atomic<bool> is_disconnect_after_send {false};
+    bool is_write_closed {false}; // everything was sent, the peer knows it. Needs ctx_lock.
     /// @endcond
     /// Set for each client connection of a TCP, IPC server. It is never used again, not
     /// even by another server of this process. 0 : no connection. See SendDataById().
     uint64_t     connection_id {0};
+    /// For you : anything that belongs to this connection, for example the state of your parser.
+    /// ctx_ptr->user_data = std::make_shared<State>();
+    /// State* state = static_cast<State*>(ctx_ptr->user_data.get());
+    /// Use it only within the callbacks of this connection, then no lock is necessary.
+    /// The server releases it after the disconnected callback, the client in Disconnect() or when
+    /// it connects again. Not for UDP servers : all peers share one Context.
+    std::shared_ptr<void> user_data;
     /// @cond INTERNAL
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
     // Server only : the user does not know this connection until the handshake is completed.
@@ -495,6 +515,8 @@ private :
 //-----------------------------------------------------------------------------
 // The clients of a server that did not complete the TLS handshake yet.
 // Without a time limit, clients that connect and do nothing would stay forever.
+// The same applies to clients that do not close the connection after DisconnectAfterSendById() :
+// the server has another table for them.
 class TlsHandshakeTable {
 public :
     // Never call these while holding a ctx_lock (deadlock).

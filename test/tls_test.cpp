@@ -767,6 +767,81 @@ TEST_F(TlsSocketTest, DisconnectById) {
     }
 }
 
+// Everything arrives before the end of the connection.
+TEST_F(TlsSocketTest, DisconnectAfterSend) {
+    EchoServer echo;
+    const std::string answer(5000000, 'a');
+    echo.server.SetCbOnRecvedCompletePacket([&](asock::Context* ctx_ptr, const char*, size_t) {
+        EXPECT_TRUE(echo.server.SendData(ctx_ptr, answer.data(), answer.size()));
+        EXPECT_TRUE(echo.server.SendData(ctx_ptr, "end", 3));
+        EXPECT_TRUE(echo.server.DisconnectAfterSendById(ctx_ptr->connection_id));
+        EXPECT_FALSE(echo.server.SendData(ctx_ptr, "late", 4));
+        return true;
+    });
+    Run(echo);
+    Client peer;
+    for (int i = 1; i <= 5; i++) { // the same client connects again
+        peer.is_disconnected = false;
+        peer.received.clear();
+        ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        ASSERT_TRUE(peer.client.SendToServer("go", 2));
+        EXPECT_TRUE(WaitFor([&] { return peer.is_disconnected && echo.disconnected_cnt == i; }));
+        peer.client.Disconnect();
+        ASSERT_EQ(peer.received.size(), 2u);
+        EXPECT_TRUE(peer.received[0] == answer);
+        EXPECT_EQ(peer.received[1], "end");
+    }
+}
+
+// The library sends and receives exactly the bytes of the user.
+TEST_F(TlsSocketTest, RawMode) {
+    for (const bool is_batching : {false, true}) {
+        EchoServer echo;
+        echo.server.SetRawMode(true);
+        echo.server.SetSendBatching(is_batching);
+        std::atomic<int> state_cnt{0};
+        echo.server.SetCbOnRecvedRawData(
+            [&](asock::Context* ctx_ptr, const char* data, size_t len) -> size_t {
+                if (ctx_ptr->user_data == nullptr) {
+                    state_cnt++;
+                    ctx_ptr->user_data = std::make_shared<int>(0);
+                }
+                // messages of 1000 bytes
+                return len >= 1000 && echo.server.SendData(ctx_ptr, data, 1000) ? 1000 : 0;
+            });
+        Run(echo);
+        std::string received;
+        std::atomic<size_t> received_len{0};
+        asock::ASockTlsClient client;
+        client.SetRawMode(true);
+        client.SetCbOnRecvedRawData([&](asock::Context*, const char* data, size_t len) {
+            received.append(data, len);
+            received_len = received.size();
+            return len;
+        });
+        std::string sent;
+        for (int i = 0; i < 3000000; i++) {
+            sent += static_cast<char>('a' + i / 7 % 26);
+        }
+        for (int i = 1; i <= 2; i++) {
+            received.clear();
+            received_len = 0;
+            ASSERT_TRUE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+            for (size_t pos = 0; pos < sent.size();) {
+                const size_t len = (std::min)(pos % 40000 + 1, sent.size() - pos);
+                ASSERT_TRUE(client.SendToServer(sent.data() + pos, len));
+                pos += len;
+            }
+            EXPECT_TRUE(WaitFor([&] { return received_len == sent.size(); }, 20000));
+            client.Disconnect();
+            EXPECT_TRUE(received == sent);
+            EXPECT_TRUE(WaitFor([&] { return echo.disconnected_cnt == i; }));
+            EXPECT_EQ(state_cnt, i);
+        }
+        EXPECT_EQ(echo.recv_cnt, 0);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 TEST_F(TlsSocketTest, ClientRefusesServer) {
     EchoServer echo;

@@ -30,6 +30,10 @@ public :
     /// @return false if it is already running or can not bind, see GetLastErrMsg()
     bool RunUdpServer(const char* bind_ip, size_t bind_port, size_t max_data_len,
                       size_t max_event=asock::DEFAULT_MAX_EVENT) {
+        if(is_raw_mode_) {
+            err_msg_ = "error [udp does not support the raw mode]";
+            return false;
+        }
         SetUsage();
         server_ip_ = bind_ip;
         server_port_ = (int)bind_port;

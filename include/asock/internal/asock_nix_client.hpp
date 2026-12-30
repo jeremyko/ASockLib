@@ -98,6 +98,10 @@ public :
     /// @param path  the server gets only the name of the file, without folders. Windows : UTF-8
     /// @return false if not connected, or if the file can not be opened
     bool SendFileToServer(const std::string& path) {
+        if (is_raw_mode_) {
+            err_msg_ = "send error [raw mode can not send files]";
+            return false;
+        }
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
             err_msg_ = "send error [udp can not send files]";
             return false;
@@ -202,6 +206,7 @@ private :
         client_ctx_.is_packet_len_calculated = false;
         client_ctx_.complete_packet_len = 0;
         client_ctx_.files.reset();
+        client_ctx_.user_data.reset();
     }
 
     //-------------------------------------------------------------------------

@@ -694,7 +694,7 @@ private :
     }
     static bool IsFileConnectionAlive(const Context* ctx_ptr) {
         return ctx_ptr->is_connected && !ctx_ptr->is_disconnect_requested &&
-               !ctx_ptr->is_tls_handshaking;
+               !ctx_ptr->is_disconnect_after_send && !ctx_ptr->is_tls_handshaking;
     }
 
 protected :

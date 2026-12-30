@@ -108,6 +108,10 @@ public :
     ///                       Windows : UTF-8
     /// @return false if that connection is closed, or if the file can not be opened
     bool SendFileById(uint64_t connection_id, const std::string& path) {
+        if (is_raw_mode_) {
+            err_msg_ = "send error [raw mode can not send files]";
+            return false;
+        }
         const std::shared_ptr<OutgoingFile> file = OpenFileToSend(path);
         if (file == nullptr) {
             return false;
@@ -160,6 +164,39 @@ public :
         // shutdown does not complete the outstanding recv if the peer does nothing.
         // -> TerminateClient is invoked there.
         CancelIoEx((HANDLE)ctx_ptr->socket, NULL);
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    /// Closes the connection of a client after everything was sent that is waiting, for example
+    /// after the last answer of a protocol like HTTP.
+    /// TCP, TLS, IPC only. Can be called by any thread at any time while this object exists.
+    /// Returns without waiting. From now on, SendData() fails and no more data of this client is
+    /// given to you. Files that are not completely sent or received yet are given up.
+    /// If the client closes the connection before it has received everything, the rest is dropped.
+    /// The disconnected callback is invoked when the client has closed the connection too, or if
+    /// it does not do that within 10 seconds after everything was given to the system.
+    /// There is no time limit for a client that receives slowly : call DisconnectById() if it
+    /// takes too long, see GetPendingSendSizeById().
+    /// @param connection_id  Context::connection_id
+    /// @return false if that connection is already closed
+    bool DisconnectAfterSendById(uint64_t connection_id) {
+        Context* ctx_ptr = nullptr;
+        { //lock scope
+            std::unique_lock<std::mutex> ctx_guard;
+            ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+            if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+                err_msg_ = "error [not connected]";
+                return false;
+            }
+            if (ctx_ptr->is_disconnect_requested || ctx_ptr->is_disconnect_after_send) {
+                return true;
+            }
+            FlushSendBatch(ctx_ptr); // the user was already told that these are sent
+            ctx_ptr->is_disconnect_after_send = true;
+            ctx_ptr->recv_ref_cnt++; // released below
+        }
+        CloseIfAllSent(ctx_ptr); // otherwise OnSendCompleted() does it
+        ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
         return true;
     }
     //-------------------------------------------------------------------------
@@ -251,6 +288,7 @@ public :
             bound_ipc_path_.clear();
         }
         tls_handshakes_.Clear();
+        closing_clients_.Clear();
         ClearClientCache();
         ClearPerIoDataCache();
         udp_server_ctx_ptr = nullptr;
@@ -363,6 +401,8 @@ protected :
     ConnectionTable   connections_ ; // for the functions that need a connection_id
     TlsHandshakeTable tls_handshakes_ ; // TLS only : the user does not know these yet
     int               tls_handshake_timeout_secs_ {10}; // see TlsServerOptions
+    TlsHandshakeTable closing_clients_ ; // everything was sent, see DisconnectAfterSendById()
+    int               close_timeout_secs_ {10}; // see DisconnectAfterSendById()
     SendDataChecker   send_data_checker_ ;
     std::atomic<bool> is_stopping_{false}; // StopServer() is running : no disconnected callback
     std::queue<Context*> queue_ctx_cache_; // ready for new clients
@@ -583,6 +623,9 @@ private :
                       ctx_ptr->recv_ref_cnt == 0 && ctx_ptr->send_ref_cnt == 0;
         }
         if (is_last) {
+            if (ctx_ptr->is_write_closed) {
+                closing_clients_.Remove(ctx_ptr);
+            }
             connections_.Remove(ctx_ptr); // no effect on UDP
             PushClientContextToCache(ctx_ptr);
         }
@@ -593,13 +636,19 @@ private :
     // now or later. returns false if the packet is not accepted, err_msg_ is set.
     bool SendDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
         if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected ||
-            ctx_ptr->is_disconnect_requested || ctx_ptr->is_tls_handshaking) {
+            ctx_ptr->is_disconnect_requested || ctx_ptr->is_disconnect_after_send ||
+            ctx_ptr->is_tls_handshaking) {
             DBG_ELOG("diconnected socket, failed.");
             err_msg_ = "send error [not connected]";
             return false;
         }
         if (IsPendingSendFull(ctx_ptr, len)) {
             return false;
+        }
+        const size_t header_len = GetHeaderLen();
+        size_t total_len = len + header_len;
+        if (total_len == 0) {
+            return true; // raw mode : there is nothing to send
         }
         ST_HEADER header;
         BuildHeader(&header, len);
@@ -610,7 +659,6 @@ private :
         if (is_batched) {
             return true;
         }
-        size_t total_len = len + HEADER_SIZE;
         size_t sent_len = 0;
         if (ctx_ptr->tls == nullptr && IsSendNowPossible(ctx_ptr)) {
             sent_len = TrySendNow(ctx_ptr->socket, header, data_ptr, len);
@@ -621,9 +669,9 @@ private :
         // The rest (usually nothing was sent) is sent asynchronously.
         // This also reports the error if the connection is broken.
         char* send_buffer = new char[total_len]; //XXX alloc
-        memcpy(send_buffer,(char*)&header, HEADER_SIZE);
+        memcpy(send_buffer,(char*)&header, header_len);
         if (len > 0) {
-            memcpy(send_buffer+ HEADER_SIZE, data_ptr, len);
+            memcpy(send_buffer+ header_len, data_ptr, len);
         }
         if (ctx_ptr->tls != nullptr) {
             const bool is_ok = EncryptAndSend(ctx_ptr, send_buffer, total_len);
@@ -731,6 +779,24 @@ private :
         return true;
     }
     //-------------------------------------------------------------------------
+    // The caller must hold a reference of ctx_ptr. ctx_lock must not be held.
+    // After DisconnectAfterSendById(), and if nothing is waiting any more : tells the peer that no
+    // more data follows. The connection is closed when the peer closes it, or after some time.
+    void CloseIfAllSent(Context* ctx_ptr) {
+        { //lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            if (!ctx_ptr->is_disconnect_after_send || ctx_ptr->is_write_closed ||
+                ctx_ptr->is_disconnect_requested || ctx_ptr->pending_send_size != 0 ||
+                !ctx_ptr->is_connected || ctx_ptr->socket == INVALID_SOCKET) {
+                return;
+            }
+            ctx_ptr->is_write_closed = true;
+            CloseTls(ctx_ptr);
+            shutdown(ctx_ptr->socket, SD_SEND);
+        }
+        closing_clients_.Add(ctx_ptr, close_timeout_secs_); // removed by ReleaseCtx()
+    }
+    //-------------------------------------------------------------------------
     // Only the first call for a connection has an effect.
     // Closes the connection and invokes the disconnected callback. Several threads may call this
     // at once. ctx_lock must not be held.
@@ -769,6 +835,7 @@ private :
                 } else {
                     OnClientDisconnected(ctx_ptr);
                 }
+                ctx_ptr->user_data.reset();
             }
         }
         CloseCtxSocket(ctx_ptr, is_graceful);
@@ -954,6 +1021,8 @@ private :
         ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
         ctx_ptr->is_connected = false;
         ctx_ptr->is_disconnect_requested = false;
+        ctx_ptr->is_disconnect_after_send = false;
+        ctx_ptr->is_write_closed = false;
         ctx_ptr->tls.reset();
         ctx_ptr->is_tls_handshaking = false;
         ctx_ptr->files.reset();
@@ -1065,10 +1134,12 @@ private :
     void AcceptThreadRoutine() {
         CurrentServer() = this;
         while(is_need_accept_) {
-            tls_handshakes_.DisconnectExpired([this](Context* ctx_ptr) {
+            const auto disconnect = [this](Context* ctx_ptr) {
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
                 RequestTerminate(ctx_ptr);
-            });
+            };
+            tls_handshakes_.DisconnectExpired(disconnect);
+            closing_clients_.DisconnectExpired(disconnect);
             SOCKET_T client_sock = WSAAccept(listen_socket_, NULL, NULL, NULL, 0);
             if (client_sock == INVALID_SOCKET) {
                 int last_err = WSAGetLastError();
@@ -1309,8 +1380,11 @@ private :
             NotifySendReady(ctx_ptr);
         }
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
-            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
-            ResumeFileSender(ctx_ptr);
+            { //lock scope
+                std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+                ResumeFileSender(ctx_ptr);
+            }
+            CloseIfAllSent(ctx_ptr);
         }
     }
 
