@@ -27,6 +27,7 @@ SOFTWARE.
 
 // WebSocket (RFC 6455) on top of the raw mode : the handshake, the frames, and what the public
 // server classes have in common. Extensions (compression) are not supported.
+// For the client classes, see asock_websocket_client.hpp.
 
 #include <algorithm>
 #include <cstdint>
@@ -42,8 +43,9 @@ namespace asock {
 /// @cond INTERNAL
 // The request of a client must not be larger than this. Browsers send cookies with it.
 const size_t MAX_WEBSOCKET_REQUEST_LEN = 16 * 1024;
-// The largest header of a frame that a server sends.
+// The largest header of a frame that a server sends. A client adds the mask.
 const size_t MAX_WEBSOCKET_HEADER_LEN = 10;
+const size_t WEBSOCKET_MASK_LEN = 4;
 // The payload of ping, pong and close.
 const size_t MAX_WEBSOCKET_CONTROL_LEN = 125;
 
@@ -58,6 +60,8 @@ typedef enum _ENUM_WEBSOCKET_OPCODE_ {
 
 // The reasons for closing a connection that are used here, see RFC 6455 7.4.1.
 const int WEBSOCKET_CLOSE_PROTOCOL_ERROR = 1002;
+const int WEBSOCKET_CLOSE_NO_CODE        = 1005; // never sent, only told to the user
+const int WEBSOCKET_CLOSE_ABNORMAL       = 1006; // the same
 const int WEBSOCKET_CLOSE_INVALID_TEXT   = 1007;
 const int WEBSOCKET_CLOSE_TOO_LARGE      = 1009;
 
@@ -229,38 +233,72 @@ inline bool IsValidUtf8(const char* data, size_t len) {
 }
 
 //-----------------------------------------------------------------------------
-// A complete frame of a server. Messages are never sent in several frames.
-inline std::string BuildWebSocketFrame(ENUM_WEBSOCKET_OPCODE opcode, const char* data, size_t len) {
+// Applies the mask of a client, or removes it. It is repeated every 4 bytes.
+// mask_pos : where the former piece of the same frame has ended, 0 ~ 3
+inline void ApplyWebSocketMask(const unsigned char* mask, size_t mask_pos, char* data, size_t len) {
+    unsigned char mask_bytes[8];
+    for (size_t i = 0; i < sizeof(mask_bytes); i++) {
+        mask_bytes[i] = mask[(mask_pos + i) % WEBSOCKET_MASK_LEN];
+    }
+    uint64_t mask_word = 0;
+    memcpy(&mask_word, mask_bytes, sizeof(mask_word));
+    size_t pos = 0;
+    for (; len - pos >= sizeof(mask_word); pos += sizeof(mask_word)) {
+        uint64_t word = 0;
+        memcpy(&word, data + pos, sizeof(word));
+        word ^= mask_word;
+        memcpy(data + pos, &word, sizeof(word));
+    }
+    for (; pos < len; pos++) {
+        data[pos] = static_cast<char>(static_cast<unsigned char>(data[pos]) ^
+                                      mask_bytes[pos % sizeof(mask_bytes)]);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// A complete frame. Messages are never sent in several frames.
+// mask : WEBSOCKET_MASK_LEN bytes, only for the frames of a client. nullptr : a server
+inline std::string BuildWebSocketFrame(ENUM_WEBSOCKET_OPCODE opcode, const char* data, size_t len,
+                                       const unsigned char* mask = nullptr) {
+    const int mask_bit = mask != nullptr ? 0x80 : 0;
     std::string frame;
-    frame.reserve(MAX_WEBSOCKET_HEADER_LEN + len);
+    frame.reserve(MAX_WEBSOCKET_HEADER_LEN + WEBSOCKET_MASK_LEN + len);
     frame += static_cast<char>(0x80 | opcode); // 0x80 : the last frame of the message
     size_t len_field_size = 0;
     if (len < 126) {
-        frame += static_cast<char>(len);
+        frame += static_cast<char>(mask_bit | static_cast<int>(len));
     } else if (len <= 0xFFFF) {
-        frame += static_cast<char>(126);
+        frame += static_cast<char>(mask_bit | 126);
         len_field_size = 2;
     } else {
-        frame += static_cast<char>(127);
+        frame += static_cast<char>(mask_bit | 127);
         len_field_size = 8;
     }
     for (size_t i = len_field_size; i > 0; i--) {
         frame += static_cast<char>((static_cast<uint64_t>(len) >> ((i - 1) * 8)) & 0xFF);
     }
+    if (mask != nullptr) {
+        frame.append(reinterpret_cast<const char*>(mask), WEBSOCKET_MASK_LEN);
+    }
     if (len > 0) {
+        const size_t header_len = frame.length();
         frame.append(data, len);
+        if (mask != nullptr) {
+            ApplyWebSocketMask(mask, 0, &frame[header_len], len);
+        }
     }
     return frame;
 }
 // code 0 : without a code and a reason
-inline std::string BuildWebSocketCloseFrame(int code, const std::string& reason) {
+inline std::string BuildWebSocketCloseFrame(int code, const std::string& reason,
+                                            const unsigned char* mask = nullptr) {
     std::string payload;
     if (code != 0) {
         payload += static_cast<char>((code >> 8) & 0xFF);
         payload += static_cast<char>(code & 0xFF);
         payload += reason;
     }
-    return BuildWebSocketFrame(WEBSOCKET_CLOSE, payload.data(), payload.length());
+    return BuildWebSocketFrame(WEBSOCKET_CLOSE, payload.data(), payload.length(), mask);
 }
 
 //-----------------------------------------------------------------------------
@@ -273,10 +311,13 @@ typedef enum _ENUM_WEBSOCKET_EVENT_ {
     WEBSOCKET_EVENT_FAILED          // see GetCloseCode() : the connection must be closed
 } ENUM_WEBSOCKET_EVENT ;
 
-// Reads the frames of a client.
+// Reads the frames of the peer.
 // Everything comes from the network, never trust it.
 class WebSocketReader {
 public :
+    // is_masked : true for the frames of a client, false for the ones of a server
+    explicit WebSocketReader(bool is_masked = true) : is_masked_(is_masked) {}
+
     // Reads until something is complete. used_len : so much of data was used, at least 1 byte.
     // Afterwards, call this again with the rest. What was complete is valid until then.
     ENUM_WEBSOCKET_EVENT Read(const char* data, size_t len, size_t max_message_len,
@@ -296,8 +337,10 @@ public :
                     if (!CheckFirstBytes()) {
                         return Fail(WEBSOCKET_CLOSE_PROTOCOL_ERROR);
                     }
-                    needed_header_len_ += GetLenFieldSize() + MASK_LEN;
-                    continue;
+                    needed_header_len_ += GetLenFieldSize() + (is_masked_ ? WEBSOCKET_MASK_LEN : 0);
+                    if (header_len_ < needed_header_len_) {
+                        continue;
+                    }
                 }
                 const int close_code = BeginPayload(max_message_len);
                 if (close_code != 0) {
@@ -310,7 +353,9 @@ public :
                 std::string& payload = IsControlFrame() ? control_ : message_;
                 const size_t former_len = payload.length();
                 payload.append(data + pos, payload_len);
-                Unmask(&payload[former_len], payload_len);
+                if (is_masked_) {
+                    Unmask(&payload[former_len], payload_len);
+                }
                 rest_payload_len_ -= payload_len;
                 pos += payload_len;
                 *used_len = pos;
@@ -340,8 +385,10 @@ public :
     const std::string& GetMessageData() const { return message_; }
     const std::string& GetControlData() const { return control_; }
     bool IsText() const { return is_text_; }
-    // 0 : the client gave none
+    // 0 : the peer gave none
     int GetCloseCode() const { return close_code_; }
+    // Only for WEBSOCKET_EVENT_CLOSE. Valid UTF-8
+    std::string GetCloseReason() const { return control_.length() > 2 ? control_.substr(2) : ""; }
 
     // The message is not used any more. Keeps not more than max_kept_len bytes of memory.
     void ReleaseMessage(size_t max_kept_len) {
@@ -353,7 +400,6 @@ public :
 
 private :
     static const size_t MIN_HEADER_LEN = 2;
-    static const size_t MASK_LEN = 4;
 
     bool IsLastFrame() const { return (header_[0] & 0x80) != 0; }
     int  GetOpcode() const { return header_[0] & 0x0F; }
@@ -371,7 +417,7 @@ private :
     // Is this frame allowed now? The length is not known yet.
     bool CheckFirstBytes() const {
         if ((header_[0] & 0x70) != 0 || // needs an extension
-            (header_[1] & 0x80) == 0) { // clients must use a mask
+            ((header_[1] & 0x80) != 0) != is_masked_) { // clients must use a mask, servers must not
             return false;
         }
         switch (GetOpcode()) {
@@ -450,29 +496,13 @@ private :
         return WEBSOCKET_EVENT_CLOSE;
     }
 
-    // The mask is repeated every 4 bytes. It goes on where the former piece has ended.
+    // The mask goes on where the former piece has ended.
     void Unmask(char* data, size_t len) {
-        const unsigned char* mask = header_ + needed_header_len_ - MASK_LEN;
-        unsigned char mask_bytes[8];
-        for (size_t i = 0; i < sizeof(mask_bytes); i++) {
-            mask_bytes[i] = mask[(mask_pos_ + i) % MASK_LEN];
-        }
-        uint64_t mask_word = 0;
-        memcpy(&mask_word, mask_bytes, sizeof(mask_word));
-        size_t pos = 0;
-        for (; len - pos >= sizeof(mask_word); pos += sizeof(mask_word)) {
-            uint64_t word = 0;
-            memcpy(&word, data + pos, sizeof(word));
-            word ^= mask_word;
-            memcpy(data + pos, &word, sizeof(word));
-        }
-        for (; pos < len; pos++) {
-            data[pos] = static_cast<char>(static_cast<unsigned char>(data[pos]) ^
-                                          mask_bytes[pos % sizeof(mask_bytes)]);
-        }
-        mask_pos_ = (mask_pos_ + len) % MASK_LEN;
+        ApplyWebSocketMask(header_ + needed_header_len_ - WEBSOCKET_MASK_LEN, mask_pos_, data, len);
+        mask_pos_ = (mask_pos_ + len) % WEBSOCKET_MASK_LEN;
     }
 
+    bool          is_masked_;
     unsigned char header_[14]; // 2 bytes, 0, 2 or 8 bytes for the length, 4 bytes for the mask
     size_t        header_len_ {0}; // received
     size_t        needed_header_len_ {MIN_HEADER_LEN};
@@ -518,6 +548,59 @@ inline bool IsHttpToken(const std::string& text) {
     return !text.empty() && text.find_first_not_of("!#$%&'*+-.^_`|~0123456789"
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == std::string::npos;
 }
+
+//-----------------------------------------------------------------------------
+// The headers of a request or a response, the names in lower case.
+typedef std::vector<std::pair<std::string, std::string>> HttpHeaders;
+
+// If there are several ones with this name, the values are separated by ", ".
+inline std::string GetHttpHeader(const HttpHeaders& headers, const std::string& name) {
+    std::string value;
+    const std::string lower_name = ToLowerAscii(name);
+    for (const std::pair<std::string, std::string>& header : headers) {
+        if (header.first == lower_name) {
+            value += (value.empty() ? "" : ", ") + header.second;
+        }
+    }
+    return value;
+}
+inline bool HasHttpHeaderItem(const HttpHeaders& headers, const std::string& name,
+                              const std::string& lower_item) {
+    for (const std::string& item : SplitHeaderValue(GetHttpHeader(headers, name))) {
+        if (ToLowerAscii(item) == lower_item) {
+            return true;
+        }
+    }
+    return false;
+}
+// \r and \n are allowed only together, at the end of a line.
+inline bool HasInvalidHttpCharacter(const std::string& head) {
+    for (size_t pos = 0; pos < head.length(); pos++) {
+        const unsigned char ch = static_cast<unsigned char>(head[pos]);
+        if (ch == '\r' && head.compare(pos, 2, "\r\n") == 0) {
+            pos++;
+        } else if ((ch < 0x20 && ch != '\t') || ch == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+// head : every line ends with \r\n. pos : the begin of the first header
+// returns false if they are invalid
+inline bool ParseHttpHeaders(const std::string& head, size_t pos, HttpHeaders* headers) {
+    while (pos < head.length()) {
+        const size_t end = head.find("\r\n", pos);
+        const size_t colon = head.find(':', pos);
+        if (colon == std::string::npos || colon > end ||
+            !IsHttpToken(head.substr(pos, colon - pos))) {
+            return false;
+        }
+        headers->push_back(std::make_pair(ToLowerAscii(head.substr(pos, colon - pos)),
+                                          TrimBlanks(head.substr(colon + 1, end - colon - 1))));
+        pos = end + 2;
+    }
+    return true;
+}
 /// @endcond
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -536,17 +619,10 @@ struct WebSocketRequest {
     /// @param name  upper and lower case are the same
     /// @return empty if there is no such header
     std::string GetHeader(const std::string& name) const {
-        std::string value;
-        const std::string lower_name = ToLowerAscii(name);
-        for (const std::pair<std::string, std::string>& header : headers) {
-            if (header.first == lower_name) {
-                value += (value.empty() ? "" : ", ") + header.second;
-            }
-        }
-        return value;
+        return GetHttpHeader(headers, name);
     }
     /// @cond INTERNAL
-    std::vector<std::pair<std::string, std::string>> headers; // the names in lower case
+    HttpHeaders headers;
 
     // head : the request line and the headers, every line ends with \r\n
     // returns the status for refusing it, empty if it is valid
@@ -566,46 +642,17 @@ struct WebSocketRequest {
             return "505 HTTP Version Not Supported";
         }
         path = line.substr(path_begin, path_end - path_begin);
-        if (path.find(' ') != std::string::npos || HasInvalidCharacter(head)) {
+        if (path.find(' ') != std::string::npos || HasInvalidHttpCharacter(head) ||
+            !ParseHttpHeaders(head, line_end + 2, &headers)) {
             return "400 Bad Request";
-        }
-        for (size_t pos = line_end + 2; pos < head.length(); ) {
-            const size_t end = head.find("\r\n", pos);
-            const size_t colon = head.find(':', pos);
-            if (colon == std::string::npos || colon > end ||
-                !IsHttpToken(head.substr(pos, colon - pos))) {
-                return "400 Bad Request";
-            }
-            headers.push_back(std::make_pair(ToLowerAscii(head.substr(pos, colon - pos)),
-                                             TrimBlanks(head.substr(colon + 1, end - colon - 1))));
-            pos = end + 2;
         }
         return CheckHeaders();
     }
 
 private :
-    // \r and \n are allowed only together, at the end of a line.
-    static bool HasInvalidCharacter(const std::string& head) {
-        for (size_t pos = 0; pos < head.length(); pos++) {
-            const unsigned char ch = static_cast<unsigned char>(head[pos]);
-            if (ch == '\r' && head.compare(pos, 2, "\r\n") == 0) {
-                pos++;
-            } else if ((ch < 0x20 && ch != '\t') || ch == 0x7F) {
-                return true;
-            }
-        }
-        return false;
-    }
-    bool HasItem(const std::string& name, const std::string& lower_item) const {
-        for (const std::string& item : SplitHeaderValue(GetHeader(name))) {
-            if (ToLowerAscii(item) == lower_item) {
-                return true;
-            }
-        }
-        return false;
-    }
     std::string CheckHeaders() const {
-        if (!HasItem("Upgrade", "websocket") || !HasItem("Connection", "upgrade") ||
+        if (!HasHttpHeaderItem(headers, "Upgrade", "websocket") ||
+            !HasHttpHeaderItem(headers, "Connection", "upgrade") ||
             GetHeader("Sec-WebSocket-Version") != "13") {
             return "426 Upgrade Required";
         }
@@ -623,7 +670,10 @@ private :
 // One for each connection, see Context::websocket. Only the thread that handles the received data
 // uses it.
 struct WebSocketSession {
-    std::string     request; // what has arrived of it
+    // is_server : false for the connection of a client
+    explicit WebSocketSession(bool is_server = true) : reader(is_server) {}
+
+    std::string     handshake; // what has arrived of the request, client : of the response
     WebSocketReader reader;
 };
 /// @endcond
@@ -956,7 +1006,7 @@ private :
     //-------------------------------------------------------------------------
     // The handshake. returns how much was used : frames may follow the request.
     size_t HandleRequest(Context* ctx_ptr, const char* data_ptr, size_t len) {
-        std::string& received = ctx_ptr->websocket->request;
+        std::string& received = ctx_ptr->websocket->handshake;
         const size_t former_len = received.length();
         received.append(data_ptr, (std::min)(len, MAX_WEBSOCKET_REQUEST_LEN - former_len));
         const size_t head_end = received.find("\r\n\r\n", former_len < 3 ? 0 : former_len - 3);

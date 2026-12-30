@@ -24,6 +24,7 @@ set(SAMPLE_FILES
   client_tcp_stream.cpp
   client_udp_comp.cpp
   client_udp_inh.cpp
+  client_websocket_inh.cpp
   server_tcp_comp.cpp
   server_tcp_eo.cpp
   server_tcp_file.cpp

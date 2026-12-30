@@ -317,7 +317,7 @@ typedef struct _Context_ {
     bool IsHandshaking() const {
         return is_tls_handshaking || is_ws_handshaking;
     }
-    // WebSocket server only. nullptr : nothing was received yet
+    // WebSocket only. nullptr : nothing was received yet
     std::shared_ptr<WebSocketSession> websocket;
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     // nullptr : no file was sent or received yet. Needs ctx_lock.
@@ -435,7 +435,7 @@ typedef struct _Context_ {
     bool IsHandshaking() const {
         return is_tls_handshaking || is_ws_handshaking;
     }
-    // WebSocket server only. nullptr : nothing was received yet
+    // WebSocket only. nullptr : nothing was received yet
     std::shared_ptr<WebSocketSession> websocket;
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     // nullptr : no file was sent or received yet. Needs ctx_lock.

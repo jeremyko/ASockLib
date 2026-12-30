@@ -39,6 +39,9 @@ target_link_libraries(regressiontest PRIVATE GTest::gtest GTest::gtest_main asoc
 add_executable(websockettest websocket_test.cpp)
 target_link_libraries(websockettest PRIVATE GTest::gtest GTest::gtest_main asock)
 
+add_executable(websocketclienttest websocket_client_test.cpp)
+target_link_libraries(websocketclienttest PRIVATE GTest::gtest GTest::gtest_main asock)
+
 add_executable(addresstest address_test.cpp)
 target_link_libraries(addresstest PRIVATE GTest::gtest GTest::gtest_main asock)
 

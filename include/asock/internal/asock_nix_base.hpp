@@ -676,7 +676,7 @@ protected :
     bool    is_raw_mode_ {false}; // see SetRawMode()
     // raw mode only : see SetPacketDelimiter(), SetPacketLengthField()
     PacketFormat packet_format_;
-    bool    is_websocket_ {false}; // server only : see ASockWebSocketServer
+    bool    is_websocket_ {false}; // see ASockWebSocketServer, ASockWebSocketClient
     size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
     bool    is_send_batching_ {false}; // see SetSendBatching()
     // client only : for connecting, and the handshake of TLS

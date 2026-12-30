@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include "asock/asock_tls_client.hpp"
 #include "asock/asock_tls_server.hpp"
+#include "asock/asock_tls_websocket_client.hpp"
 #include "asock/asock_tls_websocket_server.hpp"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -985,6 +986,120 @@ TEST_F(TlsSocketTest, WebSocket) {
     EXPECT_EQ(connected_cnt, 1);
     EXPECT_EQ(disconnected_cnt, 1);
     server.StopServer();
+}
+
+// The protocol itself is tested in websocket_client_test.cpp
+TEST_F(TlsSocketTest, WebSocketClient) {
+    asock::ASockTlsWebSocketServer server;
+    std::atomic<int> connected_cnt{0};
+    std::atomic<uint64_t> last_id{0};
+    server.SetCbOnClientConnected([&](asock::Context* ctx_ptr) {
+        last_id = ctx_ptr->connection_id;
+        connected_cnt++;
+    });
+    server.SetCbOnRecvedCompletePacket([&](asock::Context* ctx_ptr, const char* data, size_t len) {
+        return server.SendBinary(ctx_ptr, data, len);
+    });
+    port_ = FreePort();
+    ASSERT_TRUE(server.RunTlsWebSocketServer(LOCAL_IP, port_, ServerOptions()))
+        << server.GetLastErrMsg();
+    const std::string port = std::to_string(port_);
+
+    std::mutex lock;
+    std::vector<std::string> received;
+    std::atomic<size_t> recv_cnt{0};
+    std::atomic<int> disconnected_cnt{0};
+    asock::ASockTlsWebSocketClient client;
+    client.SetCbOnRecvedCompletePacket([&](asock::Context*, const char* data, size_t len) {
+        std::lock_guard<std::mutex> guard(lock);
+        received.emplace_back(data, len);
+        recv_cnt++;
+        return true;
+    });
+    client.SetCbOnConnectedToServer([&] { EXPECT_TRUE(client.SendTextToServer("login", 5)); });
+    client.SetCbOnDisconnectedFromServer([&] { disconnected_cnt++; });
+    ASSERT_TRUE(client.SetAutoReconnect(10, 50));
+
+    // never without encryption
+    EXPECT_FALSE(client.InitTlsWebSocketClient("ws://127.0.0.1:" + port, ClientOptions("")));
+    EXPECT_NE(client.GetLastErrMsg().find("begins with wss://"), std::string::npos);
+    // The certificate contains 127.0.0.1, but not localhost.
+    EXPECT_FALSE(client.InitTlsWebSocketClient("wss://localhost:" + port, ClientOptions("")));
+    EXPECT_NE(client.GetLastErrMsg().find("certificate"), std::string::npos)
+        << client.GetLastErrMsg();
+    EXPECT_FALSE(client.InitTlsWebSocketClient("wss://127.0.0.1:" + port)); // unknown CA
+    EXPECT_EQ(connected_cnt, 0);
+    ASSERT_TRUE(client.InitTlsWebSocketClient("wss://127.0.0.1:" + port, ClientOptions("")))
+        << client.GetLastErrMsg();
+
+    std::vector<std::string> expected = {"login"};
+    for (const size_t len : {0u, 125u, 126u, 65536u, 3000000u}) {
+        expected.emplace_back(len, 'x');
+        ASSERT_TRUE(client.SendBinaryToServer(expected.back().data(), len));
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == expected.size(); }));
+    EXPECT_TRUE(server.CloseWebSocketById(last_id, 1001, "restart"));
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == expected.size() + 1; })); // connected again
+    expected.push_back("login");
+    EXPECT_EQ(disconnected_cnt, 1);
+    EXPECT_TRUE(WaitFor([&] { return client.IsConnected(); }));
+
+    EXPECT_TRUE(client.CloseWebSocket());
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 2; }));
+    EXPECT_EQ(client.GetWebSocketCloseCode(), 1000);
+    client.Disconnect();
+    EXPECT_EQ(connected_cnt, 2);
+    EXPECT_TRUE(received == expected);
+    server.StopServer();
+}
+
+// The server speaks TLS, but it is a scripted one.
+TEST_F(TlsSocketTest, WebSocketClientHandshakeAndDisconnect) {
+    asock::ASockTlsServer server;
+    std::mutex lock;
+    std::string request;
+    std::string frames;
+    std::atomic<bool> is_answering{false};
+    std::atomic<int> disconnected_cnt{0};
+    server.SetRawMode(true);
+    server.SetCbOnClientDisconnected([&](asock::Context*) { disconnected_cnt++; });
+    server.SetCbOnRecvedRawData([&](asock::Context* ctx_ptr, const char* data, size_t len) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (!request.empty()) {
+            frames.append(data, len);
+            return len;
+        }
+        if (is_answering) {
+            request.assign(data, len);
+            const std::string name = "Sec-WebSocket-Key: ";
+            const std::string key = request.substr(request.find(name) + name.length(), 24);
+            const std::string response = "HTTP/1.1 101 x\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+                asock::GetWebSocketAcceptKey(key) + "\r\n\r\n";
+            EXPECT_TRUE(server.SendData(ctx_ptr, response.data(), response.size()));
+        }
+        return len;
+    });
+    port_ = FreePort();
+    ASSERT_TRUE(server.RunTlsServer(LOCAL_IP, port_, ServerOptions())) << server.GetLastErrMsg();
+    const std::string url = "wss://127.0.0.1:" + std::to_string(port_) + "/a?b=c";
+
+    asock::ASockTlsWebSocketClient client;
+    EXPECT_FALSE(client.InitTlsWebSocketClient(url, ClientOptions(), 1));
+    EXPECT_EQ(client.GetLastErrMsg(), "websocket handshake timeout");
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
+
+    is_answering = true;
+    ASSERT_TRUE(client.InitTlsWebSocketClient(url, ClientOptions())) << client.GetLastErrMsg();
+    client.Disconnect();
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 2; }));
+    std::lock_guard<std::mutex> guard(lock);
+    EXPECT_EQ(request.compare(0, 18, "GET /a?b=c HTTP/1."), 0) << request;
+    // Disconnect() has told the server that this is the normal end.
+    ASSERT_EQ(frames.length(), 8u);
+    EXPECT_EQ(frames.substr(0, 2), "\x88\x82");
+    EXPECT_EQ(frames[6] ^ frames[2], 0x03);
+    EXPECT_EQ(static_cast<unsigned char>(frames[7] ^ frames[3]), 0xE8);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

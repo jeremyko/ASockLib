@@ -299,6 +299,7 @@ private :
         client_ctx_.complete_packet_len = 0;
         client_ctx_.searched_len = 0;
         client_ctx_.files.reset();
+        client_ctx_.websocket.reset();
         client_ctx_.user_data.reset();
         TakeCloseReason(&client_ctx_);
     }
@@ -336,6 +337,8 @@ private :
                 return false;
             }
             is_connected_callback_running_ = sock_usage_ != SOCK_USAGE_UDP_CLIENT;
+            client_ctx_.is_disconnect_requested = false;
+            client_ctx_.is_ws_handshaking = is_websocket_;
             client_ctx_.is_connected = true;
             is_connected_ = true;
         }
@@ -364,16 +367,64 @@ private :
     // is_usable : gets the result of the first connection, see RunClientThread()
     void ClientThreadRoutine(const std::shared_ptr<std::promise<bool>>& is_usable) {
         client_thread_id_ = std::this_thread::get_id();
-        InvokeServerConnectedHandler();
-        is_usable->set_value(is_connected_);
-        HandleConnection();
-        while (Reconnect()) {
-            InvokeServerConnectedHandler();
+        first_result_ = is_usable;
+        const bool is_ok = StartUse();
+        ReportFirstResult();
+        if (is_ok) {
             HandleConnection();
+            while (Reconnect()) {
+                HandleConnection();
+            }
         }
         is_client_thread_running_ = false;
         client_thread_id_ = std::thread::id();
         ASOCK_DBG_LOG("client thread exited");
+    }
+
+    //-------------------------------------------------------------------------
+    // The last step of connecting : the user is notified, for WebSocket after its handshake.
+    // returns false if the handshake failed, err_msg_ is set
+    bool StartUse() {
+        if (is_websocket_) {
+            return PerformWebSocketHandshake();
+        }
+        InvokeServerConnectedHandler();
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // Lets RunClientThread() return. Has no effect if it has returned already.
+    void ReportFirstResult() {
+        if (first_result_ != nullptr) {
+            first_result_->set_value(is_connected_);
+            first_result_.reset();
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // WebSocket only. Sends the request, and handles events until the response is complete, see
+    // CompleteWebSocketHandshake(). If the connection is lost after that, HandleConnection()
+    // finds it out again.
+    // returns false if it failed, err_msg_ is set. true, too, if the user called Disconnect() in
+    // OnConnectedToServer()
+    bool PerformWebSocketHandshake() {
+        bool is_ok = SendWebSocketRequest();
+        while (is_ok && is_connected_ && client_ctx_.is_ws_handshaking) {
+            if (std::chrono::steady_clock::now() >= connect_deadline_) {
+                SetCloseReason(&client_ctx_, ASOCK_WHERE, "websocket handshake timeout");
+                break;
+            }
+            is_ok = ProcessEvent();
+        }
+        if (!client_ctx_.is_ws_handshaking) {
+            return true;
+        }
+        is_connected_ = false;
+        client_ctx_.is_connected = false;
+        const std::shared_ptr<ErrorInfo> reason = TakeCloseReason(&client_ctx_);
+        err_msg_ = reason != nullptr ? reason->msg :
+                                       "websocket handshake error [disconnected by the server]";
+        return false;
     }
 
     //-------------------------------------------------------------------------
@@ -383,10 +434,13 @@ private :
         // Data that arrived together with the end of the handshake : no event reports it.
         bool is_ok = client_ctx_.tls == nullptr || HandleDecryptedData(&client_ctx_);
         while(is_connected_ && is_ok) {
-            is_ok = ProcessEvent();
+            is_ok = ProcessEvent() && (!is_websocket_ || CheckWebSocketTime());
         } //while
         // is_connected_ is false here if Disconnect() was called by the user.
         bool is_closed_by_user = !is_connected_.exchange(false);
+        if(is_closed_by_user && is_websocket_) {
+            EndWebSocket();
+        }
         CloseSocket();
         reconnect_wait_.OnConnectionLost(std::chrono::steady_clock::now() - start);
         if(!is_closed_by_user) {
@@ -406,7 +460,7 @@ private :
         CloseClient();
         while (reconnect_wait_.Wait(is_stop_requested_)) {
             ErrMsgRecorder recorder;
-            if (TryConnect()) {
+            if (TryConnect() && StartUse()) {
                 return true;
             }
             CloseClient();
@@ -525,6 +579,42 @@ protected :
     ReconnectWait reconnect_wait_; // see SetAutoReconnect()
 
     //-------------------------------------------------------------------------
+    // WebSocket only, see ASockWebSocketClientBase. The client thread calls these.
+    // A new connection begins. returns false if it failed
+    virtual bool SendWebSocketRequest() {
+        return true;
+    }
+    // After every event, and at least every 10 ms. returns false if the connection must be closed
+    virtual bool CheckWebSocketTime() {
+        return true;
+    }
+    // The user has called Disconnect(), the socket is still open.
+    virtual void EndWebSocket() {}
+
+    // The response of the server is valid : from now on, the user knows the connection.
+    void CompleteWebSocketHandshake() {
+        client_ctx_.is_ws_handshaking = false;
+        InvokeServerConnectedHandler();
+        ReportFirstResult(); // messages may follow at once, their callbacks need not wait
+    }
+
+    //-------------------------------------------------------------------------
+    // WebSocket only. Disconnect() was called : sends this before the socket is closed, if that is
+    // possible without waiting.
+    void SendBeforeClosing(const std::string& data) {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if (client_ctx_.socket == NO_SOCKET || client_ctx_.pending_send_size != 0) {
+            return; // the server would get it in the middle of something else
+        }
+        if (client_ctx_.tls != nullptr) {
+            client_ctx_.tls->Encrypt(data.data(), data.length()); // CloseTls() sends it, too
+        } else if (send(client_ctx_.socket, data.data(), data.length(), SEND_FLAGS) < 0) {
+            // The connection may be broken already : ignore errors.
+            ASOCK_DBG_LOG("the close frame was not sent");
+        }
+    }
+
+    //-------------------------------------------------------------------------
     // See ASockOptionBase.
     bool ChangeSocketOptions(const std::vector<SocketOption>& options) override {
         std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
@@ -572,6 +662,11 @@ protected :
     }
 
 private :
+    // The client thread only. nullptr : the result was given already, see RunClientThread()
+    std::shared_ptr<std::promise<bool>> first_result_;
+    // connect_timeout_secs_ is over, for the handshake of WebSocket
+    std::chrono::steady_clock::time_point connect_deadline_;
+
     //-------------------------------------------------------------------------
     // May this thread use the connection? While OnConnectedToServer() is running, only that
     // callback may : what it sends must be the first.
@@ -660,6 +755,7 @@ private :
     bool TryConnect() {
         const std::chrono::steady_clock::time_point deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
+        connect_deadline_ = deadline;
         const std::vector<SocketOption> options = TakeSocketOptions();
         if( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
             KeepSocket(socket(AF_UNIX,SOCK_STREAM,0));

@@ -52,6 +52,7 @@ jobs:
           ./out/test/filetest 2>&1 | tee -a test.log
           ./out/test/tlstest 2>&1 | tee -a test.log
           ./out/test/websockettest 2>&1 | tee -a test.log
+          ./out/test/websocketclienttest 2>&1 | tee -a test.log
           ./out/test/addresstest 2>&1 | tee -a test.log
           ./out/test/socketoptiontest 2>&1 | tee -a test.log
           ./out/test/reconnecttest 2>&1 | tee -a test.log
