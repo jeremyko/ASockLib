@@ -2319,6 +2319,435 @@ TEST_F(RegressionTest, RawModePendingSendLimit) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// SetPacketDelimiter, SetPacketLengthField
+////////////////////////////////////////////////////////////////////////////////
+// Keeps every packet, and sends it back. The delimiter was removed, so it is added again.
+class PacketServer : public ASockTcpServer {
+  public:
+    ~PacketServer() { StopServer(); }
+    std::string delimiter;
+    std::atomic<int> raw_cnt{0}; // must not be invoked
+    std::atomic<int> disconnected_cnt{0};
+
+    std::vector<std::string> TakePackets() {
+        std::lock_guard<std::mutex> guard(lock_);
+        std::vector<std::string> packets;
+        packets.swap(packets_);
+        return packets;
+    }
+
+  private:
+    std::mutex lock_;
+    std::vector<std::string> packets_;
+
+    void OnClientDisconnected(Context*) override { disconnected_cnt++; }
+    bool OnRecvedCompleteData(Context* ctx_ptr, const char* const data, size_t len) override {
+        const std::string packet(data, len);
+        {//lock scope
+            std::lock_guard<std::mutex> guard(lock_);
+            packets_.push_back(packet);
+        }
+        const std::string answer = packet + delimiter;
+        return SendData(ctx_ptr, answer.data(), answer.length());
+    }
+    size_t OnRecvedRawData(Context*, const char* const, size_t len) override {
+        raw_cnt++;
+        return len;
+    }
+};
+
+asock::PacketLengthField MakeLengthField(size_t offset, size_t size,
+                                         size_t uncounted_len = asock::ALL_UP_TO_LENGTH_FIELD,
+                                         bool is_little_endian = false) {
+    asock::PacketLengthField field;
+    field.offset = offset;
+    field.size = size;
+    field.uncounted_len = uncounted_len;
+    field.is_little_endian = is_little_endian;
+    return field;
+}
+
+// The search goes on where it has stopped. Compare it with a simple search. There are only two
+// different characters, so parts of the delimiter are everywhere.
+TEST_F(RegressionTest, PacketDelimiterSearch) {
+    uint32_t seed = 1;
+    const auto random = [&](size_t cnt) {
+        seed = seed * 1103515245u + 12345u;
+        return static_cast<size_t>(seed >> 16) % cnt;
+    };
+    for (int i = 0; i < 20000; i++) {
+        asock::PacketFormat format;
+        for (size_t len = 1 + random(4); len > 0; len--) {
+            format.delimiter += random(2) == 0 ? 'a' : 'b';
+        }
+        std::string stream;
+        for (size_t len = random(40); len > 0; len--) {
+            stream += random(2) == 0 ? 'a' : 'b';
+        }
+        size_t begin = 0; // of the packet
+        size_t end = 0; // of the data that has arrived
+        size_t searched_len = 0;
+        while (true) {
+            const std::string data = stream.substr(begin, end - begin);
+            const size_t pos = data.find(format.delimiter);
+            const size_t expected_len =
+                pos == std::string::npos ? 0 : pos + format.delimiter.length();
+            size_t packet_len = 12345;
+            ASSERT_TRUE(format.GetPacketLen(data.data(), data.length(), 1000, &searched_len,
+                                            &packet_len));
+            ASSERT_EQ(packet_len, expected_len) << stream << " " << format.delimiter;
+            if (packet_len > 0) {
+                ASSERT_EQ(searched_len, 0u);
+                begin += packet_len;
+            } else if (end == stream.length()) {
+                break;
+            } else {
+                end = (std::min)(end + 1 + random(3), stream.length());
+            }
+        }
+    }
+}
+
+TEST_F(RegressionTest, PacketDelimiter) {
+    for (const std::string& delimiter : {std::string("\r\n"), std::string(1, '\0')}) {
+        for (const size_t buffer_len : {1u, 16u, 100000u}) {
+            const int port = FreePort();
+            PacketServer server;
+            server.delimiter = delimiter;
+            ASSERT_TRUE(server.SetPacketDelimiter(delimiter));
+            server.SetSendBatching(buffer_len == 16);
+            ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, buffer_len));
+            RawSocket peer;
+            ASSERT_TRUE(peer.Connect(port));
+
+            // Byte by byte, with empty packets, and with parts of the delimiter in the data.
+            std::vector<std::string> packets = {"abc", "", "", "a\rb\nc\n\r", "\r", "\n", "end"};
+            std::string stream;
+            for (const std::string& packet : packets) {
+                stream += packet + delimiter;
+            }
+            for (const char ch : stream) {
+                peer.Send(std::string(1, ch));
+                SleepMs(2);
+            }
+            EXPECT_TRUE(RecvAll(peer, stream.length()) == stream);
+            EXPECT_TRUE(server.TakePackets() == packets);
+
+            // Many packets at once, the last one is not complete.
+            packets.clear();
+            stream.clear();
+            for (size_t i = 0; i < 2000; i++) {
+                packets.push_back(MakePattern(i, i % 700));
+                stream += packets.back() + delimiter;
+            }
+            peer.Send(stream + "rest");
+            EXPECT_TRUE(RecvAll(peer, stream.length()) == stream);
+            char ch = 0;
+            EXPECT_LT(peer.Recv(&ch, 1, 50), 0); // nothing more
+            EXPECT_TRUE(server.TakePackets() == packets);
+            peer.Send(" of it" + delimiter);
+            EXPECT_TRUE(RecvAll(peer, 10 + delimiter.length()) == "rest of it" + delimiter);
+            peer.Close();
+            EXPECT_TRUE(WaitFor([&] { return server.disconnected_cnt == 1; }));
+            EXPECT_EQ(server.raw_cnt, 0);
+        }
+    }
+}
+
+TEST_F(RegressionTest, PacketLengthField) {
+    struct Format {
+        asock::PacketLengthField field;
+        size_t header_len;
+        size_t uncounted_len; // the same as in field, or the default of it
+        // len : the length of the data behind the header
+        std::string MakePacket(size_t index, size_t len) const {
+            std::string packet(header_len, '\xEE');
+            size_t value = header_len + len - uncounted_len;
+            for (size_t i = 0; i < field.size; i++) {
+                packet[field.is_little_endian ? field.offset + i :
+                                                field.offset + field.size - 1 - i] =
+                    static_cast<char>(value & 0xFF);
+                value >>= 8;
+            }
+            return packet + MakePattern(index, len);
+        }
+    };
+    const Format formats[] = {
+        {asock::PacketLengthField(),     4,  4}, // kafka
+        {MakeLengthField(0, 2),          2,  2}, // dns
+        {MakeLengthField(3, 2),          5,  5}, // tls
+        {MakeLengthField(4, 2),          7,  6}, // modbus
+        {MakeLengthField(16, 2, 0),      19, 0}, // bgp
+        {MakeLengthField(0, 4, 0, true), 16, 0}, // mongodb
+        {MakeLengthField(0, 3, 4, true), 4,  4}, // mysql
+        {MakeLengthField(1, 4, 1),       5,  1}, // postgresql
+        {MakeLengthField(0, 3, 9),       9,  9}, // http/2
+        {MakeLengthField(3, 4, 8),       8,  8}, // amqp 0-9-1
+        {MakeLengthField(1, 1),          2,  2},
+    };
+    for (const Format& format : formats) {
+        for (const size_t buffer_len : {1u, 100000u}) {
+            const int port = FreePort();
+            PacketServer server;
+            ASSERT_TRUE(server.SetPacketLengthField(format.field));
+            ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, buffer_len));
+            RawSocket peer;
+            ASSERT_TRUE(peer.Connect(port));
+
+            std::vector<std::string> packets;
+            std::string stream;
+            for (const size_t len : {5u, 0u}) {
+                packets.push_back(format.MakePacket(len, len));
+                stream += packets.back();
+            }
+            for (const char ch : stream) {
+                peer.Send(std::string(1, ch));
+                if (buffer_len == 1) {
+                    SleepMs(1);
+                }
+            }
+            EXPECT_TRUE(RecvAll(peer, stream.length()) == stream);
+            EXPECT_TRUE(server.TakePackets() == packets);
+
+            packets.clear();
+            stream.clear();
+            const size_t max_len = format.field.size == 1 ? 256 : 60000;
+            for (size_t i = 0; i < 1000; i++) {
+                packets.push_back(format.MakePacket(i, i * i % (i % 100 == 0 ? max_len : 256)));
+                stream += packets.back();
+            }
+            peer.Send(stream);
+            EXPECT_TRUE(RecvAll(peer, stream.length()) == stream);
+            EXPECT_TRUE(server.TakePackets() == packets);
+            EXPECT_EQ(server.raw_cnt, 0);
+            EXPECT_EQ(server.disconnected_cnt, 0);
+        }
+    }
+}
+
+// SetMaxPacketLen() is the limit of the whole packet, no matter how it arrives.
+TEST_F(RegressionTest, PacketFormatMaxPacketLen) {
+    for (const size_t buffer_len : {16u, 100000u}) {
+        const int port = FreePort();
+        PacketServer server;
+        server.delimiter = "\n";
+        ASSERT_TRUE(server.SetPacketDelimiter("\n"));
+        ASSERT_TRUE(server.SetMaxPacketLen(1000));
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, buffer_len));
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        const std::string longest = MakePattern(0, 999) + "\n";
+        for (int i = 0; i < 3; i++) {
+            peer.Send(longest);
+            EXPECT_TRUE(RecvAll(peer, longest.length()) == longest);
+        }
+        peer.Send(MakePattern(0, 1000) + "\n");
+        EXPECT_TRUE(peer.IsClosedByPeer(1000));
+        EXPECT_NE(server.GetLastErrMsg().find("raw mode error"), std::string::npos);
+        EXPECT_EQ(server.TakePackets().size(), 3u);
+        server.StopServer();
+
+        // Without waiting for the packet.
+        server.delimiter.clear();
+        ASSERT_TRUE(server.SetPacketLengthField(MakeLengthField(0, 2)));
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, buffer_len));
+        ASSERT_TRUE(peer.Connect(port));
+        const std::string packet = "\x03\xE6" + MakePattern(0, 998);
+        peer.Send(packet);
+        EXPECT_TRUE(RecvAll(peer, packet.length()) == packet);
+        peer.Send("\x03\xE7");
+        EXPECT_TRUE(peer.IsClosedByPeer(1000));
+        EXPECT_EQ(server.TakePackets().size(), 1u);
+        EXPECT_TRUE(server.IsServerRunning());
+    }
+}
+
+// The length comes from the network.
+TEST_F(RegressionTest, PacketLengthFieldInvalid) {
+    const int port = FreePort();
+    PacketServer server;
+    ASSERT_TRUE(server.SetPacketLengthField(MakeLengthField(0, 4, 0)));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    const std::string smallest("\0\0\0\4", 4);
+    for (const std::string& header : {std::string("\0\0\0\0", 4), std::string("\0\0\0\3", 4),
+                                      std::string("\xFF\xFF\xFF\xFF", 4)}) {
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send(smallest + header + "more data");
+        EXPECT_TRUE(RecvAll(peer, 100) == smallest);
+        peer.Close();
+        EXPECT_EQ(server.TakePackets().size(), 1u);
+    }
+    server.StopServer();
+
+    // The sum does not overflow.
+    ASSERT_TRUE(server.SetPacketLengthField(asock::PacketLengthField()));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send("\xFF\xFF\xFF\xFF");
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
+    EXPECT_EQ(server.TakePackets().size(), 0u);
+}
+
+TEST_F(RegressionTest, PacketFormatSettings) {
+    const int port = FreePort();
+    PacketServer server;
+    EXPECT_FALSE(server.SetPacketDelimiter(""));
+    EXPECT_FALSE(server.GetLastErrMsg().empty());
+    const size_t too_large = asock::MAX_PROTOCOL_DATA_LEN + 1;
+    EXPECT_FALSE(server.SetPacketLengthField(MakeLengthField(0, 0)));
+    EXPECT_FALSE(server.SetPacketLengthField(MakeLengthField(0, 5)));
+    EXPECT_FALSE(server.SetPacketLengthField(MakeLengthField(too_large, 4, 0)));
+    EXPECT_FALSE(server.SetPacketLengthField(MakeLengthField(static_cast<size_t>(-1), 4)));
+    EXPECT_FALSE(server.SetPacketLengthField(MakeLengthField(0, 4, too_large)));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    EXPECT_TRUE(IsServing(port)); // with the header of asock : nothing was changed
+    server.StopServer();
+
+    // The last one is used.
+    ASSERT_TRUE(server.SetPacketDelimiter("\n"));
+    ASSERT_TRUE(server.SetPacketLengthField(MakeLengthField(0, 1)));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send("\3a\nb");
+    EXPECT_TRUE(RecvAll(peer, 4) == "\3a\nb");
+    server.StopServer();
+    server.delimiter = "\n";
+    ASSERT_TRUE(server.SetPacketDelimiter("\n"));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    ASSERT_TRUE(peer.Connect(port));
+    peer.Send("\3a\n");
+    EXPECT_TRUE(RecvAll(peer, 3) == "\3a\n");
+    EXPECT_FALSE(server.SendFileById(1, "any"));
+    EXPECT_NE(server.GetLastErrMsg().find("raw mode"), std::string::npos);
+    server.StopServer();
+    server.delimiter.clear();
+    server.SetRawMode(false);
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    EXPECT_TRUE(IsServing(port));
+
+    ASockUdpServer udp_server;
+    ASSERT_TRUE(udp_server.SetPacketDelimiter("\n"));
+    EXPECT_FALSE(udp_server.RunUdpServer(LOCAL_IP, FreePort(SOCK_DGRAM), 1000));
+    EXPECT_NE(udp_server.GetLastErrMsg().find("raw mode"), std::string::npos);
+    ASockUdpClient udp_client;
+    ASSERT_TRUE(udp_client.SetPacketLengthField(MakeLengthField(0, 2)));
+    EXPECT_FALSE(udp_client.InitUdpClient(LOCAL_IP, FreePort(SOCK_DGRAM), 1000));
+    EXPECT_NE(udp_client.GetLastErrMsg().find("raw mode"), std::string::npos);
+}
+
+// A connection ends within a packet. The next one, which uses the same Context, must be
+// searched from the beginning.
+TEST_F(RegressionTest, PacketDelimiterReconnect) {
+    const unsigned short port = FreePort();
+    PacketServer server;
+    server.delimiter = "\n";
+    ASSERT_TRUE(server.SetPacketDelimiter("\n"));
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port, 1000, 1));
+    for (int i = 0; i < 20; i++) {
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send("a\nb\n" + MakePattern(i, 100));
+        EXPECT_TRUE(RecvAll(peer, 4) == "a\nb\n");
+        SleepMs(5); // the rest was searched
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return server.disconnected_cnt == i + 1; }));
+    }
+    server.StopServer();
+
+    RawSocket listener;
+    ASSERT_TRUE(listener.Listen(port));
+    std::mutex lock;
+    std::string received;
+    std::atomic<int> disconnected_cnt{0};
+    ASockTcpClient client;
+    ASSERT_TRUE(client.SetPacketDelimiter("\n"));
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        std::lock_guard<std::mutex> guard(lock);
+        received.append(data, len);
+        return true;
+    });
+    client.SetCbOnDisconnectedFromServer([&] { disconnected_cnt++; });
+    for (int i = 0; i < 5; i++) {
+        ASSERT_TRUE(client.InitTcpClient(LOCAL_IP, port));
+        RawSocket peer(listener.Accept());
+        EXPECT_TRUE(client.SendToServer("request\n", 8));
+        EXPECT_TRUE(RecvAll(peer, 8) == "request\n");
+        peer.Send("a\nb\n" + MakePattern(i, 100));
+        EXPECT_TRUE(WaitFor([&] {
+            std::lock_guard<std::mutex> guard(lock);
+            return received == "ab";
+        }));
+        SleepMs(5);
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == i + 1; }));
+        std::lock_guard<std::mutex> guard(lock);
+        received.clear();
+    }
+    client.Disconnect();
+}
+
+// The packets that arrived together with the last one are not given to the user any more.
+TEST_F(RegressionTest, PacketDelimiterDisconnectWithinCallback) {
+    for (const bool is_after_send : {false, true}) {
+        const int port = FreePort();
+        std::atomic<int> recv_cnt{0};
+        std::atomic<int> disconnected_cnt{0};
+        ASockTcpServer server;
+        ASSERT_TRUE(server.SetPacketDelimiter("\n"));
+        server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+            recv_cnt++;
+            EXPECT_TRUE(server.SendData(ctx_ptr, "bye", 3));
+            EXPECT_TRUE(is_after_send ? server.DisconnectAfterSendById(ctx_ptr->connection_id) :
+                                        server.DisconnectById(ctx_ptr->connection_id));
+            return true;
+        });
+        server.SetCbOnClientDisconnected([&](Context*) { disconnected_cnt++; });
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        ASSERT_TRUE(peer.Connect(port));
+        peer.Send("1\n2\n3\n4");
+        EXPECT_TRUE(RecvAll(peer, 1000) == "bye");
+        peer.Close();
+        EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }, 1000));
+        EXPECT_EQ(recv_cnt, 1);
+        server.StopServer();
+    }
+}
+
+// Both sides use asock. One packet is much larger than the buffers.
+TEST_F(RegressionTest, PacketDelimiterIpc) {
+    ASockIpcServer server;
+    ASSERT_TRUE(server.SetPacketDelimiter("--"));
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char* data, size_t len) {
+        const std::string answer = std::string(data, len) + "--";
+        return server.SendData(ctx_ptr, answer.data(), answer.length());
+    });
+    ASSERT_TRUE(server.RunIpcServer(ipc_path_.c_str()));
+    std::vector<std::string> received;
+    std::atomic<size_t> recv_cnt{0};
+    ASockIpcClient client;
+    ASSERT_TRUE(client.SetPacketDelimiter("--"));
+    client.SetCbOnRecvedCompletePacket([&](Context*, const char* data, size_t len) {
+        received.push_back(std::string(data, len));
+        recv_cnt = received.size();
+        return true;
+    });
+    ASSERT_TRUE(client.InitIpcClient(ipc_path_.c_str()));
+    std::vector<std::string> sent;
+    for (size_t i = 0; i < 300; i++) {
+        sent.push_back(MakePattern(i, i == 100 ? 10 * 1024 * 1024 : i * 13 % 3000));
+        const std::string packet = sent.back() + "--";
+        ASSERT_TRUE(client.SendToServer(packet.data(), packet.length()));
+    }
+    EXPECT_TRUE(WaitFor([&] { return recv_cnt == sent.size(); }, 20000));
+    client.Disconnect();
+    server.StopServer();
+    EXPECT_TRUE(received == sent);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // SetServerThreadCount
 ////////////////////////////////////////////////////////////////////////////////
 TEST_F(RegressionTest, ServerThreadCountIsChecked) {

@@ -205,6 +205,7 @@ private :
 #endif
         client_ctx_.is_packet_len_calculated = false;
         client_ctx_.complete_packet_len = 0;
+        client_ctx_.searched_len = 0;
         client_ctx_.files.reset();
         client_ctx_.user_data.reset();
     }

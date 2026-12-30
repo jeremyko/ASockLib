@@ -1019,6 +1019,7 @@ private :
         ctx_ptr->per_recv_io_ctx->complete_recv_len = 0;
         ctx_ptr->per_recv_io_ctx->sent_len = 0;
         ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
+        ctx_ptr->searched_len = 0;
         ctx_ptr->is_connected = false;
         ctx_ptr->is_disconnect_requested = false;
         ctx_ptr->is_disconnect_after_send = false;

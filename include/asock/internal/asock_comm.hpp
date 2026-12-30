@@ -89,6 +89,21 @@ typedef struct  sockaddr    SOCKADDR ;
 /// @endcond
 /// See the max_event argument of the servers.
 const size_t  DEFAULT_MAX_EVENT =100;
+/// See PacketLengthField::uncounted_len.
+const size_t  ALL_UP_TO_LENGTH_FIELD = static_cast<size_t>(-1);
+/// Where the packets of a protocol contain their length, see SetPacketLengthField().
+typedef struct _PACKET_LENGTH_FIELD_ {
+    /// How many bytes of the packet are in front of the length field.
+    size_t offset {0};
+    /// The size of the length field, 1 ~ 4 bytes.
+    size_t size {4};
+    /// true : the least significant byte is the first one.
+    bool   is_little_endian {false};
+    /// How many bytes of the packet are not counted by the length.
+    /// The default is offset + size : the length counts everything behind the length field.
+    /// 0 : it counts the whole packet.
+    size_t uncounted_len {ALL_UP_TO_LENGTH_FIELD};
+} PacketLengthField;
 /// @cond INTERNAL
 // OnCalculateDataLen() returns this if the header has not arrived completely yet.
 const size_t  MORE_TO_COME        =0;
@@ -241,6 +256,8 @@ typedef struct _Context_ {
     std::mutex      ctx_lock ; 
     bool            is_packet_len_calculated {false}; // complete_packet_len is valid
     size_t          complete_packet_len {0} ; // of the packet being received, with the header
+    // SetPacketDelimiter() : how much of the received data was searched already.
+    size_t          searched_len {0};
     std::deque<PENDING_SENT> pending_send_deque ; // oldest first
     bool            is_sent_pending {false}; // new data must wait too : keep the order
     std::atomic<bool> is_connected {false}; // read by user threads
@@ -340,6 +357,8 @@ typedef struct _Context_ {
     CumBuffer* GetBuffer() {
         return & (per_recv_io_ctx->cum_buffer);
     }
+    // SetPacketDelimiter() : how much of the received data was searched already.
+    size_t       searched_len {0};
     std::atomic<bool> is_connected {false}; // read by user threads
     /// @endcond
     /// UDP server only : the address of the peer that sent this packet.
@@ -399,6 +418,69 @@ const size_t PENDING_SEND_ITEM_SIZE = sizeof(PER_IO_DATA) + 32;
 #else
 const size_t PENDING_SEND_ITEM_SIZE = sizeof(PENDING_SENT) + 32;
 #endif
+
+//-----------------------------------------------------------------------------
+// How the end of a packet is found in the raw mode, see SetPacketDelimiter() and
+// SetPacketLengthField(). Only one of them is used.
+struct PacketFormat {
+    std::string       delimiter; // empty : not used
+    bool              is_len_field_used {false};
+    PacketLengthField len_field; // uncounted_len must be set
+
+    bool IsSet() const {
+        return !delimiter.empty() || is_len_field_used;
+    }
+    // data : everything that is not used yet, it begins with a packet
+    // searched_len : so much of data was searched for the delimiter already. 0 for a new packet
+    // packet_len : the length of this packet, with the delimiter. MORE_TO_COME if it is not
+    //              complete
+    // returns false if this is not a valid packet, or if it is larger than max_packet_len
+    bool GetPacketLen(const char* data, size_t len, size_t max_packet_len,
+                      size_t* searched_len, size_t* packet_len) const {
+        *packet_len = MORE_TO_COME;
+        if (!delimiter.empty()) {
+            size_t pos = *searched_len;
+            while (pos + delimiter.length() <= len) {
+                // the delimiter can not begin behind this
+                const size_t rest_len = len - pos - (delimiter.length() - 1);
+                const void* found = memchr(data + pos, delimiter[0], rest_len);
+                if (found == nullptr) {
+                    pos += rest_len;
+                    break;
+                }
+                pos = static_cast<const char*>(found) - data;
+                if (memcmp(data + pos, delimiter.data(), delimiter.length()) == 0) {
+                    *searched_len = 0;
+                    *packet_len = pos + delimiter.length();
+                    return *packet_len <= max_packet_len;
+                }
+                pos++;
+            }
+            *searched_len = pos;
+            return true;
+        }
+        const size_t len_field_end = len_field.offset + len_field.size;
+        if (len < len_field_end) {
+            return true;
+        }
+        uint64_t total_len = 0;
+        for (size_t i = 0; i < len_field.size; i++) {
+            // char may be signed
+            const unsigned char byte = static_cast<unsigned char>(
+                data[len_field.is_little_endian ? len_field_end - 1 - i : len_field.offset + i]);
+            total_len = (total_len << 8) | byte;
+        }
+        // It comes from the network, never trust it.
+        total_len += len_field.uncounted_len;
+        if (total_len < len_field_end || total_len > max_packet_len) {
+            return false;
+        }
+        if (total_len <= len) {
+            *packet_len = static_cast<size_t>(total_len);
+        }
+        return true;
+    }
+};
 
 //-----------------------------------------------------------------------------
 // Several threads may print errors at the same time. One complete message at a time,

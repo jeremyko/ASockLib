@@ -184,6 +184,7 @@ public :
             delete client_ctx_.per_recv_io_ctx;
             client_ctx_.per_recv_io_ctx = NULL; // 소멸자에서도 호출되기 때문
         }
+        client_ctx_.searched_len = 0;
         client_ctx_.files.reset();
         client_ctx_.user_data.reset();
     }

@@ -122,12 +122,62 @@ public :
     ///  - SendData(), SendDataById() and SendToServer() send exactly your bytes.
     ///  - OnRecvedRawData() gets the received bytes, instead of OnRecvedCompleteData(). They
     ///    arrive in arbitrary pieces : you decide where a message ends.
+    ///    SetPacketDelimiter() and SetPacketLengthField() do that for simple formats.
     ///  - SetMaxPacketLen() limits what you leave unused in OnRecvedRawData().
     ///  - Files can not be sent : SendFileById() and SendFileToServer() return false.
     /// Call this before running the server / connecting the client.
     /// @param is_use  true : on
     void SetRawMode(bool is_use) {
         is_raw_mode_ = is_use;
+    }
+    //-------------------------------------------------------------------------
+    /// Raw mode for protocols whose packets all end with the same bytes, for example "\r\n".
+    /// This turns the raw mode on, see SetRawMode(). But you get complete packets :
+    /// OnRecvedCompleteData() is invoked for each one, and not OnRecvedRawData(). Its data does not
+    /// contain the delimiter, and its length is 0 if there is nothing in front of the delimiter.
+    /// The delimiter is not added when you send : it is a part of your data.
+    /// If a packet with its delimiter is larger than SetMaxPacketLen(), the connection is closed.
+    /// This replaces SetPacketLengthField().
+    /// Call this before running the server / connecting the client.
+    /// @param delimiter  at least 1 byte. A zero byte : std::string(1, '\0')
+    /// @return false if delimiter is empty
+    bool SetPacketDelimiter(const std::string& delimiter) {
+        if(delimiter.empty()) {
+            err_msg_ = "packet delimiter is empty";
+            return false;
+        }
+        packet_format_ = PacketFormat();
+        packet_format_.delimiter = delimiter;
+        is_raw_mode_ = true;
+        return true;
+    }
+    //-------------------------------------------------------------------------
+    /// Raw mode for protocols whose packets contain their length, always at the same position.
+    /// This turns the raw mode on, see SetRawMode(). But you get complete packets :
+    /// OnRecvedCompleteData() is invoked for each one, and not OnRecvedRawData(). Its data is the
+    /// whole packet, with the length field and everything in front of it.
+    /// The length is not added when you send : it is a part of your data.
+    /// All packets must have this format, from the first byte of the connection. If the length of
+    /// a packet is larger than SetMaxPacketLen() or too small, the connection is closed.
+    /// This replaces SetPacketDelimiter().
+    /// Call this before running the server / connecting the client.
+    /// @param field  where the length is and what it counts. Default : the first 4 bytes, most
+    ///        significant byte first, and they count everything behind them.
+    /// @return false if a value of field is invalid
+    bool SetPacketLengthField(const PacketLengthField& field) {
+        const size_t uncounted_len = field.uncounted_len == ALL_UP_TO_LENGTH_FIELD ?
+                                     field.offset + field.size : field.uncounted_len;
+        if(field.size == 0 || field.size > 4 ||
+           field.offset > MAX_PROTOCOL_DATA_LEN || uncounted_len > MAX_PROTOCOL_DATA_LEN) {
+            err_msg_ = "packet length field is invalid";
+            return false;
+        }
+        packet_format_ = PacketFormat();
+        packet_format_.is_len_field_used = true;
+        packet_format_.len_field = field;
+        packet_format_.len_field.uncounted_len = uncounted_len;
+        is_raw_mode_ = true;
+        return true;
     }
     //-------------------------------------------------------------------------
     /// Upper limit of the memory for data that waits to be sent, for each connection.
@@ -228,6 +278,8 @@ protected :
     size_t  max_data_len_ {0};
     size_t  max_packet_len_ {DEFAULT_MAX_PACKET_LEN}; // see SetMaxPacketLen()
     bool    is_raw_mode_ {false}; // see SetRawMode()
+    // raw mode only : see SetPacketDelimiter(), SetPacketLengthField()
+    PacketFormat packet_format_;
     size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
     bool    is_send_batching_ {false}; // see SetSendBatching()
     bool    is_winsock_init_ {false}; // see InitWinsock()
@@ -676,6 +728,7 @@ protected :
 
     //-------------------------------------------------------------------------
     // SetRawMode(true) only. Invokes the callback until it needs more data or nothing is left.
+    // The end of a packet is found by packet_format_ if it is set, otherwise by the user.
     // What is left is moved to the front of the buffer, and there is always free space behind it :
     // the next data is received there, so the user always gets the data in one piece.
     // returns false if this connection must be closed
@@ -684,9 +737,27 @@ protected :
         while(buffer->GetCumulatedLen() > 0) {
             const size_t len = buffer->GetCumulatedLen();
             const char* data = buffer->GetContiguousData(len);
-            const size_t used_len = cb_on_recved_raw_data_ != nullptr ?
-                                    cb_on_recved_raw_data_(ctx_ptr, data, len) :
-                                    OnRecvedRawData(ctx_ptr, data, len);
+            size_t used_len = 0;
+            if(packet_format_.IsSet()) {
+                if(!packet_format_.GetPacketLen(data, len, max_packet_len_,
+                                                &ctx_ptr->searched_len, &used_len)) {
+                    err_msg_ = "raw mode error [packet length is invalid or too large]";
+                    return false;
+                }
+                if(used_len == asock::MORE_TO_COME) {
+                    break; // need to recv more
+                }
+                const size_t data_len = used_len - packet_format_.delimiter.length();
+                if(cb_on_recved_complete_packet_ != nullptr) {
+                    cb_on_recved_complete_packet_(ctx_ptr, data, data_len);
+                } else {
+                    OnRecvedCompleteData(ctx_ptr, data, data_len);
+                }
+            } else if(cb_on_recved_raw_data_ != nullptr) {
+                used_len = cb_on_recved_raw_data_(ctx_ptr, data, len);
+            } else {
+                used_len = OnRecvedRawData(ctx_ptr, data, len);
+            }
             if(ctx_ptr->is_disconnect_requested) {
                 return false; // DisconnectById() was called
             }
@@ -977,6 +1048,7 @@ protected :
     /// Inheritance usage : override this to get the received packets.
     /// Invoked once for every complete packet, in the order the peer sent them.
     /// Parameters : the connection, the data, and its length (without the header).
+    /// See also SetPacketDelimiter() and SetPacketLengthField().
     /// The data is valid only until this returns : copy it if you need it later.
     /// Do not wait here : other clients of the same thread are not handled meanwhile.
     /// @return ignored. To close the connection, use DisconnectById() (server) or

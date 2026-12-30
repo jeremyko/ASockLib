@@ -842,6 +842,52 @@ TEST_F(TlsSocketTest, RawMode) {
     }
 }
 
+// The records of tls have nothing to do with the packets.
+TEST_F(TlsSocketTest, PacketFormat) {
+    for (const bool is_delimiter : {false, true}) {
+        EchoServer echo;
+        Client peer;
+        if (is_delimiter) {
+            ASSERT_TRUE(echo.server.SetPacketDelimiter("\r\n"));
+            ASSERT_TRUE(peer.client.SetPacketDelimiter("\r\n"));
+        } else {
+            asock::PacketLengthField field;
+            field.size = 3;
+            ASSERT_TRUE(echo.server.SetPacketLengthField(field));
+            ASSERT_TRUE(peer.client.SetPacketLengthField(field));
+        }
+        echo.server.SetCbOnRecvedCompletePacket(
+            [&](asock::Context* ctx_ptr, const char* data, size_t len) {
+                const std::string answer = std::string(data, len) + (is_delimiter ? "\r\n" : "");
+                return echo.server.SendData(ctx_ptr, answer.data(), answer.size());
+            });
+        Run(echo);
+        ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        std::vector<std::string> sent;
+        std::string stream;
+        for (size_t i = 0; i < 300; i++) {
+            const size_t len = i == 100 ? 3000000 : i * i % 40000;
+            std::string packet(len, static_cast<char>('a' + i % 26));
+            if (is_delimiter) {
+                stream += packet + "\r\n";
+            } else {
+                packet = std::string{static_cast<char>(len >> 16), static_cast<char>(len >> 8),
+                                     static_cast<char>(len)} + packet;
+                stream += packet;
+            }
+            sent.push_back(packet);
+        }
+        for (size_t pos = 0; pos < stream.size();) { // the pieces are not the packets either
+            const size_t len = (std::min)(pos % 50000 + 1, stream.size() - pos);
+            ASSERT_TRUE(peer.client.SendToServer(stream.data() + pos, len));
+            pos += len;
+        }
+        EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == sent.size(); }, 20000));
+        peer.client.Disconnect();
+        EXPECT_TRUE(peer.received == sent);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 TEST_F(TlsSocketTest, ClientRefusesServer) {
     EchoServer echo;
