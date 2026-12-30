@@ -42,6 +42,9 @@ target_link_libraries(websockettest PRIVATE GTest::gtest GTest::gtest_main asock
 add_executable(addresstest address_test.cpp)
 target_link_libraries(addresstest PRIVATE GTest::gtest GTest::gtest_main asock)
 
+add_executable(socketoptiontest socket_option_test.cpp)
+target_link_libraries(socketoptiontest PRIVATE GTest::gtest GTest::gtest_main asock)
+
 if(TARGET asock::tls)
   add_executable(tlstest tls_test.cpp)
   target_link_libraries(tlstest PRIVATE GTest::gtest GTest::gtest_main asock::tls)

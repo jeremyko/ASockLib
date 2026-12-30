@@ -43,6 +43,7 @@ SOFTWARE.
 #include "asock_comm.hpp"
 #include "asock_file.hpp"
 #include "asock_address.hpp"
+#include "asock_socket_option.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
@@ -85,7 +86,7 @@ inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
 
 /// @endcond
 /// The functions that all servers and clients have.
-class ASockNixBase : public ASockFileBase {
+class ASockNixBase : public ASockFileBase, public ASockOptionBase {
 public :
     /// @cond INTERNAL
     virtual ~ASockNixBase() {};
@@ -1203,6 +1204,22 @@ protected :
         } else {
             OnSendReady(ctx_ptr);
         }
+    }
+
+    //-------------------------------------------------------------------------
+    // See ASockOptionBase.
+    void SetOptionErrMsg(const std::string& err_msg) override {
+        err_msg_ = err_msg;
+    }
+    // returns false if the system refuses one of them, err_msg_ is set.
+    bool ApplySocketOptions(SOCKET_T sock, const std::vector<SocketOption>& options) {
+        for (const SocketOption& option : options) {
+            if (!SetOption(sock, option)) {
+                err_msg_ = "setsockopt error [" + option.text + " : " + std::string(strerror(errno)) + "]";
+                return false;
+            }
+        }
+        return true;
     }
 
     //-------------------------------------------------------------------------

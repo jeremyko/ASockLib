@@ -34,6 +34,7 @@ SOFTWARE.
 #include "asock_comm.hpp"
 #include "asock_file.hpp"
 #include "asock_address.hpp"
+#include "asock_socket_option.hpp"
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -71,7 +72,7 @@ inline std::ostream& operator<<(std::ostream& os, const LastErrMsg& msg) {
 ////////////////////////////////////////////////////////////////////////////////
 /// @endcond
 /// The functions that all servers and clients have.
-class ASockWinBase : public ASockFileBase {
+class ASockWinBase : public ASockFileBase, public ASockOptionBase {
 public :
     /// @cond INTERNAL
     virtual ~ASockWinBase() {};
@@ -398,6 +399,17 @@ protected :
         }
         err_msg_ = msg;
         ASOCK_ELOG(msg);
+    }
+
+    //-------------------------------------------------------------------------
+    // One line, for a message that contains more than this.
+    std::string GetErrorText(int err_no) {
+        BuildErrMsgString(err_no);
+        std::string text = GetLastErrMsg();
+        while (!text.empty() && (text.back() == '\r' || text.back() == '\n')) {
+            text.pop_back();
+        }
+        return text;
     }
 
     //-------------------------------------------------------------------------
@@ -921,6 +933,22 @@ protected :
         } else {
             OnSendReady(ctx_ptr);
         }
+    }
+
+    //-------------------------------------------------------------------------
+    // See ASockOptionBase.
+    void SetOptionErrMsg(const std::string& err_msg) override {
+        err_msg_ = err_msg;
+    }
+    // returns false if the system refuses one of them, err_msg_ is set.
+    bool ApplySocketOptions(SOCKET_T sock, const std::vector<SocketOption>& options) {
+        for (const SocketOption& option : options) {
+            if (!SetOption(sock, option)) {
+                err_msg_ = "setsockopt error [" + option.text + " : " + GetErrorText(WSAGetLastError()) + "]";
+                return false;
+            }
+        }
+        return true;
     }
 
     //-------------------------------------------------------------------------

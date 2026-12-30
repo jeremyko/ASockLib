@@ -250,6 +250,49 @@ public :
         return client_cnt_;
     }
     //-------------------------------------------------------------------------
+    /// Changes an option of one connection, see SetSocketOption(). Can be called by any thread.
+    /// Example : SetSocketOptionById(id, IPPROTO_TCP, TCP_NODELAY, true)
+    /// @param connection_id  Context::connection_id
+    /// @param level          for example SOL_SOCKET or IPPROTO_TCP
+    /// @param name           for example SO_RCVBUF
+    /// @param value          an int, a bool, or the struct that the system expects
+    /// @return false if that connection is closed, or if the system refuses it. UDP servers have
+    ///         no connections
+    template <typename T>
+    bool SetSocketOptionById(uint64_t connection_id, int level, int name, const T& value) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        return ApplySocketOptions(ctx_ptr->socket,
+                                  {SocketOption(level, name, ToOptionValue(value))});
+    }
+    //-------------------------------------------------------------------------
+    /// Reads an option of one connection. Can be called by any thread.
+    /// Options that are on or off : use a bool. As an int, it is not 1 on every system.
+    /// @param connection_id  Context::connection_id
+    /// @param level          for example SOL_SOCKET or IPPROTO_TCP
+    /// @param name           for example SO_RCVBUF
+    /// @param[out] value     an int, a bool, or the struct that the system uses for this option
+    /// @return false if that connection is closed, or if the system refuses it. UDP servers have
+    ///         no connections
+    template <typename T>
+    bool GetSocketOptionById(uint64_t connection_id, int level, int name, T* value) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr || !ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        if (!GetOption(ctx_ptr->socket, level, name, value)) {
+            err_msg_ = "getsockopt error [" + std::string(strerror(errno)) + "]";
+            return false;
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
     /// The ip address and the port of a client, for example "192.168.0.5" or "2001:db8::5".
     /// Use this within the callbacks of this connection, also when it is already closed.
     /// @param ctx_ptr  the Context that the callback was given
@@ -496,6 +539,11 @@ private:
         if(!SetSocketNonBlocking(client_fd)) {
             close(client_fd);
             return;
+        }
+        if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
+            // On linux, it does not take over the options of the listening socket.
+            // They are valid : it can fail only if the client is gone already.
+            ApplySocketOptions(client_fd, socket_options_);
         }
         Context* client_context_ptr = PopClientContextFromCache();
         if(client_context_ptr==nullptr) {
@@ -1017,6 +1065,17 @@ private:
     }
 
     //-------------------------------------------------------------------------
+    // See ASockOptionBase.
+    bool ChangeSocketOptions(const std::vector<SocketOption>& options) override {
+        if(is_server_running_ || IsServerThread()) {
+            err_msg_ = "error [server is already running]";
+            return false;
+        }
+        KeepSocketOptions(options);
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     // Creates the listening socket and starts the threads.
     // returns false if it failed : the caller releases everything.
     bool StartServer() {
@@ -1066,6 +1125,9 @@ private:
                   IPV6_V6ONLY,&opt_off,sizeof(opt_off))==-1) {
             err_msg_ = "setsockopt IPV6_V6ONLY error ["  +
                         std::string(strerror(errno)) + "]";
+            return false;
+        }
+        if(!ApplySocketOptions(listen_socket_, socket_options_)) {
             return false;
         }
 

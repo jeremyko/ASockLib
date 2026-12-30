@@ -685,6 +685,19 @@ TEST_F(WebSocketTest, Subprotocol) {
     check("Sec-WebSocket-Protocol: MQTT, other\r\n", ""); // upper and lower case are different
 }
 
+TEST_F(WebSocketTest, SocketOptions) {
+    EchoServer server;
+    EXPECT_TRUE(server.SetTcpNoDelay(true));
+    ASSERT_TRUE(server.Run()) << server.GetLastErrMsg();
+    Peer peer;
+    ASSERT_TRUE(peer.Open(server.port));
+    EXPECT_TRUE(WaitFor([&] { return server.connected_cnt == 1; }));
+    bool is_on = false;
+    EXPECT_TRUE(server.GetSocketOptionById(server.LastId(), IPPROTO_TCP, TCP_NODELAY, &is_on))
+        << server.GetLastErrMsg();
+    EXPECT_TRUE(is_on);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // messages
 ////////////////////////////////////////////////////////////////////////////////

@@ -155,6 +155,26 @@ public :
         return  client_ctx_.socket ; 
     }
     //-------------------------------------------------------------------------
+    /// Reads an option of the socket, see SetSocketOption(). Can be called by any thread.
+    /// Options that are on or off : use a bool. As an int, it is not 1 on every system.
+    /// @param level       for example SOL_SOCKET or IPPROTO_TCP
+    /// @param name        for example SO_RCVBUF
+    /// @param[out] value  an int, a bool, or the struct that the system uses for this option
+    /// @return false if the client is not connected, or if the system refuses it
+    template <typename T>
+    bool GetSocketOption(int level, int name, T* value) {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if (!is_connected_ || client_ctx_.socket == NO_SOCKET) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        if (!GetOption(client_ctx_.socket, level, name, value)) {
+            err_msg_ = "getsockopt error [" + GetErrorText(WSAGetLastError()) + "]";
+            return false;
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
     /// Is the client connected?
     bool IsConnected() { 
         if (is_connected_ && is_client_thread_running_) {
@@ -204,6 +224,18 @@ protected :
     std::string server_ip_ ;  // or the host name
     std::string server_ipc_socket_path_ = "";
     int         server_port_ {-1};
+
+    //-------------------------------------------------------------------------
+    // See ASockOptionBase.
+    bool ChangeSocketOptions(const std::vector<SocketOption>& options) override {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if (is_connected_ && client_ctx_.socket != NO_SOCKET &&
+            !ApplySocketOptions(client_ctx_.socket, options)) {
+            return false;
+        }
+        KeepSocketOptions(options);
+        return true;
+    }
 
     //-------------------------------------------------------------------------
     // Must be called before a new socket is created : release the former connection.
@@ -378,11 +410,21 @@ protected :
             return true; // the caller checks it
         }
         AddressConnector connector;
-        client_ctx_.socket = connector.Connect(addresses, deadline, [this](SOCKET_T sock) {
+        std::string option_err_msg;
+        client_ctx_.socket = connector.Connect(addresses, deadline,
+                                               [this, &option_err_msg](SOCKET_T sock) {
+            if (!ApplySocketOptions(sock, socket_options_)) {
+                option_err_msg = GetLastErrMsg();
+                return false;
+            }
             return SetSocketNonBlocking(sock);
         });
         if (client_ctx_.socket != NO_SOCKET) {
             return true;
+        }
+        if (!option_err_msg.empty()) {
+            err_msg_ = option_err_msg;
+            return false;
         }
         if (connector.errors.size() < addresses.size()) {
             // Before Windows 10 2004, WSAPoll does not report a refused connection.
@@ -400,17 +442,6 @@ protected :
         }
         err_msg_ = "connect error [" + err_msg + "]";
         return false;
-    }
-
-    //-------------------------------------------------------------------------
-    // One line, for a message that contains more than this.
-    std::string GetErrorText(int err_no) {
-        BuildErrMsgString(err_no);
-        std::string text = GetLastErrMsg();
-        while (!text.empty() && (text.back() == '\r' || text.back() == '\n')) {
-            text.pop_back();
-        }
-        return text;
     }
 
     //-------------------------------------------------------------------------
@@ -436,7 +467,8 @@ protected :
             return false;
         }
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
-            if (!SetSockoptSndRcvBufUdp(client_ctx_.socket)) {
+            if (!SetSockoptSndRcvBufUdp(client_ctx_.socket) ||
+                !ApplySocketOptions(client_ctx_.socket, socket_options_)) {
                 return false;
             }
             return RunClientThread();
@@ -445,6 +477,9 @@ protected :
             return StartTls(deadline) && RunClientThread(); // connected, see OpenSocket()
         }
 
+        if (!ApplySocketOptions(client_ctx_.socket, socket_options_)) {
+            return false;
+        }
         int result = connect(client_ctx_.socket, (SOCKADDR*)&ipc_conn_addr_,
                              (SOCKLEN_T)sizeof(SOCKADDR_UN));
         if (result == SOCKET_ERROR) {

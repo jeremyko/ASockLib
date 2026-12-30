@@ -129,6 +129,27 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Reads an option of the socket, see SetSocketOption(). Can be called by any thread.
+    /// Options that are on or off : use a bool. As an int, it is not 1 on every system.
+    /// @param level       for example SOL_SOCKET or IPPROTO_TCP
+    /// @param name        for example SO_RCVBUF
+    /// @param[out] value  an int, a bool, or the struct that the system uses for this option
+    /// @return false if the client is not connected, or if the system refuses it
+    template <typename T>
+    bool GetSocketOption(int level, int name, T* value) {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if (!is_connected_ || client_ctx_.socket == NO_SOCKET) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        if (!GetOption(client_ctx_.socket, level, name, value)) {
+            err_msg_ = "getsockopt error [" + std::string(strerror(errno)) + "]";
+            return false;
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     /// Is the client connected?
     bool IsConnected() {
         if (is_connected_ && is_client_thread_running_) {
@@ -352,6 +373,18 @@ protected :
     std::mutex  disconnect_lock_ ; // several threads may call Disconnect() at once
 
     //-------------------------------------------------------------------------
+    // See ASockOptionBase.
+    bool ChangeSocketOptions(const std::vector<SocketOption>& options) override {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if (is_connected_ && client_ctx_.socket != NO_SOCKET &&
+            !ApplySocketOptions(client_ctx_.socket, options)) {
+            return false;
+        }
+        KeepSocketOptions(options);
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     // Must be called before a new socket is created : release the former connection.
     // returns false if this is called within a callback
     bool PrepareConnect() {
@@ -401,12 +434,22 @@ private :
             return true; // the caller checks it
         }
         AddressConnector connector;
-        client_ctx_.socket = connector.Connect(addresses, deadline, [this](SOCKET_T sock) {
+        std::string option_err_msg;
+        client_ctx_.socket = connector.Connect(addresses, deadline,
+                                               [this, &option_err_msg](SOCKET_T sock) {
             DisableSigPipe(sock);
+            if (!ApplySocketOptions(sock, socket_options_)) {
+                option_err_msg = GetLastErrMsg();
+                return false;
+            }
             return SetSocketNonBlocking(sock);
         });
         if (client_ctx_.socket != NO_SOCKET) {
             return true;
+        }
+        if (!option_err_msg.empty()) {
+            err_msg_ = option_err_msg;
+            return false;
         }
         if (connector.errors.size() < addresses.size()) {
             err_msg_ = "connect timeout";
@@ -447,12 +490,16 @@ private :
         }
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
+            if(!ApplySocketOptions(client_ctx_.socket, socket_options_)) {
+                return false;
+            }
             result = connect(client_ctx_.socket,(SOCKADDR*)&ipc_conn_addr_,
                              (SOCKLEN_T)sizeof(SOCKADDR_UN)) ; 
         } else if ( sock_usage_ == SOCK_USAGE_TCP_CLIENT ) {
             result = 0; // see OpenSocket()
         } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
-            if(!SetSockoptSndRcvBufUdp(client_ctx_.socket)) {
+            if(!SetSockoptSndRcvBufUdp(client_ctx_.socket) ||
+               !ApplySocketOptions(client_ctx_.socket, socket_options_)) {
                 return false;
             }
             result = connect(client_ctx_.socket,(SOCKADDR*)&udp_server_addr_,

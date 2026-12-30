@@ -51,6 +51,7 @@ jobs:
           ./out/test/tlstest 2>&1 | tee -a test.log
           ./out/test/websockettest 2>&1 | tee -a test.log
           ./out/test/addresstest 2>&1 | tee -a test.log
+          ./out/test/socketoptiontest 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="${{ matrix.filter }}" 2>&1 | tee -a test.log
           ./out/test/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
       # Shown on the summary page of the run.

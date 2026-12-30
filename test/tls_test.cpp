@@ -1012,6 +1012,28 @@ TEST_F(TlsSocketTest, Ipv6) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+TEST_F(TlsSocketTest, SocketOptions) {
+    EchoServer echo;
+    EXPECT_TRUE(echo.server.SetTcpNoDelay(true));
+    Run(echo);
+    Client peer;
+    EXPECT_TRUE(peer.client.SetTcpNoDelay(true));
+    ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()))
+        << peer.client.GetLastErrMsg();
+    EXPECT_TRUE(peer.client.SendToServer("hi", 2));
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == 1; }));
+    bool is_on = false;
+    EXPECT_TRUE(peer.client.GetSocketOption(IPPROTO_TCP, TCP_NODELAY, &is_on));
+    EXPECT_TRUE(is_on);
+    is_on = false;
+    EXPECT_TRUE(echo.server.GetSocketOptionById(echo.last_id, IPPROTO_TCP, TCP_NODELAY, &is_on));
+    EXPECT_TRUE(is_on);
+    EXPECT_TRUE(echo.server.SetSocketOptionById(echo.last_id, IPPROTO_TCP, TCP_NODELAY, false));
+    EXPECT_TRUE(echo.server.GetSocketOptionById(echo.last_id, IPPROTO_TCP, TCP_NODELAY, &is_on));
+    EXPECT_FALSE(is_on);
+    peer.client.Disconnect();
+}
+
 TEST_F(TlsSocketTest, ClientRefusesServer) {
     EchoServer echo;
     Run(echo);
