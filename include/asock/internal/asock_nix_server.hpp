@@ -554,8 +554,14 @@ private:
             ReportWarning(ASOCK_WHERE, "client is not accepted : " + recorder.GetMsg());
             return;
         }
-        if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
-            // On linux, it does not take over the options of the listening socket.
+#ifdef __APPLE__
+        // It does not take over every option of the listening socket : TCP_KEEPALIVE is missing.
+        const bool is_option_missing = true;
+#else
+        // On linux, it does not take over the options of the listening socket.
+        const bool is_option_missing = sock_usage_ == SOCK_USAGE_IPC_SERVER;
+#endif
+        if(is_option_missing) {
             // They are valid : it can fail only if the client is gone already.
             ApplySocketOptions(client_fd, socket_options_);
         }

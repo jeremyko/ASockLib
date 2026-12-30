@@ -113,8 +113,8 @@ them on every new socket: after the options of asock itself, so the user has the
 before `bind()` or `connect()`, because some of them have no effect later.
 
 A server sets them only on the listening socket. The accepted sockets take them over from there, so
-this costs nothing for each connection. The exception is IPC on Linux, there they are set on every
-accepted socket.
+this costs nothing for each connection. The exceptions are IPC on Linux, and everything on macOS,
+where the idle time of keep alive is not taken over: there they are set on every accepted socket.
 
 ## Errors
 
