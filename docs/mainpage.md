@@ -7,6 +7,8 @@ How it works inside: @ref internals.
 |---|---|---|---|
 | TCP | asock::ASockTcpServer | asock::ASockTcpClient | `asock/asock_tcp_server.hpp`, `asock/asock_tcp_client.hpp` |
 | TLS (needs OpenSSL) | asock::ASockTlsServer | asock::ASockTlsClient | `asock/asock_tls_server.hpp`, `asock/asock_tls_client.hpp` |
+| WebSocket | asock::ASockWebSocketServer | a browser | `asock/asock_websocket_server.hpp` |
+| WebSocket with TLS (needs OpenSSL) | asock::ASockTlsWebSocketServer | a browser | `asock/asock_tls_websocket_server.hpp` |
 | UDP | asock::ASockUdpServer | asock::ASockUdpClient | `asock/asock_udp_server.hpp`, `asock/asock_udp_client.hpp` |
 | IPC (unix domain socket) | asock::ASockIpcServer | asock::ASockIpcClient | `asock/asock_ipc_server.hpp`, `asock/asock_ipc_client.hpp` |
 
@@ -25,6 +27,8 @@ callback. If both are there, only the callback that was set is invoked.
 | `OnFileReceived()` | `SetCbOnFileReceived()` | a file that you accepted was saved, or it failed |
 | `OnFileSent()` | `SetCbOnFileSent()` | the result of a file that you have sent |
 | `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
+| `OnWebSocketRequest()` | `SetCbOnWebSocketRequest()` | WebSocket server: a client wants to connect, accept or refuse it |
+| `OnRecvedPong()` | `SetCbOnRecvedPong()` | WebSocket server: a client has answered a ping |
 
 They are invoked by the threads of asock, for different clients at the same time. See
 asock::ASockServerBase::SetServerThreadCount().
@@ -38,6 +42,7 @@ asock::ASockServerBase::SetServerThreadCount().
 | client | `SendToServer()` |
 | server, a file | `SendFileById()` |
 | client, a file | `SendFileToServer()` |
+| WebSocket server | `SendText()`, `SendBinary()`, `SendTextById()`, `SendBinaryById()`, `SendTextToAll()`, `SendBinaryToAll()` |
 
 ## Errors
 

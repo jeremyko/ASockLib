@@ -12,6 +12,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
+| `internal/asock_websocket.hpp` | `WebSocketReader`, `WebSocketRequest`, and `ASockWebSocketServerBase`: the WebSocket server for all platforms |
 | `internal/asock_file.hpp` | the frames of a file, `FileReader`, `FileWriter`, and `ASockFileBase`: file transfer for all platforms |
 
 `ASockServerBase` and `ASockClientBase` exist twice, for nix and for windows, with the same
@@ -92,6 +93,26 @@ With `SetRawMode(true)`, `GetHeaderLen()` is 0. That is the only difference.
 If `IsPendingSendFull()` refuses a packet, it notes that in the `Context`. The thread that has
 sent waiting data then calls `NotifySendReady()`, which invokes `OnSendReady()` once if there
 is enough room.
+
+## WebSocket
+
+`ASockWebSocketServerBase` derives from `ASockTcpServer` or `ASockTlsServer`, and handles the
+protocol in `OnRecvedRawData()`. The base classes know nothing about it, except for this:
+
+- **Handshake:** if `is_websocket_` is set, a new client has `Context::is_ws_handshaking`. It stays
+  in `TlsHandshakeTable` as if the handshake of TLS was not completed, and the user does not know
+  it. `CompleteWebSocketHandshake()` then gives it a `connection_id` and invokes
+  `OnClientConnected()`. With TLS, both handshakes follow each other, each with its own time limit.
+- **Receiving:** `WebSocketReader` takes the bytes out of the receive buffer as they arrive, and
+  removes the mask. It keeps an unfinished message in its own memory, not in the receive buffer. A
+  length is checked before memory is allocated. `GiveCompleteData()` gives messages to the user.
+- **Sending:** a frame is header and data in one piece. `SendDataToAll()` gets the ids first,
+  and then sends to one client after the other, so it holds no lock of all clients.
+- **Closing:** `SendLastData()` sends the close frame and does the same as
+  `DisconnectAfterSendById()`, under one `ctx_lock`. So nothing can be sent behind a close frame.
+  The server closes its direction first, as RFC 6455 demands.
+
+`WebSocketReader` and `WebSocketRequest` need no socket, `websocket_test.cpp` tests them directly.
 
 ## Closing after sending
 
