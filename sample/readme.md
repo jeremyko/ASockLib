@@ -1,6 +1,7 @@
 # ASock samples
 
-Every sample is a pair: start the server first, then the client.
+Every sample is a pair: start the server first, then the client. Two samples communicate with
+programs that do not use asock: [HTTP](#http-sample-server_tcp_http) and [Redis](#redis-sample-client_tcp_redis).
 
 | Transport | Server | Client | Usage | Address |
 |---|---|---|---|---|
@@ -9,6 +10,8 @@ Every sample is a pair: start the server first, then the client.
 | TCP | `server_tcp_eo.cpp` | `client_tcp_eo.cpp` | composition | 127.0.0.1:9990 |
 | TCP | `server_tcp_file.cpp` | `client_tcp_file.cpp` | inheritance | 127.0.0.1:9990 |
 | TCP | `server_tcp_stream.cpp` | `client_tcp_stream.cpp` | inheritance | 127.0.0.1:9990 |
+| TCP | `server_tcp_http.cpp` | a browser or curl | inheritance | 127.0.0.1:9990 |
+| TCP | a Redis server | `client_tcp_redis.cpp` | inheritance | 127.0.0.1:6379 |
 | TLS | `server_tls_inh.cpp` | `client_tls_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_inh.cpp` | `client_udp_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_comp.cpp` | `client_udp_comp.cpp` | composition | 127.0.0.1:9990 |
@@ -24,6 +27,7 @@ The part of the file name after the transport tells how the library is used:
 | `xxx_eo.cpp` | "each other": the server and the client randomly exchange data with each other |
 | `xxx_file.cpp` | the client sends files to the server |
 | `xxx_stream.cpp` | the server sends more data than it wants to keep in memory |
+| `xxx_http.cpp`, `xxx_redis.cpp` | raw mode: another protocol instead of the asock header |
 
 ## Build
 
@@ -100,3 +104,30 @@ client 1 : sent  40 MB, paused 17 times, at most 1.0 MB waited in memory
   end. The client uses each piece immediately.
 
 To send your own data, replace `MakeNextPacket()`.
+
+## HTTP sample (`server_tcp_http`)
+
+A small HTTP server that uses `SetRawMode(true)`. Open http://127.0.0.1:9990 in a browser, or:
+
+```
+curl http://127.0.0.1:9990 http://127.0.0.1:9990
+curl -d "hello" http://127.0.0.1:9990/echo
+```
+
+`OnRecvedRawData()` returns 0 until the request is complete, then the length of the request.
+`Context::user_data` counts the requests of each connection. After the last answer,
+`DisconnectAfterSendById()` closes the connection. It is not a complete web server: for example,
+it refuses requests with `Transfer-Encoding: chunked`.
+
+## Redis sample (`client_tcp_redis`)
+
+Sends each line that you type as a command to a Redis server, and prints the reply. The address
+and the port are optional.
+
+```
+client_tcp_redis 127.0.0.1 6379
+SET name asock
+GET name
+```
+
+The words are separated by spaces, quotation marks have no meaning.

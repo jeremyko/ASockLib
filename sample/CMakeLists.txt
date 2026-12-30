@@ -20,12 +20,14 @@ set(SAMPLE_FILES
   client_tcp_eo.cpp
   client_tcp_file.cpp
   client_tcp_inh.cpp
+  client_tcp_redis.cpp
   client_tcp_stream.cpp
   client_udp_comp.cpp
   client_udp_inh.cpp
   server_tcp_comp.cpp
   server_tcp_eo.cpp
   server_tcp_file.cpp
+  server_tcp_http.cpp
   server_tcp_inh.cpp
   server_tcp_stream.cpp
   server_udp_comp.cpp
