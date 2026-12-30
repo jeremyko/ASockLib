@@ -180,7 +180,7 @@ public :
             } else if (byte < 0x80) {
                 pos++;
                 uint64_t bytes = 0; // most texts are ASCII : 8 bytes at once
-                while (len - pos >= sizeof(bytes)) {
+                while (pos + sizeof(bytes) <= len) {
                     memcpy(&bytes, data + pos, sizeof(bytes));
                     if ((bytes & 0x8080808080808080ULL) != 0) {
                         break;
@@ -782,14 +782,14 @@ public :
     /// WebSocketRequest::protocol. A browser closes the connection if none of them is.
     /// Call this before running the server.
     /// @return false if a name is invalid
-    bool SetWebSocketProtocols(const std::vector<std::string>& protocols) {
+    bool SetWebSocketProtocols(std::vector<std::string> protocols) {
         for (const std::string& protocol : protocols) {
             if (!IsHttpToken(protocol)) {
                 this->err_msg_ = "websocket error [the name of a protocol is invalid]";
                 return false;
             }
         }
-        protocols_ = protocols;
+        protocols_ = std::move(protocols);
         return true;
     }
 
