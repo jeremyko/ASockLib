@@ -38,6 +38,11 @@ asock::ASockServerBase::SetServerThreadCount().
 Clients accept host names, IPv4 and IPv6 addresses. Servers accept IPv4 and IPv6 addresses,
 `"::"` is for both. asock::ASockServerBase::GetClientAddress() tells who the client is.
 
+## Socket options
+
+asock::ASockOptionBase has the functions for keep alive, `TCP_NODELAY`, the size of the buffers and
+all other options. asock::ASockServerBase::SetSocketOptionById() changes one connection of a server.
+
 ## Which function sends?
 
 | Where | Function |

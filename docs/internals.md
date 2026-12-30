@@ -10,6 +10,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_comm.hpp` | `Context`, packet header, `PacketFormat`, `ConnectionTable`, `TlsHandshakeTable`, `TlsSession`, log macros |
 | `internal/asock_buffer.hpp` | `CumBuffer`, the circular receive buffer |
 | `internal/asock_address.hpp` | `ResolveHost()`, `AddressConnector`, address texts: host names, IPv4 and IPv6 for all platforms |
+| `internal/asock_socket_option.hpp` | `SocketOption`, and `ASockOptionBase`: the functions for socket options for all platforms |
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
@@ -76,6 +77,16 @@ and 0 on Linux and macOS. Its IPv4 clients have IPv4-mapped IPv6 addresses (RFC 
 `Context::client_addr` is set when a client is accepted, and by every datagram that is received.
 It is not cleared when the connection ends: the disconnected callback may still ask for it.
 `udp_remote_addr` is the same memory, for programs that were written before.
+
+## Socket options
+
+`ASockOptionBase` keeps the options of the user in `socket_options_`, and `ApplySocketOptions()` sets
+them on every new socket: after the options of asock itself, so the user has the last word, and
+before `bind()` or `connect()`, because some of them have no effect later.
+
+A server sets them only on the listening socket. The accepted sockets take them over from there, so
+this costs nothing for each connection. The exception is IPC on Linux, there they are set on every
+accepted socket.
 
 ## Receiving
 
