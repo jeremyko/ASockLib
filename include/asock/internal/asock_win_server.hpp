@@ -231,6 +231,7 @@ public :
     void StopServer() {
         ASOCK_DBG_LOG("stop server invoked");
         if (IsServerThread()) {
+            is_stopping_ = true;
             is_need_accept_ = false;
             is_server_running_ = false;
             return;
@@ -502,7 +503,7 @@ protected :
     TlsHandshakeTable closing_clients_ ; // everything was sent, see DisconnectAfterSendById()
     int               close_timeout_secs_ {10}; // see DisconnectAfterSendById()
     SendDataChecker   send_data_checker_ ;
-    std::atomic<bool> is_stopping_{false}; // StopServer() is running : no disconnected callback
+    std::atomic<bool> is_stopping_{false}; // StopServer() was called : no more callbacks
     std::queue<Context*> queue_ctx_cache_; // ready for new clients
     std::queue<PER_IO_DATA*> queue_per_io_data_cache_; // ready for sending
     std::mutex per_io_data_cache_lock_ ; // for queue_per_io_data_cache_
@@ -1459,6 +1460,9 @@ private :
                 }
                 return;
             }
+            if (is_stopping_) {
+                TerminateClient(ctx_ptr); // the callbacks are not invoked for closed connections
+            }
             // The completed operation holds a reference until it is handled.
             PER_IO_DATA* per_io_ctx = (PER_IO_DATA*)lp_overlapped;
             if (per_io_ctx->io_type == EnumIOType::IO_RECV) {
@@ -1481,7 +1485,7 @@ private :
                          DWORD bytes_transferred, int err) {
         if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
             // An error or an empty datagram concerns one datagram only.
-            if (err == 0) {
+            if (err == 0 && ctx_ptr->is_connected) {
                 RecvfromData(worker_index, ctx_ptr, bytes_transferred);
             }
             ErrMsgRecorder recorder;

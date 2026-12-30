@@ -677,6 +677,32 @@ TEST_F(RegressionTest, UdpDisconnectInCallback) {
     server.StopServer();
 }
 
+// The other datagrams that are waiting must not be handled any more.
+TEST_F(RegressionTest, UdpStopServerInCallback) {
+    const int port = FreePort(SOCK_DGRAM);
+    std::atomic<bool> is_all_sent{false};
+    std::atomic<int> recv_cnt{0};
+    ASockUdpServer server;
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        WaitFor([&] { return is_all_sent.load(); });
+        if (++recv_cnt == 5) {
+            server.StopServer();
+        }
+        return true;
+    });
+    ASSERT_TRUE(server.RunUdpServer(LOCAL_IP, port, 1024));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port, SOCK_DGRAM));
+    for (int i = 0; i < 20; i++) {
+        peer.Send(MakePacket("x"));
+    }
+    is_all_sent = true;
+    EXPECT_TRUE(WaitFor([&] { return !server.IsServerRunning(); }));
+    SleepMs(100);
+    EXPECT_EQ(recv_cnt, 5);
+    server.StopServer();
+}
+
 #if defined(__linux__)
 // The system reports only once that nobody has received the former datagram.
 TEST_F(RegressionTest, UdpSendErrorIsReported) {
@@ -787,6 +813,69 @@ TEST_F(RegressionTest, StopServerInCallback) {
     peer.Send(MakePacket("h"));
     EXPECT_TRUE(WaitFor([&] { return !server.IsServerRunning(); }));
     server.StopServer();
+}
+
+// The clients are still connected, and data is waiting. But the user is not told about anything any
+// more : received data, sent data, closed connections.
+TEST_F(RegressionTest, NoCallbacksAfterStopServerInCallback) {
+    const int port = FreePort();
+    const std::string data(100000, 'p');
+    std::atomic<int> recv_cnt{0};
+    std::atomic<int> other_cnt{0};
+    ASockTcpServer server;
+    server.SetMaxPendingSendSize(1000000);
+    server.SetCbOnRecvedCompletePacket([&](Context* ctx_ptr, const char*, size_t) {
+        recv_cnt++;
+        while (server.SendData(ctx_ptr, data.data(), data.length())) {
+        }
+        server.StopServer();
+        return true;
+    });
+    server.SetCbOnSendReady([&](Context*) { other_cnt++; });
+    server.SetCbOnClientDisconnected([&](Context*) { other_cnt++; });
+    for (int i = 0; i < 2; i++) { // the server can be run again
+        recv_cnt = 0;
+        ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+        RawSocket peer;
+        RawSocket other_peer;
+        ASSERT_TRUE(peer.Connect(port));
+        ASSERT_TRUE(other_peer.Connect(port));
+        ASSERT_TRUE(WaitFor([&] { return server.GetCountOfClients() == 2; }));
+        peer.Send(MakePacket("x"));
+        EXPECT_TRUE(WaitFor([&] { return !server.IsServerRunning(); }));
+        SleepMs(50);
+        other_peer.Send(MakePacket("x"));
+        peer.Send(MakePacket("x"));
+        std::vector<char> buffer(100000);
+        while (peer.Recv(buffer.data(), static_cast<int>(buffer.size()), 200) > 0) {
+        }
+        peer.Close();
+        other_peer.Close();
+        SleepMs(100);
+        EXPECT_EQ(recv_cnt, 1);
+        EXPECT_EQ(other_cnt, 0);
+        EXPECT_LT(ElapsedMs([&] { server.StopServer(); }), 3000);
+    }
+}
+
+TEST_F(RegressionTest, StopServerInConnectedCallback) {
+    const int port = FreePort();
+    std::atomic<int> recv_cnt{0};
+    ASockTcpServer server;
+    server.SetCbOnClientConnected([&](Context*) { server.StopServer(); });
+    server.SetCbOnRecvedCompletePacket([&](Context*, const char*, size_t) {
+        recv_cnt++;
+        return true;
+    });
+    ASSERT_TRUE(server.RunTcpServer(LOCAL_IP, port));
+    RawSocket peer;
+    ASSERT_TRUE(peer.Connect(port));
+    EXPECT_TRUE(WaitFor([&] { return !server.IsServerRunning(); }));
+    peer.Send(MakePacket("x"));
+    SleepMs(100);
+    EXPECT_EQ(recv_cnt, 0);
+    server.StopServer();
+    EXPECT_TRUE(peer.IsClosedByPeer(1000));
 }
 
 // The server object can be used again after a failure

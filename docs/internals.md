@@ -58,7 +58,9 @@ the `Context` of a living connection and locks it.
 
 On windows, the system uses the memory of a `Context` until every outstanding operation has
 completed. `recv_ref_cnt` and `send_ref_cnt` count them, and the `Context` is reused only when
-both are 0. `StopServer()` closes the sockets and waits for that.
+both are 0. `StopServer()` closes the sockets and waits for that. Within a callback, it can not
+wait and only sets `is_stopping_`: then the worker threads close a connection instead of handling
+it.
 
 ## Addresses and connecting
 
