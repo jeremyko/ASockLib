@@ -1,7 +1,8 @@
 # ASock samples
 
-Every sample is a pair: start the server first, then the client. Two samples communicate with
-programs that do not use asock: [HTTP](#http-sample-server_tcp_http) and [Redis](#redis-sample-client_tcp_redis).
+Every sample is a pair: start the server first, then the client. Three samples communicate with
+programs that do not use asock: [HTTP](#http-sample-server_tcp_http),
+[Redis](#redis-sample-client_tcp_redis) and [WebSocket](#websocket-sample-server_websocket_inh).
 
 | Transport | Server | Client | Usage | Address |
 |---|---|---|---|---|
@@ -12,6 +13,7 @@ programs that do not use asock: [HTTP](#http-sample-server_tcp_http) and [Redis]
 | TCP | `server_tcp_stream.cpp` | `client_tcp_stream.cpp` | inheritance | 127.0.0.1:9990 |
 | TCP | `server_tcp_http.cpp` | a browser or curl | inheritance | 127.0.0.1:9990 |
 | TCP | a Redis server | `client_tcp_redis.cpp` | inheritance | 127.0.0.1:6379 |
+| WebSocket | `server_websocket_inh.cpp` | `client_websocket.html` in a browser | inheritance | 127.0.0.1:9990 |
 | TLS | `server_tls_inh.cpp` | `client_tls_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_inh.cpp` | `client_udp_inh.cpp` | inheritance | 127.0.0.1:9990 |
 | UDP | `server_udp_comp.cpp` | `client_udp_comp.cpp` | composition | 127.0.0.1:9990 |
@@ -131,3 +133,11 @@ GET name
 ```
 
 The words are separated by spaces, quotation marks have no meaning.
+
+## WebSocket sample (`server_websocket_inh`)
+
+A small chat. Start the server, then open the file `client_websocket.html` in two browser windows.
+What you type in one of them appears in both.
+
+`SendTextToAll()` sends each message to every client. `OnWebSocketRequest()` reads the name from the
+path, keeps it in `Context::user_data`, and refuses web pages that are not from this computer.

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>asock chat</title>
+<style>
+  body { font-family: sans-serif; max-width: 40em; margin: 2em auto; padding: 0 1em; }
+  #log { border: 1px solid #999; height: 20em; overflow-y: auto; padding: 0.5em; white-space: pre-wrap; }
+  form { display: flex; gap: 0.5em; margin-top: 0.5em; }
+  #text { flex: 1; }
+</style>
+</head>
+<body>
+<h1>asock chat</h1>
+<div id="log"></div>
+<form id="form">
+  <input id="text" autocomplete="off" placeholder="message" autofocus>
+  <button>Send</button>
+  <button type="button" id="close">Close</button>
+</form>
+<script>
+const log = document.getElementById("log");
+const text = document.getElementById("text");
+function print(line) {
+  log.textContent += line + "\n";
+  log.scrollTop = log.scrollHeight;
+}
+const name = "user" + Math.floor(Math.random() * 1000);
+const socket = new WebSocket("ws://127.0.0.1:9990/chat?name=" + name);
+socket.onopen = () => print("* connected as " + name);
+socket.onmessage = (event) => print(event.data);
+socket.onclose = (event) => print("* closed, code " + event.code);
+document.getElementById("form").onsubmit = (event) => {
+  event.preventDefault();
+  socket.send(text.value);
+  text.value = "";
+};
+document.getElementById("close").onclick = () => socket.close(1000);
+</script>
+</body>
+</html>

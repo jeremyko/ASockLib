@@ -32,6 +32,7 @@ set(SAMPLE_FILES
   server_tcp_stream.cpp
   server_udp_comp.cpp
   server_udp_inh.cpp
+  server_websocket_inh.cpp
   client_ipc_comp.cpp
   client_ipc_inh.cpp
   server_ipc_comp.cpp
