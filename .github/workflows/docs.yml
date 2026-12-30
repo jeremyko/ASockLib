@@ -1,4 +1,5 @@
 # Fails if a public function has no comment, or if a comment is wrong.
+# The pages of the master branch are published : https://jeremyko.github.io/ASockLib/
 name: Docs
 
 on:
@@ -35,5 +36,30 @@ jobs:
           OPTIONS: ${{ matrix.options }}
         run: |
           mkdir -p out/docs
-          { cat docs/Doxyfile; echo "$OPTIONS"; } | doxygen - 2>&1 | tee warnings.log
+          version=$(sed -nE 's/^ +VERSION ([0-9.]+)\r?$/\1/p' CMakeLists.txt)
+          { cat docs/Doxyfile; echo "PROJECT_NUMBER = $version"; echo "$OPTIONS"; } | doxygen - 2>&1 | tee warnings.log
           test ! -s warnings.log
+      - name: Keep the pages for publishing
+        if: matrix.name == 'linux' && github.ref == 'refs/heads/master'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: out/docs/html
+
+  # Needs this setting of the repository : Settings, Pages, Source "GitHub Actions".
+  publish:
+    needs: docs
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+    steps:
+      - name: Publish the pages
+        id: deployment
+        uses: actions/deploy-pages@v5
