@@ -11,6 +11,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_buffer.hpp` | `CumBuffer`, the circular receive buffer |
 | `internal/asock_address.hpp` | `ResolveHost()`, `AddressConnector`, address texts: host names, IPv4 and IPv6 for all platforms |
 | `internal/asock_socket_option.hpp` | `SocketOption`, and `ASockOptionBase`: the functions for socket options for all platforms |
+| `internal/asock_reconnect.hpp` | `ReconnectWait`: how long a client waits before it connects again |
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
@@ -70,6 +71,9 @@ and to the next one if nothing has happened for 250 ms or if one has failed, wit
 the others. This matters on Windows: `localhost` is `::1` first, and a refused connection is
 reported only after 2 seconds.
 
+`Disconnect()` can be called while a client is connecting. It sets `is_stop_requested_`, and
+everything that waits (looking up a name, connecting, the handshake of TLS) checks this every 10 ms.
+
 A server socket with an IPv6 address always gets `IPV6_V6ONLY = 0`. The default is 1 on windows
 and 0 on Linux and macOS. Its IPv4 clients have IPv4-mapped IPv6 addresses (RFC 4291),
 `GetAddressText()` removes the prefix of these.
@@ -77,6 +81,27 @@ and 0 on Linux and macOS. Its IPv4 clients have IPv4-mapped IPv6 addresses (RFC 
 `Context::client_addr` is set when a client is accepted, and by every datagram that is received.
 It is not cleared when the connection ends: the disconnected callback may still ask for it.
 `udp_remote_addr` is the same memory, for programs that were written before.
+
+## Life of a client
+
+`ConnectToServer()` runs in the thread of the user. It calls `TryConnect()`, which connects and ends
+with `StartConnection()`: from then on, `is_connected_` is true. Then it starts the client thread and
+waits until `OnConnectedToServer()` has returned.
+
+The client thread invokes `OnConnectedToServer()` and handles the events in `HandleConnection()`. If
+the connection is lost, it ends. With `SetAutoReconnect()`, `Reconnect()` waits and calls
+`TryConnect()` again and again in the same thread. So one thread does everything for a client, and
+`TryConnect()` must not assume that it runs in the thread of the user.
+
+- **Sending during `OnConnectedToServer()`:** `is_connected_callback_running_` is set together with
+  `is_connected_`, both with the `ctx_lock`. `IsUsable()` then only allows the client thread to send.
+- **`Disconnect()` at the same moment:** it sets `is_stop_requested_` first and then resets
+  `is_connected_`. `StartConnection()` does it the other way round: it sets `is_connected_` and then
+  checks `is_stop_requested_`. So one of them always notices the other one.
+- **`disconnect_lock_`** is held while the thread of the user is connecting, so `Disconnect()` of
+  another thread does not close a socket that is still being used.
+- **Socket options** that are set while the client is connecting are applied by `StartConnection()`,
+  see `is_option_changed_`.
 
 ## Socket options
 
@@ -187,8 +212,8 @@ and sends the encrypted data in the same way as unencrypted data.
 - **Server handshake:** the client is in `TlsHandshakeTable`, and the user does not know it.
   After the handshake, it gets its `connection_id` and `OnClientConnected()` is invoked.
   Clients that take too long are disconnected.
-- **Client handshake:** done by the thread that called `InitTlsClient()`, before the client
-  thread starts.
+- **Client handshake:** done by `TryConnect()`, before the user knows the connection. The first
+  time, this is the thread that called `InitTlsClient()`, later it is the client thread.
 
 `InitTls()`, `CreateTlsSession()` and `OnTlsHandshakeCompleted()` are the only connection
 between the base classes and TLS. Without TLS, `Context::tls` is null.

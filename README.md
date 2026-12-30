@@ -20,6 +20,7 @@ protocols like HTTP, see [Raw mode](#raw-mode-tcp-tls-ipc). For web pages, see
 - Raw mode for other protocols such as HTTP or Redis: only your bytes are sent (TCP, TLS, UDS).
   Messages with a delimiter or a length field are put together for you.
 - WebSocket server: the scripts of web pages can connect to your program (`ws://`, and `wss://` with TLS).
+- Clients can connect again by themselves if the connection is lost (TCP, TLS, UDS).
 - Socket options such as keep alive and `TCP_NODELAY`, with the same functions on all systems.
 - It performs buffering internally(TCP,UDS).
 - When all user data is received, the user-specified callback is called.
@@ -751,6 +752,44 @@ The added delay is at most: packets received at once x duration of your callback
 
 With 64 byte packets, 100 connections and 32 requests in flight, an echo server was
 12.2x (Linux) and 5.4x (Windows) faster. Measure your own case with [bench](bench/README.md).
+
+## Connecting again (TCP, TLS, IPC client)
+
+With `SetAutoReconnect()`, a client connects again by itself if the connection is lost:
+
+```cpp
+asock::ASockTcpClient client;
+client.SetKeepAlive(30, 5, 3);        // find out that the network was interrupted
+client.SetAutoReconnect(1000, 30000); // wait 1 second at first, 30 seconds at most
+client.SetCbOnConnectedToServer([&client] {
+    const std::string login = "login: me";
+    client.SendToServer(login.data(), login.size());
+});
+if (!client.InitTcpClient("chat.example.com", 9990)) {
+    std::cerr << client.GetLastErrMsg() << "\n";
+    return 1;
+}
+```
+
+- **After every try that fails, it waits twice as long** (exponential backoff): 1, 2, 4, 8, 16, and
+  then always 30 seconds. The times vary a little, up to a quarter less, so that the clients of a
+  server that was restarted do not come all at once. To always wait the same time, use the same
+  value twice. It goes on until it succeeds or you call `Disconnect()`.
+- **The first connection is not tried again.** If `InitTcpClient()` returns `false`, there may be a
+  mistake in the address or the certificate, and you decide what to do.
+- **`OnConnectedToServer()` is for what the server needs at the beginning of every connection**, for
+  example a login. It is called for the first connection too, and `InitTcpClient()` returns after
+  it. `SendToServer()` of all other threads returns `false` until it has returned, so nothing is
+  sent before the login. You do not need it if your messages do not depend on each other.
+  Do not wait for an answer in it: the answer is received afterwards.
+- **Data that was not sent yet is dropped**, and `SendToServer()` returns `false` while there is no
+  connection. ASock can not know what the server has handled already. If a message must arrive, let
+  the server confirm it, and send it again if necessary.
+- `OnDisconnectedFromServer()` is called every time the connection is lost. Call `Disconnect()`
+  there if the client should give up.
+- If the network is interrupted, nobody tells the client. [`SetKeepAlive()`](#socket-options) finds
+  out.
+- Without inheritance, use `SetCbOnConnectedToServer()` and `SetCbOnDisconnectedFromServer()`.
 
 ## Socket options
 

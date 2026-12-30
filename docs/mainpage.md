@@ -26,6 +26,7 @@ callback. If both are there, only the callback that was set is invoked.
 | `OnFileOffered()` | `SetCbOnFileOffered()` | the peer wants to send a file : where to save it, or refuse it |
 | `OnFileReceived()` | `SetCbOnFileReceived()` | a file that you accepted was saved, or it failed |
 | `OnFileSent()` | `SetCbOnFileSent()` | the result of a file that you have sent |
+| `OnConnectedToServer()` | `SetCbOnConnectedToServer()` | client: there is a new connection, the first one or a later one |
 | `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
 | `OnWebSocketRequest()` | `SetCbOnWebSocketRequest()` | WebSocket server: a client wants to connect, accept or refuse it |
 | `OnRecvedPong()` | `SetCbOnRecvedPong()` | WebSocket server: a client has answered a ping |
@@ -37,6 +38,11 @@ asock::ASockServerBase::SetServerThreadCount().
 
 Clients accept host names, IPv4 and IPv6 addresses. Servers accept IPv4 and IPv6 addresses,
 `"::"` is for both. asock::ASockServerBase::GetClientAddress() tells who the client is.
+
+## Connecting again
+
+asock::ASockClientBase::SetAutoReconnect() : the client connects again by itself if the connection is
+lost. `OnConnectedToServer()` is the place for a login.
 
 ## Socket options
 
