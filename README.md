@@ -778,11 +778,19 @@ if (!client.InitTcpClient("chat.example.com", 9990)) {
   value twice. It goes on until it succeeds or you call `Disconnect()`.
 - **The first connection is not tried again.** If `InitTcpClient()` returns `false`, there may be a
   mistake in the address or the certificate, and you decide what to do.
-- **`OnConnectedToServer()` is for what the server needs at the beginning of every connection**, for
-  example a login. It is called for the first connection too, and `InitTcpClient()` returns after
-  it. `SendToServer()` of all other threads returns `false` until it has returned, so nothing is
-  sent before the login. You do not need it if your messages do not depend on each other.
-  Do not wait for an answer in it: the answer is received afterwards.
+- **`OnConnectedToServer()` is called every time the client has connected to the server**: for the
+  first connection, and again after every reconnect. In the example above, it is the function given
+  to `SetCbOnConnectedToServer()`. It is the right place for a login, because every new connection
+  needs one.
+  - `SendToServer()` fails (returns `false`) if you call it before `OnConnectedToServer()`, or from
+    another thread while `OnConnectedToServer()` is still running. So the login is always the first
+    message that the server gets.
+  - **You must not wait for the answer of the server inside `OnConnectedToServer()`.** It would
+    never arrive: the client starts to receive only after `OnConnectedToServer()` has returned. A
+    short message like the login can be sent there. The answer is then given to
+    `OnRecvedCompleteData()`, like all other messages.
+  - You do not have to use it. If there is nothing to do after connecting, leave it out: the client
+    connects again anyway.
 - **Data that was not sent yet is dropped**, and `SendToServer()` returns `false` while there is no
   connection. ASock can not know what the server has handled already. If a message must arrive, let
   the server confirm it, and send it again if necessary.

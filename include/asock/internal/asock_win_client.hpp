@@ -981,14 +981,16 @@ protected :
     std::function<void()> cb_on_connected_to_server_ {nullptr} ;
     std::function<void()> cb_on_disconnected_from_server_ {nullptr} ;
     /// @endcond
-    /// Inheritance usage : override this to be notified of every new connection. This is the first
-    /// one, and with SetAutoReconnect() also all others. TCP, TLS, IPC only.
-    /// Do here what the server needs at the beginning of every connection, for example a login :
-    /// SendToServer() of all other threads returns false until this has returned, so nothing is
-    /// sent before your data. InitTcpClient() returns after that too.
-    /// Invoked by the client thread. Do not wait for an answer here : it is received after this has
-    /// returned. If you call Disconnect() here, the client gives up, and InitTcpClient() returns
-    /// false.
+    /// Inheritance usage : override this to be notified every time the client has connected. This
+    /// is the first connection, and with SetAutoReconnect() every later one. TCP, TLS, IPC only.
+    /// This is the place for a login : SendToServer() returns false if it is called before this
+    /// function, or by another thread while this function is running. So your data is the first
+    /// that the server gets. InitTcpClient() returns after this function has returned.
+    /// You must not wait for the answer of the server inside this function : it would never arrive,
+    /// because the client starts to receive only after this function has returned. A short message
+    /// like the login can be sent here. The answer is given to OnRecvedCompleteData().
+    /// Invoked by the client thread. If you call Disconnect() here, the client gives up, and
+    /// InitTcpClient() returns false.
     virtual void  OnConnectedToServer() {}
     /// Inheritance usage : override this to be notified if the connection is lost.
     /// Invoked by the client thread if the server closed the connection or an error occurred,
