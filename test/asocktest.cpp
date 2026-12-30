@@ -65,6 +65,15 @@ class Client : public Base {
     }
 };
 
+////////////////////////////////////////////////////////////////////////////////
+// Returns as soon as the client has received something, at the latest after 5 seconds.
+template <typename ClientT>
+void WaitForAnswer(ClientT& client) {
+    for (int waited_ms = 0; waited_ms < 5000 && client.GetSvrRes().empty(); waited_ms += 5) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 TEST(AllTest, SendRecv) {
 	std::string test_msg(25, 'x');
@@ -74,7 +83,7 @@ TEST(AllTest, SendRecv) {
 	EXPECT_TRUE(serverTcp1.RunTcpServer("127.0.0.1", 9990, INSUFFICIENT_BUFFER_SIZE));
 	EXPECT_TRUE(clientTcp1.InitTcpClient("127.0.0.1", 9990, 3, INSUFFICIENT_BUFFER_SIZE));
     EXPECT_TRUE(clientTcp1.SendToServer(test_msg.c_str(), test_msg.length()));
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	WaitForAnswer(clientTcp1);
 	ASOCK_LOG("BUF ==> svr : [" << serverTcp1.GetCliMsg() << " len : " << serverTcp1.GetCliMsg().length()<<"]");
 	ASOCK_LOG("    ==> cli : [" << clientTcp1.GetSvrRes() << " len : " << clientTcp1.GetSvrRes().length()<<"]");
     EXPECT_EQ(serverTcp1.GetCliMsg(), test_msg);
@@ -87,7 +96,7 @@ TEST(AllTest, SendRecv) {
 	EXPECT_TRUE(serverTcp2.RunTcpServer("127.0.0.1", 9990));
 	EXPECT_TRUE(clientTcp2.InitTcpClient("127.0.0.1", 9990));
 	EXPECT_TRUE(clientTcp2.SendToServer(test_msg.c_str(),test_msg.length()));
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	WaitForAnswer(clientTcp2);
 	ASOCK_LOG( "TCP ==> svr : [" << serverTcp2.GetCliMsg() << " len : " << serverTcp2.GetCliMsg().length() <<"]");
 	ASOCK_LOG( "    ==> cli : [" << clientTcp2.GetSvrRes() << " len : " << clientTcp2.GetSvrRes().length() <<"]");
     EXPECT_EQ(serverTcp2.GetCliMsg(), test_msg);
@@ -100,7 +109,7 @@ TEST(AllTest, SendRecv) {
     EXPECT_TRUE(serverUdp.RunUdpServer("127.0.0.1", 9990, BUFFER_SIZE));
 	EXPECT_TRUE(clientUdp.InitUdpClient("127.0.0.1", 9990, BUFFER_SIZE));
 	EXPECT_TRUE(clientUdp.SendToServer(test_msg.c_str(), test_msg.length()));
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	WaitForAnswer(clientUdp);
 	ASOCK_LOG("UDP ==> svr : [" << serverUdp.GetCliMsg() << " len : " << serverUdp.GetCliMsg().length()<<"]");
 	ASOCK_LOG("    ==> cli : [" << clientUdp.GetSvrRes() << " len : " << clientUdp.GetSvrRes().length()<<"]");
     EXPECT_EQ(serverUdp.GetCliMsg(), test_msg);
@@ -113,7 +122,7 @@ TEST(AllTest, SendRecv) {
     EXPECT_TRUE(serverIpc.RunIpcServer(TEST_IPC_PATH));
 	EXPECT_TRUE(clientIpc.InitIpcClient(TEST_IPC_PATH));
     EXPECT_TRUE(clientIpc.SendToServer(test_msg.c_str(), test_msg.length()));
-	std::this_thread::sleep_for(std::chrono::milliseconds(100)); 
+	WaitForAnswer(clientIpc);
 	ASOCK_LOG( "IPC ==> svr : [" << serverIpc.GetCliMsg() << " len : "<< serverIpc.GetCliMsg().length() <<"]");
 	ASOCK_LOG( "    ==> cli : [" << clientIpc.GetSvrRes() << " len : "<< clientIpc.GetSvrRes().length() <<"]");
     EXPECT_EQ(serverIpc.GetCliMsg(), test_msg);
