@@ -413,17 +413,25 @@ void CloseSocket(asock::SOCKET_T sock) {
 // Listens, but never answers.
 class SilentListener {
   public:
-    SilentListener() : sock_(socket(AF_INET, SOCK_STREAM, 0)) {
+    // wanted_port 0 : any free port
+    explicit SilentListener(unsigned short wanted_port = 0)
+        : sock_(socket(AF_INET, SOCK_STREAM, 0)) {
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        EXPECT_EQ(bind(sock_, (const sockaddr*)&addr, sizeof(addr)), 0); // any free port
+        addr.sin_port = htons(wanted_port);
+        if (wanted_port != 0) { // a server has used it just before
+            int on = 1;
+            setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+        }
+        EXPECT_EQ(bind(sock_, (const sockaddr*)&addr, sizeof(addr)), 0);
         EXPECT_EQ(listen(sock_, 5), 0);
         asock::SOCKLEN_T len = sizeof(addr);
         EXPECT_EQ(getsockname(sock_, (sockaddr*)&addr, &len), 0);
         port = ntohs(addr.sin_port);
     }
     ~SilentListener() { CloseSocket(sock_); }
+    asock::SOCKET_T Accept() { return accept(sock_, nullptr, nullptr); }
     unsigned short port {0};
   private:
     asock::SOCKET_T sock_;
@@ -1065,6 +1073,60 @@ TEST_F(TlsSocketTest, ClientRefusesExpiredCertificate) {
     options.is_verify_server = false;
     EXPECT_TRUE(client.InitTlsClient(LOCAL_IP, port_, options)) << client.GetLastErrMsg();
     client.Disconnect();
+}
+
+// Every new connection has its own handshake, and the certificate is verified again.
+TEST_F(TlsSocketTest, AutoReconnect) {
+    EchoServer echo;
+    Run(echo);
+    Client peer;
+    std::atomic<int> connected_cnt{0};
+    peer.client.SetCbOnConnectedToServer([&] {
+        EXPECT_TRUE(peer.client.SendToServer("login", 5));
+        connected_cnt++;
+    });
+    ASSERT_TRUE(peer.client.SetAutoReconnect(10, 50));
+    ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()))
+        << peer.client.GetLastErrMsg();
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == 1; }));
+
+    echo.server.StopServer();
+    ASSERT_TRUE(echo.server.RunTlsServer(LOCAL_IP, port_, ServerOptions("expired")))
+        << echo.server.GetLastErrMsg();
+    EXPECT_TRUE(WaitFor([&] {
+        return peer.client.GetLastErrMsg().find("expired") != std::string::npos;
+    })) << peer.client.GetLastErrMsg();
+    EXPECT_FALSE(peer.client.IsConnected());
+    EXPECT_FALSE(peer.client.SendToServer("lost", 4));
+    EXPECT_EQ(connected_cnt, 1);
+    EXPECT_EQ(echo.connected_cnt, 1);
+
+    echo.server.StopServer();
+    ASSERT_TRUE(echo.server.RunTlsServer(LOCAL_IP, port_, ServerOptions("cert")))
+        << echo.server.GetLastErrMsg();
+    EXPECT_TRUE(WaitFor([&] { return peer.client.IsConnected(); }));
+    EXPECT_TRUE(peer.client.SendToServer("hello", 5));
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == 3; }));
+    peer.client.Disconnect();
+    EXPECT_EQ(connected_cnt, 2);
+    EXPECT_EQ(peer.received, (std::vector<std::string>{"login", "login", "hello"}));
+}
+
+TEST_F(TlsSocketTest, DisconnectDuringTheHandshakeOfReconnecting) {
+    EchoServer echo;
+    Run(echo);
+    Client peer;
+    ASSERT_TRUE(peer.client.SetAutoReconnect(1, 1));
+    ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions(), 60))
+        << peer.client.GetLastErrMsg();
+    echo.server.StopServer();
+    ASSERT_TRUE(WaitFor([&] { return peer.is_disconnected.load(); }));
+    SilentListener listener(port_);
+    const asock::SOCKET_T sock = listener.Accept(); // the client waits for the handshake now
+    const auto start = std::chrono::steady_clock::now();
+    peer.client.Disconnect();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    CloseSocket(sock);
 }
 
 TEST_F(TlsSocketTest, PlainClientIsDisconnected) {

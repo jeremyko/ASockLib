@@ -25,6 +25,7 @@ SOFTWARE.
 #ifndef ASOCKADDRESS_HPP
 #define ASOCKADDRESS_HPP
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -51,6 +52,8 @@ const SOCKET_T NO_SOCKET = static_cast<SOCKET_T>(-1);
 // tried too, without giving up the first one (RFC 8305, "happy eyeballs"). Windows for example
 // needs 2 seconds to find out that nobody listens on ::1, the first address of localhost.
 const int NEXT_ADDRESS_DELAY_MS = 250;
+// A client that is connecting finds out after this time (at most) that Disconnect() was called.
+const int STOP_CHECK_INTERVAL_MS = 10;
 
 //-----------------------------------------------------------------------------
 // flags : see getaddrinfo(). returns 0 or its error.
@@ -140,11 +143,13 @@ inline bool GetAddressText(const SocketAddress& address, std::string* ip, int* p
 //-----------------------------------------------------------------------------
 // Finds the addresses of a server, the best one first.
 // get_error_text : makes a text of an error of getaddrinfo().
-// returns false if there is none, or if the time is over
+// is_cancelled   : asked again and again while waiting, may be empty.
+// returns false if there is none, if the time is over, or if it was cancelled
 inline bool ResolveHost(const std::string& host, int port,
                         const std::chrono::steady_clock::time_point& deadline,
                         const std::function<std::string(int)>& get_error_text,
-                        std::vector<SocketAddress>* addresses, std::string* err_msg) {
+                        std::vector<SocketAddress>* addresses, std::string* err_msg,
+                        const std::function<bool()>& is_cancelled = nullptr) {
     SocketAddress address;
     if (ParseIp(host, port, &address)) {
         addresses->push_back(address);
@@ -181,9 +186,17 @@ inline bool ResolveHost(const std::string& host, int port,
         *err_msg = "thread start error [" + std::string(e.what()) + "]";
         return false;
     }
-    if (future.wait_until(deadline) != std::future_status::ready) {
-        *err_msg = "connect timeout [looking up " + host + "]";
-        return false;
+    const std::chrono::milliseconds interval(STOP_CHECK_INTERVAL_MS);
+    while (future.wait_until((std::min)(deadline, std::chrono::steady_clock::now() + interval)) !=
+           std::future_status::ready) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            *err_msg = "connect timeout [looking up " + host + "]";
+            return false;
+        }
+        if (is_cancelled && is_cancelled()) {
+            *err_msg = "connect cancelled [looking up " + host + "]";
+            return false;
+        }
     }
     const Result result = future.get();
     if (result.error != 0 || result.addresses.empty()) {
@@ -207,14 +220,17 @@ public :
             CloseSocket(attempt.sock);
         }
     }
-    // prepare : must make the socket non-blocking.
-    // returns NO_SOCKET if all addresses failed (see errors), or if the time is over
+    // prepare      : must make the socket non-blocking.
+    // is_cancelled : asked again and again while waiting, may be empty.
+    // returns NO_SOCKET if all addresses failed (see errors), if the time is over, or if it was
+    // cancelled
     SOCKET_T Connect(const std::vector<SocketAddress>& addresses,
                      const std::chrono::steady_clock::time_point& deadline,
-                     const std::function<bool(SOCKET_T)>& prepare) {
+                     const std::function<bool(SOCKET_T)>& prepare,
+                     const std::function<bool()>& is_cancelled = nullptr) {
         size_t next = 0;
         std::chrono::steady_clock::time_point next_start = std::chrono::steady_clock::now();
-        while (true) {
+        while (!is_cancelled || !is_cancelled()) {
             if (next < addresses.size() &&
                 (attempts_.empty() || std::chrono::steady_clock::now() >= next_start)) {
                 next_start = std::chrono::steady_clock::now() +
@@ -246,6 +262,7 @@ public :
                 next_start = std::chrono::steady_clock::now(); // do not wait for the next one
             }
         }
+        return NO_SOCKET;
     }
 
 private :
@@ -297,7 +314,8 @@ private :
         const Attempt attempt = {address, sock, 0};
         attempts_.push_back(attempt); // poll() reports it too if it is connected already
     }
-    // Waits until something has happened. returns the number of sockets with a result
+    // Waits until something has happened, but only for a short time : the caller tries again.
+    // returns the number of sockets with a result
     int Wait(const std::chrono::steady_clock::time_point& until) {
         std::vector<struct pollfd> polls(attempts_.size());
         for (size_t i = 0; i < polls.size(); i++) {
@@ -307,7 +325,8 @@ private :
         }
         const long long wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   until - std::chrono::steady_clock::now()).count() + 1;
-        const int timeout_ms = wait_ms > 0 ? static_cast<int>(wait_ms) : 0;
+        const int timeout_ms = wait_ms < 0 ? 0 : wait_ms > STOP_CHECK_INTERVAL_MS ?
+                               STOP_CHECK_INTERVAL_MS : static_cast<int>(wait_ms);
 #ifdef WIN32
         const int ready_cnt = WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), timeout_ms);
 #else

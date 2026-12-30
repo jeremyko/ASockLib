@@ -37,7 +37,12 @@ SOFTWARE.
 #include <errno.h>
 #include <sys/time.h>
 #include <chrono>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <vector>
 #include "asock_nix_base.hpp"
+#include "asock_reconnect.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
@@ -69,6 +74,50 @@ public :
     }
 
     //-------------------------------------------------------------------------
+    /// Composition usage : sets the callback for new connections.
+    /// It is invoked instead of OnConnectedToServer(), see there for the details.
+    /// Call this before connecting.
+    /// @return false if cb is null
+    bool SetCbOnConnectedToServer(std::function<void()> cb) {
+        //for composition usage
+        if(cb != nullptr) {
+            cb_on_connected_to_server_ = cb;
+        } else {
+            err_msg_ = "callback is null";
+            return false;
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
+    /// TCP, TLS, IPC only. The client connects again by itself if the connection is lost.
+    /// Off by default : then only OnDisconnectedFromServer() is invoked.
+    ///  - It waits for min_wait_ms before the first try. After every try that fails, it waits twice
+    ///    as long as before, but not longer than max_wait_ms. The times vary a little (up to a
+    ///    quarter less) : the clients of a server that was restarted should not come all at once.
+    ///  - It tries until it succeeds, or until you call Disconnect(). Then OnConnectedToServer() is
+    ///    invoked. GetLastErrMsg() tells why the last try failed.
+    ///  - Until then, SendToServer() returns false. Data that was still waiting to be sent is
+    ///    dropped : asock does not know what the server has handled already.
+    ///  - The first connection is yours : if InitTcpClient() (or the function of the other
+    ///    clients) fails, it returns false and nothing is tried again.
+    ///  - If the network is interrupted, nobody tells the client that the connection is lost. Use
+    ///    SetKeepAlive() to find out.
+    ///
+    /// Call this before connecting.
+    /// @param min_wait_ms  milliseconds, at least 1
+    /// @param max_wait_ms  milliseconds, at least min_wait_ms. The same value : it does not wait
+    ///        longer after every try.
+    /// @return false if a value is invalid
+    bool SetAutoReconnect(int min_wait_ms=1000, int max_wait_ms=30000) {
+        if(!reconnect_wait_.SetRange(min_wait_ms, max_wait_ms)) {
+            err_msg_ = "reconnect wait time is invalid";
+            return false;
+        }
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     /// Sends one packet to the server.
     /// Can be called by any thread, also within the callbacks. Does not wait : what the system
     /// can not take now is sent later, in the same order.
@@ -78,11 +127,12 @@ public :
     ///         much data is waiting (see SetMaxPendingSendSize()).
     ///         true does not mean that the server received it.
     bool SendToServer (const char* data, size_t len) {
-        if ( !is_connected_ ) {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if ( !IsUsable() ) {
             err_msg_ = "not connected";
             return false;
         }
-        return SendData(&client_ctx_, data, len);
+        return SendDataLocked(&client_ctx_, data, len);
     }
 
     //-------------------------------------------------------------------------
@@ -111,6 +161,10 @@ public :
             return false;
         }
         std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        if (!IsUsable()) {
+            err_msg_ = "send error [not connected]";
+            return false;
+        }
         return AddFileToSend(&client_ctx_, file);
     }
 
@@ -124,7 +178,9 @@ public :
     //-------------------------------------------------------------------------
     /// The socket of this client, for example to set an option.
     /// Do not close it, and do not send or receive with it.
+    /// SetAutoReconnect() : every connection has another socket.
     SOCKET_T  GetSocket () {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
         return  client_ctx_.socket ; 
     }
 
@@ -152,7 +208,7 @@ public :
     //-------------------------------------------------------------------------
     /// Is the client connected?
     bool IsConnected() {
-        if (is_connected_ && is_client_thread_running_) {
+        if (IsUsable() && is_client_thread_running_) {
             return true;
         }
         return false;
@@ -162,9 +218,12 @@ public :
     /// Disconnects from the server and waits for the client thread to terminate.
     /// Data that is still waiting to be sent is dropped. OnDisconnectedFromServer() is not
     /// invoked. The client can connect again afterwards.
+    /// If the client is just connecting, it gives up : InitTcpClient() of another thread returns
+    /// false, and SetAutoReconnect() does not go on.
     /// If this is called within a callback (= client thread), the thread exits
     /// after the callback returns.
     void Disconnect() {
+        is_stop_requested_ = true; // must be the first, see StartConnection()
         is_connected_ = false;
         client_ctx_.is_connected = false;
         if(client_thread_id_ == std::this_thread::get_id()) {
@@ -179,13 +238,23 @@ public :
 
 private :
     /// @cond INTERNAL
-    // nullptr : OnDisconnectedFromServer() is invoked instead.
+    // nullptr : OnConnectedToServer(), OnDisconnectedFromServer() are invoked instead.
+    std::function<void()> cb_on_connected_to_server_ {nullptr} ;
     std::function<void()> cb_on_disconnected_from_server_ {nullptr} ;
     /// @endcond
+    /// Inheritance usage : override this to be notified of every new connection. This is the first
+    /// one, and with SetAutoReconnect() also all others. TCP, TLS, IPC only.
+    /// Do here what the server needs at the beginning of every connection, for example a login :
+    /// SendToServer() of all other threads returns false until this has returned, so nothing is
+    /// sent before your data. InitTcpClient() returns after that too.
+    /// Invoked by the client thread. Do not wait for an answer here : it is received after this has
+    /// returned. If you call Disconnect() here, the client gives up, and InitTcpClient() returns
+    /// false.
+    virtual void  OnConnectedToServer() {}
     /// Inheritance usage : override this to be notified if the connection is lost.
     /// Invoked by the client thread if the server closed the connection or an error occurred,
-    /// but not if you called Disconnect(). To connect again, use another thread : this one ends
-    /// after the callback has returned.
+    /// but not if you called Disconnect(). To connect again, use SetAutoReconnect(), or another
+    /// thread : without SetAutoReconnect(), this one ends after the callback has returned.
     virtual void  OnDisconnectedFromServer() {}
     /// @cond INTERNAL
 
@@ -205,7 +274,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
-    // The client thread must not be running.
+    // No other thread may be using the connection : the client thread calls this, or it has ended.
     // Releases everything that belongs to the connection.
     void CloseClient() {
         CloseSocket();
@@ -232,8 +301,9 @@ private :
     }
 
     //-------------------------------------------------------------------------
-    // The connection is established : starts the thread that receives, and sends what is waiting.
-    bool RunClientThread(){
+    // Connected, and the handshake of TLS is completed : from now on, the connection can be used.
+    // returns false if it failed, or if Disconnect() was called
+    bool StartConnection() {
 #ifdef __APPLE__
         kq_events_ptr_ = new struct kevent;
         memset(kq_events_ptr_, 0x00, sizeof(struct kevent) );
@@ -253,23 +323,60 @@ private :
             err_msg_ = "epoll create error ["  + std::string(strerror(errno)) + "]";
             return false;
         }
-        // RunClientThread
         if(!ControlEpoll( &client_ctx_, EPOLLIN  , EPOLL_CTL_ADD )) {
             return false;
         }
 #endif
-        // Set these before the thread starts : it may finish immediately.
-        client_ctx_.is_connected = true;
-        is_connected_ = true;
-        is_client_thread_running_ = true;
-        client_thread_ = std::thread(&ASockClientBase::ClientThreadRoutine, this);
+        {//lock scope
+            std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+            if (is_option_changed_ && !ApplySocketOptions(client_ctx_.socket, socket_options_)) {
+                return false;
+            }
+            is_connected_callback_running_ = sock_usage_ != SOCK_USAGE_UDP_CLIENT;
+            client_ctx_.is_connected = true;
+            is_connected_ = true;
+        }
+        if (is_stop_requested_) { // Disconnect() may have reset them already
+            client_ctx_.is_connected = false;
+            is_connected_ = false;
+            return false;
+        }
         return true;
     }
 
     //-------------------------------------------------------------------------
-    // The client thread. It ends if the connection is lost, or if Disconnect() was called.
-    void ClientThreadRoutine(){
+    // Starts the client thread, and waits until OnConnectedToServer() has returned.
+    // returns false if Disconnect() was called meanwhile
+    bool RunClientThread() {
+        const std::shared_ptr<std::promise<bool>> promise = std::make_shared<std::promise<bool>>();
+        std::future<bool> is_usable = promise->get_future();
+        is_client_thread_running_ = true; // before the thread starts : it may finish immediately
+        client_thread_ = std::thread(&ASockClientBase::ClientThreadRoutine, this, promise);
+        return is_usable.get();
+    }
+
+    //-------------------------------------------------------------------------
+    // The client thread. It ends if Disconnect() was called, or if the connection is lost and
+    // SetAutoReconnect() is not used.
+    // is_usable : gets the result of the first connection, see RunClientThread()
+    void ClientThreadRoutine(const std::shared_ptr<std::promise<bool>>& is_usable) {
         client_thread_id_ = std::this_thread::get_id();
+        InvokeServerConnectedHandler();
+        is_usable->set_value(is_connected_);
+        HandleConnection();
+        while (Reconnect()) {
+            InvokeServerConnectedHandler();
+            HandleConnection();
+        }
+        is_client_thread_running_ = false;
+        client_thread_id_ = std::thread::id();
+        ASOCK_DBG_LOG("client thread exited");
+    }
+
+    //-------------------------------------------------------------------------
+    // Handles the events of the connection, until it is lost or Disconnect() was called.
+    void HandleConnection() {
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         // Data that arrived together with the end of the handshake : no event reports it.
         bool is_ok = client_ctx_.tls == nullptr || HandleDecryptedData(&client_ctx_);
         while(is_connected_ && is_ok) {
@@ -278,13 +385,28 @@ private :
         // is_connected_ is false here if Disconnect() was called by the user.
         bool is_closed_by_user = !is_connected_.exchange(false);
         CloseSocket();
+        reconnect_wait_.OnConnectionLost(std::chrono::steady_clock::now() - start);
         if(!is_closed_by_user) {
             FailFiles(&client_ctx_);
             InvokeServerDisconnectedHandler();
         }
-        is_client_thread_running_ = false;
-        client_thread_id_ = std::thread::id();
-        ASOCK_DBG_LOG("client thread exited");
+    }
+
+    //-------------------------------------------------------------------------
+    // The connection was lost : tries again and again to connect, see SetAutoReconnect().
+    // returns false if the client thread must end
+    bool Reconnect() {
+        if (!reconnect_wait_.IsUsed() || sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+            return false;
+        }
+        CloseClient();
+        while (reconnect_wait_.Wait(is_stop_requested_)) {
+            if (TryConnect()) {
+                return true;
+            }
+            CloseClient();
+        }
+        return false;
     }
 
     //-------------------------------------------------------------------------
@@ -348,6 +470,19 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // From now on, the user knows this connection. Other threads may use it after the callback.
+    void InvokeServerConnectedHandler() {
+        if (is_connected_ && sock_usage_ != SOCK_USAGE_UDP_CLIENT) {
+            if (cb_on_connected_to_server_ != nullptr) {
+                cb_on_connected_to_server_();
+            } else {
+                OnConnectedToServer();
+            }
+        }
+        is_connected_callback_running_ = false;
+    }
+
+    //-------------------------------------------------------------------------
     // The connection was lost. Not invoked if the user called Disconnect().
     void InvokeServerDisconnectedHandler() {
         if(cb_on_disconnected_from_server_!=nullptr) {
@@ -371,6 +506,12 @@ protected :
     // To find out if a function is called within a callback. Empty : no thread
     std::atomic<std::thread::id> client_thread_id_ {std::thread::id()};
     std::mutex  disconnect_lock_ ; // several threads may call Disconnect() at once
+    std::atomic<bool> is_stop_requested_ {false}; // Disconnect() was called : do not connect again
+    // OnConnectedToServer() is running : only the client thread may send, see IsUsable()
+    std::atomic<bool> is_connected_callback_running_ {false};
+    // SetSocketOption() was called after TakeSocketOptions(). Needs ctx_lock.
+    bool is_option_changed_ {false};
+    ReconnectWait reconnect_wait_; // see SetAutoReconnect()
 
     //-------------------------------------------------------------------------
     // See ASockOptionBase.
@@ -380,6 +521,7 @@ protected :
             !ApplySocketOptions(client_ctx_.socket, options)) {
             return false;
         }
+        is_option_changed_ = true;
         KeepSocketOptions(options);
         return true;
     }
@@ -393,16 +535,26 @@ protected :
             return false;
         }
         Disconnect();
+        is_stop_requested_ = false;
+        reconnect_wait_.Reset();
         return true;
     }
 
     //-------------------------------------------------------------------------
     // Connects to the server that the derived class has set, and starts the client thread.
-    // If it fails, everything is released again. IPC : client_ctx_.socket must be created before.
+    // If it fails, everything is released again.
     bool ConnectToServer() {
-        if(!TryConnect()) {
-            CloseClient();
-            is_connected_ = false;
+        bool is_ok = false;
+        {//lock scope
+            // Disconnect() of another thread waits until the client does not try any more.
+            std::lock_guard<std::mutex> lock(disconnect_lock_);
+            is_ok = TryConnect() && RunClientThread();
+        }
+        if (!is_ok) {
+            if (is_stop_requested_) {
+                err_msg_ = "connect error [Disconnect() was called]";
+            }
+            Disconnect();
             return false;
         }
         return true;
@@ -410,15 +562,41 @@ protected :
 
 private :
     //-------------------------------------------------------------------------
+    // May this thread use the connection? While OnConnectedToServer() is running, only that
+    // callback may : what it sends must be the first.
+    bool IsUsable() {
+        return is_connected_ && (!is_connected_callback_running_ ||
+                                 client_thread_id_ == std::this_thread::get_id());
+    }
+
+    //-------------------------------------------------------------------------
+    // The options for the socket that is created now.
+    std::vector<SocketOption> TakeSocketOptions() {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        is_option_changed_ = false;
+        return socket_options_;
+    }
+
+    //-------------------------------------------------------------------------
+    // Another thread may call GetSocket() meanwhile.
+    void KeepSocket(SOCKET_T sock) {
+        std::lock_guard<std::mutex> lock(client_ctx_.ctx_lock);
+        client_ctx_.socket = sock;
+    }
+
+    //-------------------------------------------------------------------------
     // TCP, UDP only. Finds the addresses of the server and creates client_ctx_.socket.
     // TCP : it is connected already. UDP : nobody knows which address answers, so an IPv4 one is
     // preferred, for servers that do not use IPv6.
-    bool OpenSocket(const std::chrono::steady_clock::time_point& deadline) {
+    // options : for TCP, they must be set before connecting
+    bool OpenSocket(const std::chrono::steady_clock::time_point& deadline,
+                    const std::vector<SocketOption>& options) {
         std::vector<SocketAddress> addresses;
         std::string err_msg;
         if (!ResolveHost(server_ip_, server_port_, deadline,
                          [](int error) { return std::string(gai_strerror(error)); },
-                         &addresses, &err_msg)) {
+                         &addresses, &err_msg,
+                         [this] { return is_stop_requested_.load(); })) {
             err_msg_ = err_msg;
             return false;
         }
@@ -430,20 +608,20 @@ private :
                     break;
                 }
             }
-            client_ctx_.socket = socket(udp_server_addr_.v4.sin_family, SOCK_DGRAM, 0);
+            KeepSocket(socket(udp_server_addr_.v4.sin_family, SOCK_DGRAM, 0));
             return true; // the caller checks it
         }
         AddressConnector connector;
         std::string option_err_msg;
-        client_ctx_.socket = connector.Connect(addresses, deadline,
-                                               [this, &option_err_msg](SOCKET_T sock) {
+        KeepSocket(connector.Connect(addresses, deadline,
+                                     [this, &options, &option_err_msg](SOCKET_T sock) {
             DisableSigPipe(sock);
-            if (!ApplySocketOptions(sock, socket_options_)) {
+            if (!ApplySocketOptions(sock, options)) {
                 option_err_msg = GetLastErrMsg();
                 return false;
             }
             return SetSocketNonBlocking(sock);
-        });
+        }, [this] { return is_stop_requested_.load(); }));
         if (client_ctx_.socket != NO_SOCKET) {
             return true;
         }
@@ -471,7 +649,10 @@ private :
     bool TryConnect() {
         const std::chrono::steady_clock::time_point deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
-        if( sock_usage_ != SOCK_USAGE_IPC_CLIENT && !OpenSocket(deadline)) {
+        const std::vector<SocketOption> options = TakeSocketOptions();
+        if( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
+            KeepSocket(socket(AF_UNIX,SOCK_STREAM,0));
+        } else if( !OpenSocket(deadline, options)) {
             return false;
         }
         if( client_ctx_.socket < 0 ) {
@@ -490,7 +671,7 @@ private :
         }
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
-            if(!ApplySocketOptions(client_ctx_.socket, socket_options_)) {
+            if(!ApplySocketOptions(client_ctx_.socket, options)) {
                 return false;
             }
             result = connect(client_ctx_.socket,(SOCKADDR*)&ipc_conn_addr_,
@@ -499,7 +680,7 @@ private :
             result = 0; // see OpenSocket()
         } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
             if(!SetSockoptSndRcvBufUdp(client_ctx_.socket) ||
-               !ApplySocketOptions(client_ctx_.socket, socket_options_)) {
+               !ApplySocketOptions(client_ctx_.socket, options)) {
                 return false;
             }
             result = connect(client_ctx_.socket,(SOCKADDR*)&udp_server_addr_,
@@ -515,15 +696,14 @@ private :
             }
         }
         if (result == 0) {
-            return StartTls(deadline) && RunClientThread();
+            return StartTls(deadline) && StartConnection();
         }
         // poll : unlike select there is no FD_SETSIZE limit
         struct pollfd poll_fd;
         poll_fd.fd = client_ctx_.socket;
         poll_fd.events = POLLOUT;
         do {
-            poll_fd.revents = 0;
-            result = poll(&poll_fd, 1, GetRemainedMs(deadline));
+            result = WaitForSocket(&poll_fd, deadline);
         } while (result < 0 && errno == EINTR);
         if (result == 0 ) {
             err_msg_ = "connect timeout";
@@ -542,7 +722,7 @@ private :
             err_msg_ = "connect error [" + std::string(strerror(socketerror)) + "]";
             return false;
         }
-        return StartTls(deadline) && RunClientThread();
+        return StartTls(deadline) && StartConnection();
     }
 
     //-------------------------------------------------------------------------
@@ -554,8 +734,22 @@ private :
     }
 
     //-------------------------------------------------------------------------
+    // Like poll(). returns 0 if the time is over or if Disconnect() was called
+    int WaitForSocket(struct pollfd* poll_fd,
+                      const std::chrono::steady_clock::time_point& deadline) {
+        while (!is_stop_requested_) {
+            const int remained_ms = GetRemainedMs(deadline);
+            poll_fd->revents = 0;
+            const int result = poll(poll_fd, 1, (std::min)(remained_ms, STOP_CHECK_INTERVAL_MS));
+            if (result != 0 || remained_ms == 0) {
+                return result;
+            }
+        }
+        return 0;
+    }
+
+    //-------------------------------------------------------------------------
     // Waits until the handshake is completed. Does nothing without TLS.
-    // The client thread is not running yet.
     bool StartTls(const std::chrono::steady_clock::time_point& deadline) {
         if (!InitTls() || !CreateTlsSession(&client_ctx_.tls)) {
             return false;
@@ -623,8 +817,7 @@ private :
         struct pollfd poll_fd;
         poll_fd.fd = client_ctx_.socket;
         poll_fd.events = events;
-        poll_fd.revents = 0;
-        if (poll(&poll_fd, 1, GetRemainedMs(deadline)) == 0) {
+        if (WaitForSocket(&poll_fd, deadline) == 0) {
             err_msg_ = "tls handshake timeout";
             return false;
         }

@@ -42,7 +42,6 @@ public :
             err_msg_ = "ipc socket path is empty or too long";
             return false;
         }
-        client_ctx_.socket = socket(AF_UNIX,SOCK_STREAM,0);
         return ConnectToServer();
     }
 
@@ -81,11 +80,6 @@ public :
         if (!SetBufferCapacity(max_data_len)) {
             return false;
         }
-        client_ctx_.per_recv_io_ctx = new (std::nothrow) PER_IO_DATA;
-        if (client_ctx_.per_recv_io_ctx == nullptr) {
-            ASOCK_ELOG("mem alloc failed");
-            return false;
-        }
         server_ipc_socket_path_ = sock_path;
         if (server_ipc_socket_path_.empty() ||
             server_ipc_socket_path_.length() >= sizeof(ipc_conn_addr_.sun_path)) {
@@ -93,7 +87,6 @@ public :
             Disconnect();
             return false;
         }
-        client_ctx_.socket = socket(AF_UNIX,SOCK_STREAM,0);
         memset((void *)&ipc_conn_addr_,0x00,sizeof(ipc_conn_addr_));
         ipc_conn_addr_.sun_family = AF_UNIX;
         snprintf(ipc_conn_addr_.sun_path, sizeof(ipc_conn_addr_.sun_path),

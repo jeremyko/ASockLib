@@ -268,7 +268,8 @@ class AddressTest : public ::testing::Test {
     }
     static asock::SOCKET_T Connect(asock::AddressConnector& connector,
                                    const std::vector<SocketAddress>& addresses, int timeout_ms,
-                                   bool is_prepared = true) {
+                                   bool is_prepared = true,
+                                   const std::function<bool()>& is_cancelled = nullptr) {
         return connector.Connect(addresses, Clock::now() + std::chrono::milliseconds(timeout_ms),
                                  [is_prepared](asock::SOCKET_T sock) {
 #ifdef _WIN32
@@ -277,7 +278,7 @@ class AddressTest : public ::testing::Test {
 #else
             return fcntl(sock, F_SETFL, O_NONBLOCK) == 0 && is_prepared;
 #endif
-        });
+        }, is_cancelled);
     }
     static int GetPeerPort(asock::SOCKET_T sock) {
         SocketAddress address = {};
@@ -429,6 +430,17 @@ TEST_F(AddressTest, GivesUpAtTheDeadline) {
     EXPECT_EQ(Connect(connector, {MakeAddress("192.0.2.1", 81), MakeAddress("192.0.2.1", 82),
                                   MakeAddress("192.0.2.1", 83)}, 400), asock::NO_SOCKET);
     EXPECT_LT(ElapsedMs(start), 1500);
+}
+
+TEST_F(AddressTest, StopsIfCancelled) {
+    asock::AddressConnector connector;
+    const Clock::time_point start = Clock::now();
+    EXPECT_EQ(Connect(connector, {MakeAddress("192.0.2.1", 81), MakeAddress("192.0.2.1", 82)},
+                      30000, true, [&] { return ElapsedMs(start) >= 100; }), asock::NO_SOCKET);
+    EXPECT_LT(ElapsedMs(start), 1500);
+    Listener listener("127.0.0.1");
+    EXPECT_EQ(Connect(connector, {MakeAddress("127.0.0.1", listener.port)}, 5000, true,
+                      [] { return true; }), asock::NO_SOCKET);
 }
 
 TEST_F(AddressTest, ReportsUnusableSockets) {
