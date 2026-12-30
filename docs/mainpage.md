@@ -30,6 +30,7 @@ callback. If both are there, only the callback that was set is invoked.
 | `OnDisconnectedFromServer()` | `SetCbOnDisconnectedFromServer()` | client: the connection was lost |
 | `OnWebSocketRequest()` | `SetCbOnWebSocketRequest()` | WebSocket server: a client wants to connect, accept or refuse it |
 | `OnRecvedPong()` | `SetCbOnRecvedPong()` | WebSocket server: a client has answered a ping |
+| `OnError()` | `SetCbOnError()` | an error that no function can return, see [Errors](#errors) |
 
 They are invoked by the threads of asock, for different clients at the same time. See
 asock::ASockServerBase::SetServerThreadCount().
@@ -60,10 +61,11 @@ all other options. asock::ASockServerBase::SetSocketOptionById() changes one con
 | client, a file | `SendFileToServer()` |
 | WebSocket server | `SendText()`, `SendBinary()`, `SendTextById()`, `SendBinaryById()`, `SendTextToAll()`, `SendBinaryToAll()` |
 
-## Errors
+## Errors {#errors}
 
-Functions return `false` and `GetLastErrMsg()` tells the reason. asock does not throw its own
-exceptions, and it does not catch the ones of your callbacks.
+Functions return `false` and `GetLastErrMsg()` tells the reason. `OnError()` tells what happens in
+the threads of asock, for example why a connection was closed, see asock::ErrorInfo. asock does not
+throw its own exceptions, and it does not catch the ones of your callbacks.
 
 @namespace asock
 Everything of the library is in this namespace.

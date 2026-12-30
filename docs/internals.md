@@ -11,6 +11,7 @@ For those who change asock itself. Users of the library do not need this.
 | `internal/asock_buffer.hpp` | `CumBuffer`, the circular receive buffer |
 | `internal/asock_address.hpp` | `ResolveHost()`, `AddressConnector`, address texts: host names, IPv4 and IPv6 for all platforms |
 | `internal/asock_socket_option.hpp` | `SocketOption`, and `ASockOptionBase`: the functions for socket options for all platforms |
+| `internal/asock_error.hpp` | `ErrorInfo`, `LastErrMsg`, `ErrMsgRecorder`, and `ASockErrorBase`: error messages for all platforms |
 | `internal/asock_reconnect.hpp` | `ReconnectWait`: how long a client waits before it connects again |
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
@@ -112,6 +113,23 @@ before `bind()` or `connect()`, because some of them have no effect later.
 A server sets them only on the listening socket. The accepted sockets take them over from there, so
 this costs nothing for each connection. The exception is IPC on Linux, there they are set on every
 accepted socket.
+
+## Errors
+
+Every error goes to one place. If the function that fails was called by the user, it sets `err_msg_`
+and returns `false`. If it was called by a thread of asock, that thread must report it:
+
+- **Not about a connection, or the connection goes on:** `ReportError()` or `ReportWarning()`. They
+  invoke the callback of the user, so do not hold a `ctx_lock` or the lock of a table.
+- **The connection must be closed:** `SetCloseReason()` where the error is found, also with the
+  `ctx_lock`. It keeps the reason in the `Context`, and only the first one counts. The thread that
+  closes the connection calls `ReportCloseReason()` before the disconnected callback. If there is no
+  reason, nothing is reported: the peer has closed the connection, or the user.
+- **The reason was set by a function that was called:** do not read `err_msg_`, another thread may
+  have replaced it already. `ErrMsgRecorder` gets the messages of its own thread.
+
+Sending and receiving also fail if the peer has just closed the connection. `IsClosedByPeer()` knows
+these error codes, they are not a reason.
 
 ## Receiving
 
