@@ -1,6 +1,6 @@
 # Benchmark: ASock vs Asio
 
-TCP echo servers, all measured with the same load generator.
+TCP and UDP echo servers, all measured with the same load generator.
 
 | program | role |
 |---|---|
@@ -32,6 +32,7 @@ The expected time is printed first. Every run is also saved to `bench_results.cs
 
 | option | default | |
 |---|---|---|
+| `--udp` | `0` | 1: UDP instead of TCP, see below |
 | `--servers` | `asock asock_batch asio asio_batch` | `asock asock` shows the measurement noise |
 | `--sizes` | `64 1024 16384` | body length in bytes, 8 or more |
 | `--conns` | `1 100` | number of connections |
@@ -70,7 +71,25 @@ loadgen --host <ip of the server> --size 1024 --conns 100 --inflight 32
 - Differences smaller than the bracketed range mean nothing.
 - On one PC there is no real network, so use the numbers only to compare servers with each other.
 
+## UDP
+
+```
+python bench/run_bench.py --bin out/bench/bench/Release --udp 1
+```
+
+- The defaults are `--servers asock asio --sizes 64 1024 --conns 1 16 --inflight 1 8`. A connection
+  is one socket of the load generator.
+- Datagrams can get lost. If there is no answer within 0.5 seconds, the load generator counts the
+  request as lost and sends a new one. The latency does not contain lost requests.
+- Usually they get lost because more requests are on the way than the receive buffer of the server
+  can hold. Both servers ask for 1 MB, but Linux gives them less if `net.core.rmem_max` is smaller.
+- Both servers use only one thread to receive. The Asio server does it in the fastest way that Asio
+  has: it receives and answers until nothing is left, and it sends the answer from the receive
+  buffer, without copying it.
+
 ## What is compared
+
+TCP:
 
 - `asock` and `asio` answer every message with its own send.
 - `asio_batch` sends all received messages back at once, without copying them. Only an echo

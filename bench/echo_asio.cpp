@@ -5,14 +5,17 @@
 // The threads are used like in ASock : every thread has its own io_context and handles its own
 // connections. On Windows, all threads share one io_context (one completion port).
 // --batch 1 : answers all messages in the buffer with one send.
+// --udp 1 : see UdpServer.
 #include "bench_common.hpp"
 #include <asio.hpp>
 #include <memory>
 #include <thread>
 
 using asio::ip::tcp;
+using asio::ip::udp;
 // Avoids the indirect calls of tcp::socket, which works with any executor.
 using Socket = asio::basic_stream_socket<tcp, asio::io_context::executor_type>;
+using UdpSocket = asio::basic_datagram_socket<udp, asio::io_context::executor_type>;
 using IoContexts = std::vector<std::unique_ptr<asio::io_context>>;
 
 class Session : public std::enable_shared_from_this<Session> {
@@ -145,6 +148,93 @@ class Server {
     bool is_batch_;
 };
 
+// The fastest way that Asio has : after it was woken up, it receives and answers until nothing is
+// left, without going back to the io_context. Nothing is copied : the answer is sent from the
+// receive buffer.
+class UdpServer {
+  public:
+    UdpServer(asio::io_context& io, const udp::endpoint& endpoint, size_t buffer)
+        : socket_(io, endpoint), buffer_(buffer) {
+        socket_.set_option(asio::socket_base::receive_buffer_size(bench::UDP_RECV_BUFFER_LEN));
+        socket_.non_blocking(true);
+        Receive();
+    }
+
+  private:
+    // Afterwards the io_context gets a chance to stop.
+    static const size_t max_datagrams = 1024;
+
+    // Both ways were measured : each one is the fastest on its systems.
+    void Receive() {
+#if defined(_WIN32)
+        socket_.async_receive_from(asio::buffer(buffer_), client_,
+                                   [this](asio::error_code error, size_t len) {
+                                       if (error != asio::error::operation_aborted) {
+                                           Process(error, len);
+                                       }
+                                   });
+#else
+        // async_receive_from() would try to receive first, but nothing is left.
+        socket_.async_wait(udp::socket::wait_read, [this](asio::error_code error) {
+            if (error != asio::error::operation_aborted) {
+                size_t len = socket_.receive_from(asio::buffer(buffer_), client_, 0, error);
+                Process(error, len);
+            }
+        });
+#endif
+    }
+    void Process(asio::error_code error, size_t len) {
+        for (size_t handled = 1;; handled++) {
+            // Other errors concern one datagram only, for example if the client is gone (Windows).
+            if (error == asio::error::would_block || error == asio::error::try_again) {
+                break;
+            }
+            size_t body_len = 0;
+            if (!error && len >= bench::HEADER_LEN &&
+                bench::ParseHeader(buffer_.data(), body_len) &&
+                body_len == len - bench::HEADER_LEN) {
+                socket_.send_to(asio::buffer(buffer_.data(), len), client_, 0, error);
+                if (error == asio::error::would_block || error == asio::error::try_again) {
+                    SendLater(len);
+                    return;
+                }
+            }
+            if (handled == max_datagrams) {
+                break;
+            }
+            len = socket_.receive_from(asio::buffer(buffer_), client_, 0, error);
+        }
+        Receive();
+    }
+    void SendLater(size_t len) {
+        socket_.async_send_to(asio::buffer(buffer_.data(), len), client_,
+                              [this](const asio::error_code& error, size_t) {
+                                  if (error != asio::error::operation_aborted) {
+                                      Receive();
+                                  }
+                              });
+    }
+    UdpSocket socket_;
+    std::vector<char> buffer_;
+    udp::endpoint client_;
+};
+
+int RunUdp(const std::string& host, unsigned short port, size_t buffer) {
+    try {
+        asio::io_context io(1); // one thread does everything
+        UdpServer server(io, udp::endpoint(asio::ip::make_address(host), port),
+                         buffer == 0 ? bench::MAX_DATAGRAM_LEN : buffer);
+        std::thread worker([&io] { io.run(); });
+        bench::ServeCommands("asio udp", 1);
+        io.stop();
+        worker.join();
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+
 int main(int argc, char* argv[]) {
     bench::Args args(argc, argv);
     std::string host = args.Str("host", "127.0.0.1");
@@ -153,9 +243,13 @@ int main(int argc, char* argv[]) {
     bool nodelay = args.Num("nodelay", 1) != 0;
     bool is_batch = args.Num("batch", 0) != 0;
     size_t threads = args.Num("threads", 0); // 0 : same as the default of ASock
+    bool is_udp = args.Num("udp", 0) != 0;   // always one thread
     std::string cpus = args.Str("cpus", "");
     args.RejectUnknown();
     bench::PinProcess(cpus);
+    if (is_udp) {
+        return RunUdp(host, port, buffer);
+    }
 
     if (buffer == 0) {
         buffer = bench::HEADER_LEN + 1400;

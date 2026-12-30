@@ -1,11 +1,38 @@
 // Echo server made with ASock.
 #include "bench_common.hpp"
 #include "asock/asock_tcp_server.hpp"
+#include "asock/asock_udp_server.hpp"
 
 #if !defined(_WIN32)
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #endif
+
+// --udp 1
+int RunUdp(const std::string& host, int port, size_t buffer, size_t threads) {
+    asock::ASockUdpServer server;
+    if (threads > 0) {
+        server.SetServerThreadCount(threads);
+    }
+    server.SetSocketBufferSize(0, bench::UDP_RECV_BUFFER_LEN);
+    server.SetCbOnRecvedCompletePacket(
+        [&server](asock::Context* ctx, const char* const data, size_t len) {
+            server.SendData(ctx, data, len);
+            return true;
+        });
+    if (!server.RunUdpServer(host.c_str(), port, buffer == 0 ? bench::MAX_DATAGRAM_LEN : buffer)) {
+        std::cerr << "error: " << server.GetLastErrMsg() << "\n";
+        return EXIT_FAILURE;
+    }
+#if defined(_WIN32)
+    threads = threads == 0 ? asock::GetCpuCoreCount() : threads;
+#else
+    threads = 1; // always
+#endif
+    bench::ServeCommands("asock udp", threads);
+    server.StopServer();
+    return EXIT_SUCCESS;
+}
 
 int main(int argc, char* argv[]) {
     bench::Args args(argc, argv);
@@ -15,9 +42,13 @@ int main(int argc, char* argv[]) {
     bool nodelay = args.Num("nodelay", 1) != 0;
     bool is_batch = args.Num("batch", 0) != 0; // SetSendBatching()
     size_t threads = args.Num("threads", 0); // SetServerThreadCount(), 0 : not called
+    bool is_udp = args.Num("udp", 0) != 0;
     std::string cpus = args.Str("cpus", "");
     args.RejectUnknown();
     bench::PinProcess(cpus);
+    if (is_udp) {
+        return RunUdp(host, port, buffer, threads);
+    }
 
     if (buffer == 0) {
         buffer = asock::DEFAULT_BUFFER_SIZE;

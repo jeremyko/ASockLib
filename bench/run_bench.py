@@ -19,12 +19,12 @@ EXE = ".exe" if os.name == "nt" else ""
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", required=True, help="folder of echo_asock, echo_asio and loadgen")
-    p.add_argument("--servers", nargs="+", default=["asock", "asock_batch", "asio", "asio_batch"],
-                   choices=["asock", "asock_batch", "asio", "asio_batch"],
+    p.add_argument("--udp", type=int, choices=[0, 1], default=0, help="1: UDP instead of TCP")
+    p.add_argument("--servers", nargs="+", choices=["asock", "asock_batch", "asio", "asio_batch"],
                    help="write a name twice (asock asock) to see the measurement noise")
-    p.add_argument("--sizes", nargs="+", type=int, default=[64, 1024, 16384])
-    p.add_argument("--conns", nargs="+", type=int, default=[1, 100])
-    p.add_argument("--inflight", nargs="+", type=int, default=[1, 32])
+    p.add_argument("--sizes", nargs="+", type=int)
+    p.add_argument("--conns", nargs="+", type=int)
+    p.add_argument("--inflight", nargs="+", type=int)
     p.add_argument("--buffer", type=int, default=0,
                    help="receive buffer of the servers, 0 = default of ASock (1404)")
     p.add_argument("--nodelay", type=int, choices=[0, 1], default=1)
@@ -41,6 +41,18 @@ def parse_args():
                    help="1: loadgen never sleeps, so that waking it up is not measured")
     p.add_argument("--csv", help="default: bench_results.csv in the --bin folder")
     args = p.parse_args()
+
+    if args.udp:
+        # Not more requests at once than the receive buffer of the server can hold.
+        defaults = {"servers": ["asock", "asio"], "sizes": [64, 1024], "conns": [1, 16], "inflight": [1, 8]}
+    else:
+        defaults = {"servers": ["asock", "asock_batch", "asio", "asio_batch"],
+                    "sizes": [64, 1024, 16384], "conns": [1, 100], "inflight": [1, 32]}
+    for name, value in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    if args.udp and any(name.endswith("_batch") for name in args.servers):
+        p.error("there is no batching for UDP")
 
     # By default the server gets the first half of the cpus, loadgen the rest.
     cpus = os.cpu_count() or 1
@@ -81,6 +93,8 @@ class Server:
     def __init__(self, args, name):
         cmd = [exe_path(args, name), "--port", str(args.port), "--buffer", str(args.buffer),
                "--nodelay", str(args.nodelay)]
+        if args.udp:
+            cmd += ["--udp", "1"]
         if args.server_cpus:
             cmd += ["--cpus", args.server_cpus]
         if name.endswith("_batch"):
@@ -125,6 +139,8 @@ def run_once(args, name, size, conns, inflight):
                "--conns", str(conns), "--inflight", str(inflight),
                "--threads", str(args.loadgen_threads), "--spin", str(args.spin),
                "--warmup", str(args.warmup), "--secs", str(args.secs)]
+        if args.udp:
+            cmd += ["--udp", "1"]
         if args.loadgen_cpus:
             cmd += ["--cpus", args.loadgen_cpus]
         load = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
@@ -162,8 +178,8 @@ def main():
     raise_file_limit()
     cases = [(s, c, i) for s in args.sizes for c in args.conns for i in args.inflight]
     total = len(cases) * len(args.servers) * args.repeat
-    print("%s, %s cpus, server cpus [%s], loadgen cpus [%s] threads %d, buffer %s, nodelay %d, spin %d" % (
-        platform.platform(), os.cpu_count(), args.server_cpus, args.loadgen_cpus,
+    print("%s, %s, %s cpus, server cpus [%s], loadgen cpus [%s] threads %d, buffer %s, nodelay %d, spin %d" % (
+        "UDP" if args.udp else "TCP", platform.platform(), os.cpu_count(), args.server_cpus, args.loadgen_cpus,
         args.loadgen_threads, args.buffer or "default", args.nodelay, args.spin))
     print("%d runs, about %.0f minutes" % (total, total * (args.warmup + args.secs + 1) / 60))
 
@@ -219,6 +235,9 @@ def main():
                 notes.append("errors")
             if any(r["idle_conns"] for r in group):
                 notes.append("some connections got no answer")
+            lost = sum(r["lost"] for r in group)
+            if lost:
+                notes.append("lost %.4f%%" % (100 * lost / (lost + sum(r["count"] for r in group))))
             if mid("loadgen_busy") > 90:
                 notes.append("loadgen busy (%.0f%%)" % mid("loadgen_busy"))
             rps = [r["rps"] for r in group]

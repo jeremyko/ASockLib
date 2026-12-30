@@ -14,6 +14,7 @@
 #endif
 
 using asio::ip::tcp;
+using asio::ip::udp;
 using Clock = std::chrono::steady_clock;
 
 //-----------------------------------------------------------------------------
@@ -240,10 +241,169 @@ class Connection {
     uint64_t measured_ = 0;
 };
 
+//-----------------------------------------------------------------------------
+// --udp 1 : one socket. Datagrams can get lost, so every request in flight has its own slot : if
+// one is lost, the others go on, and its slot is used again after a while.
+class UdpConnection {
+  public:
+    UdpConnection(asio::io_context& io, Shared& shared, Histogram& histogram)
+        : socket_(io), timer_(io), shared_(shared), histogram_(histogram),
+          read_buffer_(bench::MAX_DATAGRAM_LEN), slots_(shared.inflight) {
+        for (size_t i = 0; i < slots_.size(); i++) {
+            slots_[i].number = i;
+            slots_[i].message.assign(bench::HEADER_LEN + shared.size, 'x');
+            bench::WriteHeader(slots_[i].message.data(), shared.size);
+        }
+    }
+    void Connect(const udp::endpoint& endpoint) {
+        socket_.connect(endpoint);
+        socket_.non_blocking(true);
+    }
+    void Start() {
+        waiting_ = slots_.size();
+        for (Slot& slot : slots_) {
+            slot.is_waiting = true;
+            Send(slot, Clock::now());
+        }
+        Read();
+        CheckLost();
+    }
+    uint64_t Measured() const { return measured_; }
+    uint64_t Lost() const { return lost_; }
+
+  private:
+    struct Slot {
+        std::string message;
+        uint64_t number = 0; // number % count of slots : which slot it is
+        Clock::time_point sent_time;
+        bool is_waiting = false;
+    };
+
+    void Close() {
+        is_closed_ = true;
+        asio::error_code ignored;
+        socket_.close(ignored);
+        timer_.cancel();
+    }
+    void Fail(const std::string& what) {
+        if (!is_closed_ && shared_.errors++ < 5) {
+            std::cerr << "udp socket failed: " << what << "\n";
+        }
+        Close();
+    }
+    static bool IsWouldBlock(const asio::error_code& error) {
+        return error == asio::error::would_block || error == asio::error::try_again;
+    }
+    // Uses the slot for the next request.
+    void Send(Slot& slot, Clock::time_point now) {
+        if (shared_.is_draining) {
+            slot.is_waiting = false;
+            if (--waiting_ == 0) {
+                Close(); // everything was answered or is lost
+            }
+            return;
+        }
+        slot.number += slots_.size();
+        memcpy(&slot.message[bench::HEADER_LEN], &slot.number, sizeof(slot.number));
+        slot.sent_time = now;
+        asio::error_code error;
+        socket_.send(asio::buffer(slot.message), 0, error);
+        if (IsWouldBlock(error)) {
+            socket_.async_send(asio::buffer(slot.message),
+                               [this](const asio::error_code& send_error, size_t) {
+                                   if (send_error && !is_closed_) {
+                                       Fail("send: " + send_error.message());
+                                   }
+                               });
+        } else if (error) {
+            Fail("send: " + error.message());
+        }
+    }
+    void Read() {
+        socket_.async_receive(asio::buffer(read_buffer_), [this](asio::error_code error,
+                                                                 size_t len) {
+            // Usually more answers are waiting.
+            for (size_t i = 0; !error && i < slots_.size(); i++) {
+                if (!Consume(len)) {
+                    Fail("wrong answer");
+                }
+                if (is_closed_) {
+                    return;
+                }
+                if (i + 1 < slots_.size()) {
+                    len = socket_.receive(asio::buffer(read_buffer_), 0, error);
+                }
+            }
+            if (is_closed_) {
+                return;
+            }
+            if (error && !IsWouldBlock(error)) {
+                Fail("recv: " + error.message());
+                return;
+            }
+            Read();
+        });
+    }
+    bool Consume(size_t len) {
+        size_t body_len = 0;
+        if (len != bench::HEADER_LEN + shared_.size ||
+            !bench::ParseHeader(read_buffer_.data(), body_len) || body_len != shared_.size) {
+            return false;
+        }
+        uint64_t number = 0;
+        memcpy(&number, &read_buffer_[bench::HEADER_LEN], sizeof(number));
+        Slot& slot = slots_[number % slots_.size()];
+        if (!slot.is_waiting || slot.number != number) {
+            return true; // too late, it was counted as lost
+        }
+        Clock::time_point now = Clock::now();
+        if (shared_.is_measuring.load(std::memory_order_relaxed)) {
+            histogram_.Add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               now - slot.sent_time).count());
+            measured_++;
+        }
+        Send(slot, now);
+        return true;
+    }
+    void CheckLost() {
+        timer_.expires_after(std::chrono::milliseconds(100));
+        timer_.async_wait([this](const asio::error_code& error) {
+            if (error || is_closed_) {
+                return;
+            }
+            Clock::time_point now = Clock::now();
+            for (Slot& slot : slots_) {
+                if (slot.is_waiting && now - slot.sent_time > std::chrono::milliseconds(500)) {
+                    if (shared_.is_measuring) {
+                        lost_++;
+                    }
+                    Send(slot, now);
+                    if (is_closed_) {
+                        return;
+                    }
+                }
+            }
+            CheckLost();
+        });
+    }
+
+    udp::socket socket_;
+    asio::steady_timer timer_;
+    Shared& shared_;
+    Histogram& histogram_;
+    std::vector<char> read_buffer_;
+    std::vector<Slot> slots_;
+    size_t waiting_ = 0; // slots that wait for an answer
+    bool is_closed_ = false;
+    uint64_t measured_ = 0;
+    uint64_t lost_ = 0;
+};
+
 struct Worker {
     asio::io_context io{1};
     Histogram histogram;
     std::vector<std::unique_ptr<Connection>> connections;
+    std::vector<std::unique_ptr<UdpConnection>> udp_connections; // --udp 1 : instead of these
     std::thread thread;
     std::atomic<bool> is_done{false};
     Clock::duration busy{0}; // time spent on work while measuring
@@ -276,11 +436,16 @@ int main(int argc, char* argv[]) {
     size_t warmup = args.Num("warmup", 5);
     size_t secs = args.Num("secs", 30);
     bool is_spin = args.Num("spin", 1) != 0;
+    bool is_udp = args.Num("udp", 0) != 0;
     std::string cpus = args.Str("cpus", "");
     args.RejectUnknown();
     if (shared.size < sizeof(uint64_t) || shared.size > bench::MAX_BODY_LEN ||
         shared.inflight == 0 || conns == 0 || threads == 0 || secs == 0) {
         std::cerr << "--size must be 8 or more. --inflight, --conns, --threads, --secs must not be 0\n";
+        return EXIT_FAILURE;
+    }
+    if (is_udp && shared.size > bench::MAX_DATAGRAM_LEN - bench::HEADER_LEN) {
+        std::cerr << "--size is too large for UDP\n";
         return EXIT_FAILURE;
     }
     bench::PinProcess(cpus);
@@ -294,6 +459,13 @@ int main(int argc, char* argv[]) {
         }
         for (size_t i = 0; i < conns; i++) {
             Worker& worker = *workers[i % threads];
+            if (is_udp) {
+                worker.udp_connections.emplace_back(
+                    new UdpConnection(worker.io, shared, worker.histogram));
+                worker.udp_connections.back()->Connect(
+                    udp::endpoint(asio::ip::make_address(host), port));
+                continue;
+            }
             worker.connections.emplace_back(new Connection(worker.io, shared, worker.histogram));
             worker.connections.back()->Connect(endpoint);
         }
@@ -305,6 +477,9 @@ int main(int argc, char* argv[]) {
         Worker* ptr = worker.get();
         worker->thread = std::thread([ptr, is_spin, &shared] {
             for (auto& connection : ptr->connections) {
+                connection->Start();
+            }
+            for (auto& connection : ptr->udp_connections) {
                 connection->Start();
             }
             if (is_spin) {
@@ -340,6 +515,7 @@ int main(int argc, char* argv[]) {
     Histogram total;
     size_t idle = 0;
     size_t unanswered = 0;
+    uint64_t lost = 0;
     double busy_secs = is_spin ? 0 : (double)cpu_used / 1e9;
     for (auto& worker : workers) {
         worker->thread.join();
@@ -348,6 +524,10 @@ int main(int argc, char* argv[]) {
         for (auto& connection : worker->connections) {
             idle += connection->Measured() == 0 ? 1 : 0;
             unanswered += connection->Unanswered();
+        }
+        for (auto& connection : worker->udp_connections) {
+            idle += connection->Measured() == 0 ? 1 : 0;
+            lost += connection->Lost();
         }
     }
 
@@ -361,11 +541,12 @@ int main(int argc, char* argv[]) {
     snprintf(result, sizeof(result),
              "RESULT {\"rps\": %.1f, \"mbps\": %.2f, \"p50_us\": %.1f, \"p99_us\": %.1f, "
              "\"p999_us\": %.1f, \"max_us\": %.1f, \"count\": %llu, \"elapsed\": %.3f, "
-             "\"errors\": %llu, \"idle_conns\": %llu, \"loadgen_busy\": %.1f}",
+             "\"errors\": %llu, \"idle_conns\": %llu, \"lost\": %llu, \"loadgen_busy\": %.1f}",
              rps, rps * (double)shared.size / 1e6, (double)total.Percentile(50) / 1e3,
              (double)total.Percentile(99) / 1e3, (double)total.Percentile(99.9) / 1e3,
              (double)total.Max() / 1e3, (unsigned long long)total.Count(), elapsed,
              (unsigned long long)shared.errors.load(), (unsigned long long)idle,
+             (unsigned long long)lost,
              // 100% : all threads of this program had work all the time
              busy_secs / elapsed / (double)threads * 100.0);
     std::cout << result << std::endl;

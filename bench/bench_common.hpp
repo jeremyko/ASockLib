@@ -34,6 +34,11 @@ namespace bench {
 // Same wire format as ASock : the body length as 4 bytes, most significant byte first.
 const size_t HEADER_LEN = 4;
 const size_t MAX_BODY_LEN = 64 * 1024 * 1024;
+const size_t MAX_DATAGRAM_LEN = 65507; // UDP over IPv4, with the header
+
+// SO_RCVBUF of the UDP servers. The default is too small for many requests at once, and then
+// the benchmark would only measure how many datagrams are lost. Linux : see net.core.rmem_max.
+const int UDP_RECV_BUFFER_LEN = 1024 * 1024;
 
 inline void WriteHeader(char* dest, size_t body_len) {
     for (size_t i = 0; i < HEADER_LEN; i++) {
