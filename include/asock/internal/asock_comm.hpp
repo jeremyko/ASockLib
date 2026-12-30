@@ -111,8 +111,8 @@ typedef enum _ENUM_SOCK_USAGE_ {
 typedef struct _ST_HEADER_ {
     char data_len[4];
 } ST_HEADER ;
-#define HEADER_SIZE sizeof(ST_HEADER)
-static_assert(HEADER_SIZE == 4, "the header is sent as it is : no padding is allowed");
+const size_t ASOCK_HEADER_SIZE = sizeof(ST_HEADER);
+static_assert(ASOCK_HEADER_SIZE == 4, "the header is sent as it is : no padding is allowed");
 
 // len must not exceed MAX_PROTOCOL_DATA_LEN.
 inline void BuildHeader(ST_HEADER* header, size_t len) {
@@ -136,7 +136,7 @@ inline size_t ParseHeader(const char* header) {
 
 /// @endcond
 /// The default of the max_data_len arguments : 1400 bytes of your data and the header.
-const size_t  DEFAULT_BUFFER_SIZE = HEADER_SIZE + 1400 ;
+const size_t  DEFAULT_BUFFER_SIZE = ASOCK_HEADER_SIZE + 1400 ;
 
 /// The number of cpu cores that this process may use, see SetServerThreadCount().
 inline size_t GetCpuCoreCount() {
@@ -563,56 +563,56 @@ private :
 
 //-----------------------------------------------------------------------------
 // (file:function:line) of the log message
-#define LOG_WHERE "("<<__FILE__<<":"<<__func__<<":"<<__LINE__<<") "
+#define ASOCK_LOG_WHERE "("<<__FILE__<<":"<<__func__<<":"<<__LINE__<<") "
 
 #if defined __APPLE__ || defined __linux__ 
-#define COLOR_RED  "\x1B[31m"
-#define COLOR_GREEN "\x1B[32m"
-#define COLOR_BLUE "\x1B[34m"
-#define COLOR_RESET "\x1B[0m"
+#define ASOCK_COLOR_RED  "\x1B[31m"
+#define ASOCK_COLOR_GREEN "\x1B[32m"
+#define ASOCK_COLOR_BLUE "\x1B[34m"
+#define ASOCK_COLOR_RESET "\x1B[0m"
 #endif //__APPLE__ , __linux__
 
 //-----------------------------------------------------------------------------
-// Messages for debugging asock. They are printed only if DEBUG_PRINT is defined.
-#ifdef DEBUG_PRINT
+// Messages for debugging asock. They are printed only if ASOCK_DEBUG_PRINT is defined.
+#ifdef ASOCK_DEBUG_PRINT
 #if defined __APPLE__ || defined __linux__ 
-#define DBG_LOG(x) std::cout<<LOG_WHERE << COLOR_BLUE<< x << COLOR_RESET << "\n"
-#define DBG_ELOG(x) std::cerr<<LOG_WHERE << COLOR_RED<< x << COLOR_RESET << "\n"
-#define DBG_GREEN_LOG(x) std::cout<<LOG_WHERE << COLOR_GREEN<< x << COLOR_RESET << "\n"
-#define DBG_BLUE_LOG(x) std::cout<<LOG_WHERE << COLOR_BLUE<< x << COLOR_RESET << "\n"
-#define DBG_RED_LOG(x) std::cout<<LOG_WHERE << COLOR_RED<< x << COLOR_RESET << "\n"
+#define ASOCK_DBG_LOG(x) std::cout<<ASOCK_LOG_WHERE << ASOCK_COLOR_BLUE<< x << ASOCK_COLOR_RESET << "\n"
+#define ASOCK_DBG_ELOG(x) std::cerr<<ASOCK_LOG_WHERE << ASOCK_COLOR_RED<< x << ASOCK_COLOR_RESET << "\n"
+#define ASOCK_DBG_GREEN_LOG(x) std::cout<<ASOCK_LOG_WHERE << ASOCK_COLOR_GREEN<< x << ASOCK_COLOR_RESET << "\n"
+#define ASOCK_DBG_BLUE_LOG(x) std::cout<<ASOCK_LOG_WHERE << ASOCK_COLOR_BLUE<< x << ASOCK_COLOR_RESET << "\n"
+#define ASOCK_DBG_RED_LOG(x) std::cout<<ASOCK_LOG_WHERE << ASOCK_COLOR_RED<< x << ASOCK_COLOR_RESET << "\n"
 #endif //__APPLE__ , __linux__
 
 //windows --> no color support
 #ifdef WIN32
-#define  DBG_LOG(x)  std::cout<<LOG_WHERE << x << "\n"
-#define  DBG_ELOG(x) std::cerr<<LOG_WHERE << x << "\n"
-#define DBG_GREEN_LOG(x) std::cout<<LOG_WHERE << x << "\n"
-#define DBG_BLUE_LOG(x) std::cout<<LOG_WHERE << x << "\n"
-#define DBG_RED_LOG(x) std::cout<<LOG_WHERE << x << "\n"
+#define  ASOCK_DBG_LOG(x)  std::cout<<ASOCK_LOG_WHERE << x << "\n"
+#define  ASOCK_DBG_ELOG(x) std::cerr<<ASOCK_LOG_WHERE << x << "\n"
+#define ASOCK_DBG_GREEN_LOG(x) std::cout<<ASOCK_LOG_WHERE << x << "\n"
+#define ASOCK_DBG_BLUE_LOG(x) std::cout<<ASOCK_LOG_WHERE << x << "\n"
+#define ASOCK_DBG_RED_LOG(x) std::cout<<ASOCK_LOG_WHERE << x << "\n"
 #endif // WIN32
 
-#else // --- DEBUG_PRINT
-#define  DBG_LOG(x)
-#define  DBG_ELOG(x)
-#define  DBG_RED_LOG(x)
-#define  DBG_BLUE_LOG(x)
-#define  DBG_GREEN_LOG(x)
-#endif //DEBUG_PRINT
+#else // --- ASOCK_DEBUG_PRINT
+#define  ASOCK_DBG_LOG(x)
+#define  ASOCK_DBG_ELOG(x)
+#define  ASOCK_DBG_RED_LOG(x)
+#define  ASOCK_DBG_BLUE_LOG(x)
+#define  ASOCK_DBG_GREEN_LOG(x)
+#endif //ASOCK_DEBUG_PRINT
 
 //-----------------------------------------------------------------------------
-// These are always printed. LOG : stdout, ELOG : stderr (see PrintErrMsg()).
-#define LOG(x)  std::cout<<LOG_WHERE << x << "\n"
+// These are always printed. ASOCK_LOG : stdout, ASOCK_ELOG : stderr (see PrintErrMsg()).
+#define ASOCK_LOG(x)  std::cout<<ASOCK_LOG_WHERE << x << "\n"
 
 #if defined __APPLE__ || defined __linux__ 
-#define ELOG(x) do { std::ostringstream elog_stream; \
-    elog_stream<<LOG_WHERE << "error : " << COLOR_RED<< x << COLOR_RESET << "\n"; \
+#define ASOCK_ELOG(x) do { std::ostringstream elog_stream; \
+    elog_stream<<ASOCK_LOG_WHERE << "error : " << ASOCK_COLOR_RED<< x << ASOCK_COLOR_RESET << "\n"; \
     asock::PrintErrMsg(elog_stream.str()); } while(0)
 #endif //__APPLE__ , __linux__
 
 #ifdef WIN32
-#define ELOG(x) do { std::ostringstream elog_stream; \
-    elog_stream<<LOG_WHERE << x << "\n"; \
+#define ASOCK_ELOG(x) do { std::ostringstream elog_stream; \
+    elog_stream<<ASOCK_LOG_WHERE << x << "\n"; \
     asock::PrintErrMsg(elog_stream.str()); } while(0)
 #endif //__APPLE__ , __linux__
 

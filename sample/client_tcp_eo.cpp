@@ -87,16 +87,16 @@ void Client::SendThread(size_t index) {
             vec_sent_strings_.push_back(data);
         }
         if (!client_.SendToServer(data.c_str(),data.length())) {
-            DBG_ELOG("error! " << client_.GetLastErrMsg());
+            std::cerr << "error! " << client_.GetLastErrMsg() <<"\n";
             exit(EXIT_FAILURE);
         }
         sent_cnt++ ;
         if(sent_cnt >= SEND_PER_THREAD){
-            //LOG("client " <<index << " completes send ");
+            //std::cout << "client " <<index << " completes send \n";
             break;
         }
     }
-    //LOG("send thread exiting : " << index);
+    //std::cout << "send thread exiting : " << index <<"\n";
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -133,7 +133,7 @@ bool Client:: OnRecvedCompleteData(asock::Context* , const char* const data_ptr,
     //            and each thread sends SERVER_MSG_PER_CLIENT_THREAD message.
     if( g_server_msg_cnt == TOTAL_EXPECTED_SERVER_MSG_CNT && 
         g_responsed_cnt  == TOTAL_EXPECTED_SERVER_ECHO_CNT) {
-        LOG("all done :" << "server_msg_cnt_="<< g_server_msg_cnt <<", responsed_cnt="<< g_responsed_cnt);
+        std::cout << "all done :" << "server_msg_cnt_="<< g_server_msg_cnt <<", responsed_cnt="<< g_responsed_cnt <<"\n";
         std::lock_guard<std::mutex> lock(g_all_done_lock);
         g_is_all_done = true;
         g_all_done_cond_var.notify_one();

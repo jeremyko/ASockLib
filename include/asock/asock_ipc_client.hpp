@@ -83,7 +83,7 @@ public :
         }
         client_ctx_.per_recv_io_ctx = new (std::nothrow) PER_IO_DATA;
         if (client_ctx_.per_recv_io_ctx == nullptr) {
-            ELOG("mem alloc failed");
+            ASOCK_ELOG("mem alloc failed");
             return false;
         }
         server_ipc_socket_path_ = sock_path;

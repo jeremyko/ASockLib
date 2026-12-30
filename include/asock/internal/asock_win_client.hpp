@@ -296,7 +296,7 @@ protected :
             CloseTls(&client_ctx_);
             shutdown(client_ctx_.socket, SD_BOTH);
             if (0 != closesocket(client_ctx_.socket)) {
-                DBG_ELOG("close socket error! : " << WSAGetLastError());
+                ASOCK_DBG_ELOG("close socket error! : " << WSAGetLastError());
             }
             client_ctx_.socket = INVALID_SOCKET;
         }
@@ -367,7 +367,7 @@ protected :
         if (cumbuffer::OP_RSLT_OK != client_ctx_.per_recv_io_ctx->cum_buffer.Init(max_data_len_)) {
             err_msg_ = std::string("cumBuffer Init error :") +
                         client_ctx_.per_recv_io_ctx->cum_buffer.GetErrMsg();
-            ELOG(err_msg_);
+            ASOCK_ELOG(err_msg_);
             return false;
         }
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
@@ -597,12 +597,12 @@ protected :
             // The rest of the packet follows : then the packet need not be copied.
             const PER_IO_DATA* per_io_ctx = client_ctx_.per_recv_io_ctx;
             buffer->MoveToFront(per_io_ctx->is_packet_len_calculated ?
-                                per_io_ctx->complete_recv_len : HEADER_SIZE);
+                                per_io_ctx->complete_recv_len : ASOCK_HEADER_SIZE);
         }
         size_t want_recv_len = buffer->GetLinearFreeSpace();
         if (want_recv_len == 0) {
             err_msg_ = "no linear free space left ";
-            ELOG(err_msg_);
+            ASOCK_ELOG(err_msg_);
             return false;
         }
         const bool is_udp = (sock_usage_ == SOCK_USAGE_UDP_CLIENT);
@@ -630,7 +630,7 @@ protected :
             BuildErrMsgString(last_err);
             return false;
         }
-        DBG_LOG("client recved : " << ret <<" bytes");
+        ASOCK_DBG_LOG("client recved : " << ret <<" bytes");
         if (is_udp) {
             return RecvfromData(0, &client_ctx_, (DWORD)ret);
         }

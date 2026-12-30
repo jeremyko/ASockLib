@@ -351,7 +351,7 @@ private:
         // Remove only the file created by this server.
         // (it may belong to another running server if the bind failed)
         if(!bound_ipc_path_.empty()) {
-            DBG_LOG("unlink :" << bound_ipc_path_);
+            ASOCK_DBG_LOG("unlink :" << bound_ipc_path_);
             unlink(bound_ipc_path_.c_str());
             bound_ipc_path_.clear();
         }
@@ -458,7 +458,7 @@ private:
 #ifdef __linux__
             uint64_t wake_cnt = 0;
             if(read(loop->wake_fd, &wake_cnt, sizeof(wake_cnt)) < 0) {
-                DBG_LOG("eventfd read error");
+                ASOCK_DBG_LOG("eventfd read error");
             }
 #endif
             new_clients.swap(loop->new_clients);
@@ -496,7 +496,7 @@ private:
             client_context_ptr->is_tls_handshaking = client_context_ptr->tls != nullptr;
         }
         if(!is_ok) {
-            ELOG(err_msg_);
+            ASOCK_ELOG(err_msg_);
             PushClientContextToCache(client_context_ptr);
             close(client_fd);
             return;
@@ -593,7 +593,7 @@ private:
         if (client_ctx->is_write_closed) {
             closing_clients_.Remove(client_ctx);
         }
-        // DBG_LOG(" socket : "<< client_ctx->socket 
+        // ASOCK_DBG_LOG(" socket : "<< client_ctx->socket 
         //  <<", connection closing ,graceful=" << (is_graceful ? "TRUE" : "FALSE"));
 
         if (!is_graceful) {
@@ -618,7 +618,7 @@ private:
             FailFiles(client_ctx);
         }
         if (!is_notified) {
-            DBG_LOG("tls handshake was not completed");
+            ASOCK_DBG_LOG("tls handshake was not completed");
         } else if (cb_on_client_disconnected_ != nullptr) {
             cb_on_client_disconnected_(client_ctx);
         } else {
@@ -687,7 +687,7 @@ private:
                 return;
             }
 #endif
-            //DBG_LOG("--->> event count : " << event_cnt);
+            //ASOCK_DBG_LOG("--->> event count : " << event_cnt);
             const auto disconnect = [](Context* ctx_ptr) {
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
                 shutdown(ctx_ptr->socket, SHUT_RDWR); // wakes up the thread that handles it
@@ -709,7 +709,7 @@ private:
                 if (((Context*)ep_events[i].data.ptr)->socket == listen_socket_){
 #endif
                     if(!AcceptNewClient(loop)) {
-                        ELOG(err_msg_);
+                        ASOCK_ELOG(err_msg_);
                         return;
                     }
                 } else {
@@ -746,7 +746,7 @@ private:
                     }
                     if (!is_ok) {
                         // only this client is closed. the server keeps running.
-                        DBG_LOG("close ..");
+                        ASOCK_DBG_LOG("close ..");
                         TerminateClient(ctx_ptr); 
 #ifdef __APPLE__
                         // Another thread may already use this Context for a new client.
@@ -760,7 +760,7 @@ private:
                 }
             }
         } //while
-        DBG_LOG("server thread exit");
+        ASOCK_DBG_LOG("server thread exit");
     }
 
     //-------------------------------------------------------------------------
@@ -818,10 +818,10 @@ private:
                 }
 #endif
                 if (is_readable && !RecvfromData(listen_context_ptr_)) {
-                    ELOG(err_msg_);
+                    ASOCK_ELOG(err_msg_);
                 }
                 if (is_writable && !SendPendingData(listen_context_ptr_)) {
-                    ELOG(err_msg_);
+                    ASOCK_ELOG(err_msg_);
                     return; //error!
                 }
             }
@@ -1000,7 +1000,7 @@ private:
         if ( result < 0 ) {
             err_msg_ = "bind error ["+ std::string(strerror(errno))+"]";
             if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
-                ELOG(server_ipc_socket_path_.c_str());
+                ASOCK_ELOG(server_ipc_socket_path_.c_str());
             }
             return false ;
         }

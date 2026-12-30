@@ -262,7 +262,7 @@ private :
         }
         is_client_thread_running_ = false;
         client_thread_id_ = std::thread::id();
-        DBG_LOG("client thread exited");
+        ASOCK_DBG_LOG("client thread exited");
     }
 
     //-------------------------------------------------------------------------
@@ -287,7 +287,7 @@ private :
 #elif __linux__
             err_msg_ = "epoll wait error [" + std::string(strerror(errno)) + "]";
 #endif
-            ELOG(err_msg_);
+            ASOCK_ELOG(err_msg_);
             return false;
         }
         if (event_cnt == 0) {

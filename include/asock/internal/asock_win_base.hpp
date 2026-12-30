@@ -97,7 +97,7 @@ public :
             return false;
         }
         // The buffer must be able to hold at least one header.
-        max_data_len_ = max_data_len < HEADER_SIZE ? HEADER_SIZE : max_data_len;
+        max_data_len_ = max_data_len < ASOCK_HEADER_SIZE ? ASOCK_HEADER_SIZE : max_data_len;
         return true;
     }
     /// @endcond
@@ -259,23 +259,23 @@ protected :
         }
         int opt_val = (int)max_data_len_ > opt_cur_max_msg_size ?
                       (int)max_data_len_ : opt_cur_max_msg_size;
-        DBG_LOG("curr SO_MAX_MSG_SIZE = " << opt_cur_max_msg_size );
-        DBG_LOG("max_data_len_ = " << max_data_len_ );
-        DBG_LOG("max val = " << opt_val );
+        ASOCK_DBG_LOG("curr SO_MAX_MSG_SIZE = " << opt_cur_max_msg_size );
+        ASOCK_DBG_LOG("max_data_len_ = " << max_data_len_ );
+        ASOCK_DBG_LOG("max val = " << opt_val );
         //--------------
         if (getsockopt(socket, SOL_SOCKET, SO_SNDBUF, (char*) &opt_cur, 
                        (SOCKLEN_T*)&opt_len) == -1) {
             BuildErrMsgString(WSAGetLastError());
             return false;
         }
-        DBG_LOG("curr SO_SNDBUF = " << opt_cur );
+        ASOCK_DBG_LOG("curr SO_SNDBUF = " << opt_cur );
         if (opt_val > opt_cur) {
             if (setsockopt(socket, SOL_SOCKET, SO_SNDBUF, (char*)&opt_val, 
                            sizeof(opt_val)) == -1) {
             BuildErrMsgString(WSAGetLastError());
                 return false;
             }
-            DBG_LOG("set SO_SNDBUF = " << opt_val );
+            ASOCK_DBG_LOG("set SO_SNDBUF = " << opt_val );
         }
         //--------------
         if (getsockopt(socket, SOL_SOCKET, SO_RCVBUF, (char*) & opt_cur, 
@@ -283,14 +283,14 @@ protected :
             BuildErrMsgString(WSAGetLastError());
             return false;
         }
-        DBG_LOG("curr SO_RCVBUF = " << opt_cur);
+        ASOCK_DBG_LOG("curr SO_RCVBUF = " << opt_cur);
         if (opt_val > opt_cur) {
             if (setsockopt(socket, SOL_SOCKET, SO_RCVBUF, (char*)&opt_val, 
                            sizeof(opt_val)) == -1) {
             BuildErrMsgString(WSAGetLastError());
                 return false;
             }
-            DBG_LOG("set SO_RCVBUF = " << opt_val );
+            ASOCK_DBG_LOG("set SO_RCVBUF = " << opt_val );
         }
         return true;
     }
@@ -343,7 +343,7 @@ protected :
             LocalFree(msg_buf);
         }
         err_msg_ = msg;
-        ELOG(msg);
+        ASOCK_ELOG(msg);
     }
 
     //-------------------------------------------------------------------------
@@ -409,7 +409,7 @@ protected :
         if (ctx_ptr->tls->TakeEncrypted(&encrypted) && !encrypted.empty()) {
             // The connection may be broken already : ignore errors.
             if (send(ctx_ptr->socket, encrypted.data(), (int)encrypted.size(), 0) < 0) {
-                DBG_LOG("close_notify was not sent");
+                ASOCK_DBG_LOG("close_notify was not sent");
             }
         }
     }
@@ -537,7 +537,7 @@ protected :
     //-------------------------------------------------------------------------
     // SetRawMode(true) : the packets have no header.
     size_t GetHeaderLen() const {
-        return is_raw_mode_ ? 0 : HEADER_SIZE;
+        return is_raw_mode_ ? 0 : ASOCK_HEADER_SIZE;
     }
 
     //-------------------------------------------------------------------------
@@ -664,7 +664,7 @@ protected :
         if (ctx_ptr->tls != nullptr) {
             return HandleEncryptedData(ctx_ptr, ctx_ptr->tls_recv_buffer.data(), bytes_transferred);
         }
-        //DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
+        //ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
 		//  " / capacity : " << ctx_ptr->GetBuffer()->GetCapacity() <<
 		//  " / total free : " << ctx_ptr->GetBuffer()->GetTotalFreeSpace() <<
 		//  " / linear free : " << ctx_ptr->GetBuffer()->GetLinearFreeSpace() <<
@@ -699,7 +699,7 @@ protected :
             }
             if(used_len > len) {
                 err_msg_ = "raw mode error [the callback has returned more than it was given]";
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 return false;
             }
             if(used_len == 0) {
@@ -753,7 +753,7 @@ protected :
             } else {
                 //got complete packet 
                 const size_t packet_len = ctx_ptr->per_recv_io_ctx->complete_recv_len;
-                //LOG("got complete packet:" << packet_len - HEADER_SIZE);
+                //ASOCK_LOG("got complete packet:" << packet_len - ASOCK_HEADER_SIZE);
                 // Usually the user gets the data in the receive buffer directly.
                 // Nothing is received into it until the callback returns.
                 std::unique_ptr<char[]> copied_packet;
@@ -766,7 +766,7 @@ protected :
                     copied_packet.reset(new (std::nothrow) char [packet_len]);
                     if (copied_packet == nullptr) {
                         err_msg_ = "mem alloc failed";
-                        ELOG(err_msg_);
+                        ASOCK_ELOG(err_msg_);
                         return false;
                     }
                     if (cumbuffer::OP_RSLT_OK !=
@@ -774,26 +774,26 @@ protected :
                             packet_len, copied_packet.get())) {
                         //error !
                         err_msg_ = ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg();
-                        ELOG(err_msg_);
+                        ASOCK_ELOG(err_msg_);
                         ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
                         return false;
                     }
                     complete_packet_data = copied_packet.get();
                 }
                 if (IsFileFrame(ParseHeader(complete_packet_data))) {
-                    if (!HandleFileFrame(ctx_ptr, complete_packet_data + HEADER_SIZE,
-                                         packet_len - HEADER_SIZE)) {
+                    if (!HandleFileFrame(ctx_ptr, complete_packet_data + ASOCK_HEADER_SIZE,
+                                         packet_len - ASOCK_HEADER_SIZE)) {
                         return false; // protocol error : close this connection
                     }
                 } else if (cb_on_recved_complete_packet_ != nullptr) {
                     //invoke user specific callback
                     cb_on_recved_complete_packet_(ctx_ptr, 
-                                                  complete_packet_data+HEADER_SIZE , 
-                                                  ctx_ptr->per_recv_io_ctx->complete_recv_len-HEADER_SIZE);
+                                                  complete_packet_data+ASOCK_HEADER_SIZE , 
+                                                  ctx_ptr->per_recv_io_ctx->complete_recv_len-ASOCK_HEADER_SIZE);
                 } else {
                     //invoke user specific implementation
-                    OnRecvedCompleteData(ctx_ptr, complete_packet_data+HEADER_SIZE, 
-                                         ctx_ptr->per_recv_io_ctx->complete_recv_len-HEADER_SIZE);
+                    OnRecvedCompleteData(ctx_ptr, complete_packet_data+ASOCK_HEADER_SIZE, 
+                                         ctx_ptr->per_recv_io_ctx->complete_recv_len-ASOCK_HEADER_SIZE);
                 }
                 ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
                 if (ctx_ptr->is_disconnect_requested) {
@@ -863,13 +863,13 @@ protected :
     // An invalid datagram is dropped, it must not affect the others.
     // UDP only. bytes_transferred bytes were received into the receive buffer.
     bool RecvfromData(size_t /*worker_id*/, Context* ctx_ptr, DWORD bytes_transferred) {
-        if (bytes_transferred < HEADER_SIZE) {
+        if (bytes_transferred < ASOCK_HEADER_SIZE) {
             err_msg_ = "invalid datagram received (too short)";
             ctx_ptr->GetBuffer()->ReSet();
             return true; // drop it
         }
         ctx_ptr->GetBuffer()->IncreaseData(bytes_transferred);
-        //DBG_LOG(asock::GetSockUsageName(sock_usage_) << ": worker="<< worker_id 
+        //ASOCK_DBG_LOG(asock::GetSockUsageName(sock_usage_) << ": worker="<< worker_id 
         //  <<",sock="<<ctx_ptr->socket
         //  <<",GetCumulatedLen = " << ctx_ptr->GetBuffer()->GetCumulatedLen() 
         //  << ",recv_ref_cnt=" << ctx_ptr->recv_ref_cnt 
@@ -878,7 +878,7 @@ protected :
         char* complete_packet_data = new (std::nothrow) char[bytes_transferred]; //XXX TODO !!!
         if (complete_packet_data == nullptr) {
             err_msg_ = "mem alloc failed";
-            ELOG(err_msg_);
+            ASOCK_ELOG(err_msg_);
             ctx_ptr->GetBuffer()->ReSet();
             return true; // drop it
         }
@@ -888,32 +888,32 @@ protected :
             err_msg_ = ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg();
             //ctx_ptr->per_recv_io_ctx->is_packet_len_calculated = false;
             delete[] complete_packet_data; //XXX
-            DBG_ELOG("error! ");
+            ASOCK_DBG_ELOG("error! ");
             //exit(1);
             return false;
         }
         //XXX UDP 이므로 받는 버퍼를 초기화해서, linear free space를 초기화 상태로 
         ctx_ptr->GetBuffer()->ReSet(); //this is udp. all data has arrived!
-        //DBG_LOG("worker=" << worker_id << ",sock=" << ctx_ptr->sock_id_copy 
+        //ASOCK_DBG_LOG("worker=" << worker_id << ",sock=" << ctx_ptr->sock_id_copy 
         //  << ",recv_ref_cnt=" << ctx_ptr->recv_ref_cnt 
         //  << ":got complete data [" << complete_packet_data << "]");
 
         const size_t data_len = ParseHeader(complete_packet_data);
-        if(data_len != (size_t)bytes_transferred - HEADER_SIZE) {
+        if(data_len != (size_t)bytes_transferred - ASOCK_HEADER_SIZE) {
             err_msg_ = "invalid datagram received (malformed or truncated)";
-            ELOG(err_msg_);
+            ASOCK_ELOG(err_msg_);
             delete[] complete_packet_data;
             return true; // drop it
         }
 
         if (cb_on_recved_complete_packet_ != nullptr) {
             //invoke user specific callback
-            cb_on_recved_complete_packet_(ctx_ptr, complete_packet_data+HEADER_SIZE, 
-                                          bytes_transferred - HEADER_SIZE ); //udp
+            cb_on_recved_complete_packet_(ctx_ptr, complete_packet_data+ASOCK_HEADER_SIZE, 
+                                          bytes_transferred - ASOCK_HEADER_SIZE ); //udp
         } else {
             //invoke user specific implementation
-            OnRecvedCompleteData(ctx_ptr, complete_packet_data+HEADER_SIZE, 
-                                 bytes_transferred-HEADER_SIZE); //udp
+            OnRecvedCompleteData(ctx_ptr, complete_packet_data+ASOCK_HEADER_SIZE, 
+                                 bytes_transferred-ASOCK_HEADER_SIZE); //udp
         }
         delete[] complete_packet_data; //XXX
         return true;
@@ -925,18 +925,18 @@ protected :
     // returns the length of the packet with the header, MORE_TO_COME if the header is incomplete,
     // or INVALID_PACKET_LEN if the packet is too large or there is not enough memory.
     size_t  OnCalculateDataLen(Context* ctx_ptr) {
-        //DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
+        //ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
         //  " / capacity : " << ctx_ptr->GetBuffer()->GetCapacity() <<
         //  " / total free : " << ctx_ptr->GetBuffer()->GetTotalFreeSpace() <<
         //  " / linear free : " << ctx_ptr->GetBuffer()->GetLinearFreeSpace() <<
         //  " / cumulated : " << ctx_ptr->GetBuffer()->GetCumulatedLen());
 
-        if (ctx_ptr->GetBuffer()->GetCumulatedLen() < (int)HEADER_SIZE) {
-            DBG_LOG("more to come");
+        if (ctx_ptr->GetBuffer()->GetCumulatedLen() < (int)ASOCK_HEADER_SIZE) {
+            ASOCK_DBG_LOG("more to come");
             return asock::MORE_TO_COME; //more to come 
         }
         ST_HEADER header;
-        ctx_ptr->GetBuffer()->PeekData(HEADER_SIZE, header.data_len);
+        ctx_ptr->GetBuffer()->PeekData(ASOCK_HEADER_SIZE, header.data_len);
         size_t data_len = ParseHeader(header.data_len);
         if(IsFileFrame(data_len)) {
             data_len = GetFileFrameLen(data_len);
@@ -948,9 +948,9 @@ protected :
             err_msg_ = "invalid packet header received";
             return INVALID_PACKET_LEN;
         }
-        size_t supposed_total_len = data_len + HEADER_SIZE;
+        size_t supposed_total_len = data_len + ASOCK_HEADER_SIZE;
         if (supposed_total_len > ctx_ptr->GetBuffer()->GetCapacity()) {
-            //DBG_RED_LOG("(usg:" << this->sock_usage_ << ")sock:" 
+            //ASOCK_DBG_RED_LOG("(usg:" << this->sock_usage_ << ")sock:" 
             //  << ctx_ptr->socket << " / packet length : " << supposed_total_len 
             //  << " / buffer is insufficient => increase buffer");
             
@@ -962,13 +962,13 @@ protected :
                 return INVALID_PACKET_LEN;
             }
 
-            //DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
+            //ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
             //  " / capacity : " << ctx_ptr->GetBuffer()->GetCapacity() <<
             //  " / total free : " << ctx_ptr->GetBuffer()->GetTotalFreeSpace() <<
             //  " / linear free : " << ctx_ptr->GetBuffer()->GetLinearFreeSpace() <<
             //  " / cumulated : " << ctx_ptr->GetBuffer()->GetCumulatedLen());
         };
-        DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
+        ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket <<
                 " / packet length : " << supposed_total_len);
         return supposed_total_len;
     }
@@ -1009,7 +1009,7 @@ protected :
     /// If SetMaxPacketLen() bytes or more are left, the connection is closed : use large data
     /// piece by piece. It is also closed if you return more than len.
     virtual size_t OnRecvedRawData(Context*, const char* const, size_t len) {
-        ELOG("OnRecvedRawData not implemented");
+        ASOCK_ELOG("OnRecvedRawData not implemented");
         return len;
     }
 

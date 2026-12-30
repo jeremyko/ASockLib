@@ -58,7 +58,7 @@ class Server {
         //---------------------------------------
         //this is echo server
         if (!server_.SendData(ctx_ptr, data_ptr, len)) {
-            ELOG( "error! "<< server_.GetLastErrMsg() ); 
+            std::cerr << "error! "<< server_.GetLastErrMsg() <<"\n"; 
             return false; // the server keeps running
         }
         return true;

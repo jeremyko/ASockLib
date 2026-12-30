@@ -25,7 +25,7 @@ using asock::FileFrame;
 using asock::FileInfo;
 using asock::FileReader;
 using asock::FileWriter;
-using asock::ST_HEADER; // for HEADER_SIZE
+using asock::ASOCK_HEADER_SIZE;
 
 namespace {
 
@@ -37,8 +37,8 @@ std::string ToString(const std::vector<char>& data) {
 bool Parse(const std::vector<char>& data, FileFrame* frame) {
     const size_t value = asock::ParseHeader(data.data());
     EXPECT_TRUE(asock::IsFileFrame(value));
-    EXPECT_EQ(asock::GetFileFrameLen(value), data.size() - HEADER_SIZE);
-    return asock::ParseFileFrame(data.data() + HEADER_SIZE, data.size() - HEADER_SIZE, frame);
+    EXPECT_EQ(asock::GetFileFrameLen(value), data.size() - ASOCK_HEADER_SIZE);
+    return asock::ParseFileFrame(data.data() + ASOCK_HEADER_SIZE, data.size() - ASOCK_HEADER_SIZE, frame);
 }
 
 std::string MakePattern(size_t len) {
@@ -95,7 +95,7 @@ TEST(FileFrameTest, ParsesWhatWasBuilt) {
     const std::string chunk = MakePattern(asock::FILE_CHUNK_LEN);
     data.clear();
     asock::AppendFileFrame(&data, EnumFileFrame::FRAME_DATA, 7, chunk.data(), chunk.size());
-    EXPECT_EQ(data.size(), HEADER_SIZE + asock::MAX_FILE_FRAME_LEN);
+    EXPECT_EQ(data.size(), ASOCK_HEADER_SIZE + asock::MAX_FILE_FRAME_LEN);
     ASSERT_TRUE(Parse(data, &frame));
     EXPECT_EQ(frame.type, EnumFileFrame::FRAME_DATA);
     EXPECT_EQ(frame.id, 7u);

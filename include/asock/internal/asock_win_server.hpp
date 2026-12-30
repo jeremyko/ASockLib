@@ -234,7 +234,7 @@ public :
     /// after the callbacks have returned, and the rest is released by the next StopServer() call
     /// or by the destructor.
     void StopServer() {
-        DBG_LOG("stop server invoked");
+        ASOCK_DBG_LOG("stop server invoked");
         if (IsServerThread()) {
             is_need_accept_ = false;
             is_server_running_ = false;
@@ -283,7 +283,7 @@ public :
         }
         // Remove only the file created by this server.
         if (!bound_ipc_path_.empty()) {
-            DBG_LOG("unlink :" << bound_ipc_path_);
+            ASOCK_DBG_LOG("unlink :" << bound_ipc_path_);
             DeleteFileA(bound_ipc_path_.c_str());
             bound_ipc_path_.clear();
         }
@@ -604,7 +604,7 @@ private :
         }
         shutdown(ctx_ptr->socket, SD_BOTH);
         if (0 != closesocket(ctx_ptr->socket)) {
-            ELOG("sock=" << ctx_ptr->socket << ",close socket error! : " << WSAGetLastError());
+            ASOCK_ELOG("sock=" << ctx_ptr->socket << ",close socket error! : " << WSAGetLastError());
         }
         ctx_ptr->socket = INVALID_SOCKET;
     }
@@ -638,7 +638,7 @@ private :
         if (ctx_ptr->socket == INVALID_SOCKET || !ctx_ptr->is_connected ||
             ctx_ptr->is_disconnect_requested || ctx_ptr->is_disconnect_after_send ||
             ctx_ptr->is_tls_handshaking) {
-            DBG_ELOG("diconnected socket, failed.");
+            ASOCK_DBG_ELOG("diconnected socket, failed.");
             err_msg_ = "send error [not connected]";
             return false;
         }
@@ -697,7 +697,7 @@ private :
         //buffer 가 각각 필요함(전송 여부 비동기 통지, 중첩)
         PER_IO_DATA* per_send_io_data = PopPerIoDataFromCache();
         if (per_send_io_data == nullptr) {
-            ELOG("mem alloc failed");
+            ASOCK_ELOG("mem alloc failed");
             delete [] send_buffer;
             return false;
         }
@@ -814,12 +814,12 @@ private :
         }
         if (!is_notified) {
             // The user does not know this connection.
-            DBG_LOG("tls handshake was not completed");
+            ASOCK_DBG_LOG("tls handshake was not completed");
             tls_handshakes_.Remove(ctx_ptr);
             CloseCtxSocket(ctx_ptr, is_graceful);
             return;
         }
-        DBG_LOG(" sock=" << ctx_ptr->sock_id_copy
+        ASOCK_DBG_LOG(" sock=" << ctx_ptr->sock_id_copy
                 << ", send_ref_cnt=" << ctx_ptr->send_ref_cnt
                 << ", recv_ref_cnt=" << ctx_ptr->recv_ref_cnt
                 << ", connection closing ,graceful="
@@ -850,7 +850,7 @@ private :
         if (server_thread_cnt_ > 0) {
             worker_cnt = server_thread_cnt_;
         }
-        DBG_LOG("(server) worker cnt = " << worker_cnt);
+        ASOCK_DBG_LOG("(server) worker cnt = " << worker_cnt);
         try {
             for (size_t i = 0; i < worker_cnt ; i++) {
                 worker_threads_.push_back(
@@ -882,10 +882,10 @@ private :
             } else if (ctx->tls == nullptr) {
                 // The rest of the packet follows : then the packet need not be copied.
                 ctx->GetBuffer()->MoveToFront(per_io_ctx->is_packet_len_calculated ?
-                                              per_io_ctx->complete_recv_len : HEADER_SIZE);
+                                              per_io_ctx->complete_recv_len : ASOCK_HEADER_SIZE);
             }
             size_t free_linear_len = ctx->GetBuffer()->GetLinearFreeSpace();
-            DBG_LOG("want to recv len = " << free_linear_len);
+            ASOCK_DBG_LOG("want to recv len = " << free_linear_len);
             if (ctx->tls == nullptr && free_linear_len == 0) {
                 err_msg_ = "no linear free space left";
                 return false;
@@ -956,14 +956,14 @@ private :
                     std::string(ctx_ptr->per_recv_io_ctx->cum_buffer.GetErrMsg());
                 delete ctx_ptr->per_recv_io_ctx;
                 delete ctx_ptr;
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 return false;
             }
             ctx_ptr->pending_send_deque.clear();
             ReSetCtxPtr(ctx_ptr);
             queue_ctx_cache_.push(ctx_ptr);
         }
-        //LOG("build ctx: queue_ctx_cache_ size =" << queue_ctx_cache_.size());
+        //ASOCK_LOG("build ctx: queue_ctx_cache_ size =" << queue_ctx_cache_.size());
         return true;
     }
     //-------------------------------------------------------------------------
@@ -974,13 +974,13 @@ private :
         ReSetCtxPtr(ctx_ptr);
         active_ctxs_.erase(ctx_ptr);
         queue_ctx_cache_.push(ctx_ptr);
-        //LOG("push: queue ctx cache size = " << queue_ctx_cache_.size());
+        //ASOCK_LOG("push: queue ctx cache size = " << queue_ctx_cache_.size());
     }
 
     //-------------------------------------------------------------------------
     // Deletes the Contexts. All of them must be in the cache : no connection exists any more.
     void ClearClientCache() {
-        DBG_LOG("======= clear all ctx cache ======== : " << queue_ctx_cache_.size());
+        ASOCK_DBG_LOG("======= clear all ctx cache ======== : " << queue_ctx_cache_.size());
         std::lock_guard<std::mutex> lock(ctx_cache_lock_);
         while (!queue_ctx_cache_.empty()) {
             Context* ctx_ptr = queue_ctx_cache_.front();
@@ -989,7 +989,7 @@ private :
                 delete [] pending_sent.pending_sent_data;
                 ctx_ptr->pending_send_deque.pop_front();
             }
-            //LOG("delete per rec io ctx");
+            //ASOCK_LOG("delete per rec io ctx");
 			delete ctx_ptr->per_recv_io_ctx; 
             delete ctx_ptr;
             queue_ctx_cache_.pop();
@@ -1051,13 +1051,13 @@ private :
     // SendData 에서만 사용함
     // per_io_data_cache_lock_ must be held. Creates max_event_ * 2 objects.
     bool BuildPerIoDataCache() {
-        DBG_LOG("queue_per_io_data_cache_ alloc ");
+        ASOCK_DBG_LOG("queue_per_io_data_cache_ alloc ");
         PER_IO_DATA* per_io_data_ptr = nullptr;
         for (size_t i = 0; i < max_event_ * 2; i++) {
             per_io_data_ptr = new (std::nothrow) PER_IO_DATA;
             if (nullptr == per_io_data_ptr) {
                 err_msg_ = "per_io_data alloc failed !";
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 return false;
             }
             // send 에서만 사용되므로 현재 cumbuffer 불필요.
@@ -1071,7 +1071,7 @@ private :
             SecureZeroMemory((PVOID)&per_io_data_ptr->overlapped, sizeof(WSAOVERLAPPED));
             queue_per_io_data_cache_.push(per_io_data_ptr);
         }
-        DBG_LOG("build per io data: queue_per_io_data_cache_ size =" << queue_per_io_data_cache_.size());
+        ASOCK_DBG_LOG("build per io data: queue_per_io_data_cache_ size =" << queue_per_io_data_cache_.size());
         return true;
     }
     //-------------------------------------------------------------------------
@@ -1083,7 +1083,7 @@ private :
         if (!queue_per_io_data_cache_.empty()) {
             per_io_data_ptr = queue_per_io_data_cache_.front();
             queue_per_io_data_cache_.pop();
-            //LOG("queue_per_io_data_cache_ not empty! -> " << queue_per_io_data_cache_.size());
+            //ASOCK_LOG("queue_per_io_data_cache_ not empty! -> " << queue_per_io_data_cache_.size());
             return per_io_data_ptr;
         }
         //alloc new !!!
@@ -1111,14 +1111,14 @@ private :
         per_io_data_ptr->sent_len = 0;
         //per_io_data_ptr->cum_buffer.ReSet(); //현재 send 에서만 사용하므로 불필요
         queue_per_io_data_cache_.push(per_io_data_ptr);
-        DBG_LOG("queue_per_io_data_cache_ client cache size = " << queue_per_io_data_cache_.size());
+        ASOCK_DBG_LOG("queue_per_io_data_cache_ client cache size = " << queue_per_io_data_cache_.size());
     }
 
     //-------------------------------------------------------------------------
     // SendData 에서만 사용함
     // Deletes all objects of the cache.
     void ClearPerIoDataCache() {
-        //LOG("~~~~ clear: queue_per_io_data_cache_ size =" << queue_per_io_data_cache_.size());
+        //ASOCK_LOG("~~~~ clear: queue_per_io_data_cache_ size =" << queue_per_io_data_cache_.size());
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
         while (!queue_per_io_data_cache_.empty()) {
             PER_IO_DATA* per_io_data_ptr = queue_per_io_data_cache_.front();
@@ -1169,7 +1169,7 @@ private :
             }
             Context* ctx_ptr = PopClientContextFromCache();
             if (ctx_ptr == nullptr) {
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 closesocket(client_sock);
                 continue;
             }
@@ -1185,7 +1185,7 @@ private :
                 continue;
             }
             if (!CreateTlsSession(&ctx_ptr->tls)) {
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 CloseCtxSocket(ctx_ptr);
                 ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
                 continue;
@@ -1206,7 +1206,7 @@ private :
             connections_.Add(ctx_ptr);
             // XXX iocp 초기화 완료후 사용자의 콜백을 호출해야 함. 
             // 사용자가 콜백에서 send를 시도할수 있기 때문.
-            DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
+            ASOCK_DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
             { //lock scope
                 std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
                 CallbackScope callback_scope(ctx_ptr);
@@ -1222,7 +1222,7 @@ private :
             }
             ReleaseCtx(ctx_ptr, ctx_ptr->recv_ref_cnt);
         } //while
-        //LOG("accept thread exiting");
+        //ASOCK_LOG("accept thread exiting");
     }
 
     //-------------------------------------------------------------------------
@@ -1298,7 +1298,7 @@ private :
                 RecvfromData(worker_index, ctx_ptr, bytes_transferred);
             }
             if (ctx_ptr->is_connected && !IssueRecv(ctx_ptr)) {
-                ELOG("udp server can not receive any more : " << err_msg_);
+                ASOCK_ELOG("udp server can not receive any more : " << err_msg_);
                 TerminateClient(ctx_ptr);
                 is_server_running_ = false;
             }
@@ -1306,7 +1306,7 @@ private :
         }
         if (err != 0) {
             // client hard close(ERROR_NETNAME_DELETED), or closed by this server
-            DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", recv failed, err=" << err);
+            ASOCK_DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", recv failed, err=" << err);
             TerminateClient(ctx_ptr, ctx_ptr->is_disconnect_requested); //force close
             return;
         }
@@ -1333,7 +1333,7 @@ private :
     void OnSendCompleted(Context* ctx_ptr, PER_IO_DATA* per_io_ctx,
                          DWORD bytes_transferred, int err) {
         if (err != 0) {
-            DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
+            ASOCK_DBG_LOG("sock=" << ctx_ptr->sock_id_copy << ", send failed, err=" << err);
             ReleaseSendIoData(ctx_ptr, per_io_ctx);
             if (ctx_ptr->tls != nullptr) {
                 // Another thread may be about to invoke the connected callback.

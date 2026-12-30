@@ -137,7 +137,7 @@ public :
             return false;
         }
         // The buffer must be able to hold at least one header.
-        max_data_len_ = max_data_len < HEADER_SIZE ? HEADER_SIZE : max_data_len;
+        max_data_len_ = max_data_len < ASOCK_HEADER_SIZE ? ASOCK_HEADER_SIZE : max_data_len;
         return true;
     }
     /// @endcond
@@ -285,7 +285,7 @@ private:
     //-------------------------------------------------------------------------
     // SetRawMode(true) : the packets have no header.
     size_t GetHeaderLen() const {
-        return is_raw_mode_ ? 0 : HEADER_SIZE;
+        return is_raw_mode_ ? 0 : ASOCK_HEADER_SIZE;
     }
 
     //-------------------------------------------------------------------------
@@ -393,7 +393,7 @@ private:
                 } else if ( errno != EINTR ) {
                     // err_msg_ need lock for multithread
                     err_msg_ = "send error [" + std::string(strerror(errno)) + "]";
-                    ELOG(err_msg_);
+                    ASOCK_ELOG(err_msg_);
                     return false;
                 }
             }
@@ -500,18 +500,18 @@ private:
     // returns the length of the packet with the header, MORE_TO_COME if the header is incomplete,
     // or INVALID_PACKET_LEN if the packet is too large or there is not enough memory.
     size_t  OnCalculateDataLen(Context* ctx_ptr) {
-        // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
+        // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
         //  " / capacity : " << ctx_ptr->recv_buffer.GetCapacity() <<
         //  " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace() <<
         //  " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace() <<
         //  " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
  
-        if( ctx_ptr->recv_buffer.GetCumulatedLen() < (int)HEADER_SIZE ) {
-            DBG_LOG("more to come");
+        if( ctx_ptr->recv_buffer.GetCumulatedLen() < (int)ASOCK_HEADER_SIZE ) {
+            ASOCK_DBG_LOG("more to come");
             return asock::MORE_TO_COME ; //more to come
         }
         ST_HEADER header ;
-        ctx_ptr->recv_buffer.PeekData(HEADER_SIZE, header.data_len);
+        ctx_ptr->recv_buffer.PeekData(ASOCK_HEADER_SIZE, header.data_len);
         size_t data_len = ParseHeader(header.data_len);
         if(IsFileFrame(data_len)) {
             data_len = GetFileFrameLen(data_len);
@@ -523,9 +523,9 @@ private:
             err_msg_ = "invalid packet header received";
             return INVALID_PACKET_LEN;
         }
-        size_t supposed_total_len = data_len + HEADER_SIZE;
+        size_t supposed_total_len = data_len + ASOCK_HEADER_SIZE;
         if(supposed_total_len > ctx_ptr->recv_buffer.GetCapacity()) {
-            // DBG_RED_LOG( "(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
+            // ASOCK_DBG_RED_LOG( "(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
             //  " / packet length : " << supposed_total_len <<
             //  " / buffer is insufficient => increase buffer");
 
@@ -538,13 +538,13 @@ private:
                 return INVALID_PACKET_LEN;
             }
 
-            // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
+            // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
             //  " / capacity : " << ctx_ptr->recv_buffer.GetCapacity() <<
             //  " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace() <<
             //  " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace() <<
             //  " / cumulated : " << ctx_ptr->recv_buffer.GetCumulatedLen() );
         }
-        // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  
+        // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  
         //   << " / packet length : " << supposed_total_len );
         return supposed_total_len ;
     }
@@ -558,7 +558,7 @@ private:
     /// @return ignored. To close the connection, use DisconnectById() (server) or
     ///         Disconnect() (client).
     virtual bool OnRecvedCompleteData(Context* , const char* const , size_t ) {
-        ELOG("OnRecvedCompleteData not implemented");
+        ASOCK_ELOG("OnRecvedCompleteData not implemented");
         return false;
     }
 
@@ -585,7 +585,7 @@ private:
     /// If SetMaxPacketLen() bytes or more are left, the connection is closed : use large data
     /// piece by piece. It is also closed if you return more than len.
     virtual size_t OnRecvedRawData(Context*, const char* const, size_t len) {
-        ELOG("OnRecvedRawData not implemented");
+        ASOCK_ELOG("OnRecvedRawData not implemented");
         return len;
     }
 
@@ -670,7 +670,7 @@ protected :
         if (ctx_ptr->tls->TakeEncrypted(&encrypted) && !encrypted.empty()) {
             // The connection may be broken already : ignore errors.
             if (send(ctx_ptr->socket, encrypted.data(), encrypted.size(), SEND_FLAGS) < 0) {
-                DBG_LOG("close_notify was not sent");
+                ASOCK_DBG_LOG("close_notify was not sent");
             }
         }
     }
@@ -866,9 +866,9 @@ protected :
     // writable. If everything was sent, the event for writing is switched off.
     bool SendPendingData(Context* ctx_ptr) {
         std::lock_guard<std::mutex> guard(ctx_ptr->ctx_lock);
-        //LOG("lock !!\n");
+        //ASOCK_LOG("lock !!\n");
         while(!ctx_ptr->pending_send_deque.empty()) {
-            //LOG("pending send");
+            //ASOCK_LOG("pending send");
             PENDING_SENT pending_sent = ctx_ptr->pending_send_deque.front();
             ssize_t sent_len = 0;
             if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
@@ -888,7 +888,7 @@ protected :
             if( sent_len > 0 ) {
                 ctx_ptr->pending_send_size -= sent_len;
                 if((size_t)sent_len == pending_sent.pending_sent_len) {
-                    //LOG("all pending sent :" + std::to_string(pending_sent.pending_sent_len));
+                    //ASOCK_LOG("all pending sent :" + std::to_string(pending_sent.pending_sent_len));
                     ctx_ptr->pending_send_size -= PENDING_SEND_ITEM_SIZE;
                     delete [] pending_sent.pending_sent_data;
                     ctx_ptr->pending_send_deque.pop_front();
@@ -976,7 +976,7 @@ protected :
             }
             if(used_len > len) {
                 err_msg_ = "raw mode error [the callback has returned more than it was given]";
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 return false;
             }
             if(used_len == 0) {
@@ -1028,7 +1028,7 @@ protected :
             } else if(ctx_ptr->complete_packet_len > ctx_ptr->recv_buffer.GetCumulatedLen()) {
                 // 이미 recv 한 이후 임. 만약 OnCalculateDataLen 에서 버퍼 증가 재할당이 발생했다면,
                 // 한번더 recv 가 수행될것이다.
-                // DBG_GREEN_LOG("(usg:" << this->sock_usage_ << ")sock:"
+                // ASOCK_DBG_GREEN_LOG("(usg:" << this->sock_usage_ << ")sock:"
                 //     << ctx_ptr->socket << " / need to recv more, buffer cumulated : "
                 //     << ctx_ptr->recv_buffer.GetCumulatedLen() ) ;
                 return true; //need to recv more
@@ -1059,22 +1059,22 @@ protected :
                 }
 
                 if(IsFileFrame(ParseHeader(complete_packet_data))) {
-                    if(!HandleFileFrame(ctx_ptr, complete_packet_data + HEADER_SIZE,
-                                        ctx_ptr->complete_packet_len - HEADER_SIZE)) {
+                    if(!HandleFileFrame(ctx_ptr, complete_packet_data + ASOCK_HEADER_SIZE,
+                                        ctx_ptr->complete_packet_len - ASOCK_HEADER_SIZE)) {
                         return false; // protocol error : close this connection
                     }
                 } else if(cb_on_recved_complete_packet_!=nullptr) {
                     //invoke user specific callback
                     cb_on_recved_complete_packet_ (ctx_ptr,
-                              complete_packet_data + HEADER_SIZE ,
-                              ctx_ptr->complete_packet_len - HEADER_SIZE );
+                              complete_packet_data + ASOCK_HEADER_SIZE ,
+                              ctx_ptr->complete_packet_len - ASOCK_HEADER_SIZE );
                 } else {
                     //invoke user specific implementation
                     OnRecvedCompleteData(ctx_ptr,
-                               complete_packet_data + HEADER_SIZE , 
-                               ctx_ptr->complete_packet_len - HEADER_SIZE );
+                               complete_packet_data + ASOCK_HEADER_SIZE , 
+                               ctx_ptr->complete_packet_len - ASOCK_HEADER_SIZE );
                 }
-                // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
+                // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
                 //    << " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()
                 //    << " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace()
                 //    << " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace()
@@ -1321,7 +1321,7 @@ protected :
             return RecvEncryptedData(ctx_ptr);
         }
 
-        // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
+        // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket  <<
         //     " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()  <<
         //     " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace()  <<
         //     " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace() <<
@@ -1334,7 +1334,7 @@ protected :
         } else {
             // The rest of the packet follows : then the packet need not be copied.
             ctx_ptr->recv_buffer.MoveToFront(ctx_ptr->is_packet_len_calculated ?
-                                             ctx_ptr->complete_packet_len : HEADER_SIZE);
+                                             ctx_ptr->complete_packet_len : ASOCK_HEADER_SIZE);
         }
         size_t free_linear_len = ctx_ptr->recv_buffer.GetLinearFreeSpace();
         if(free_linear_len == 0) {
@@ -1345,7 +1345,7 @@ protected :
                               ctx_ptr->recv_buffer.GetLinearAppendPtr(),
                                 free_linear_len, 0);
         if( recved_len > 0) {
-            // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
+            // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
             //    << " / want to recv : " << free_linear_len
             //    << " / actual recved :" << recved_len );
 
@@ -1354,7 +1354,7 @@ protected :
         } else if( recved_len == 0 ) {
             err_msg_ = "recv 0, client disconnected , fd:"
                     + std::to_string(ctx_ptr->socket);
-            DBG_LOG(err_msg_);
+            ASOCK_DBG_LOG(err_msg_);
             return false ;
         } else if( errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR ) {
             err_msg_ = "recv error [" + std::string(strerror(errno)) + "]";
@@ -1378,12 +1378,12 @@ protected :
                                 0,
                                 (struct sockaddr *)&ctx_ptr->udp_remote_addr,
                                 &addrlen ); 
-        if( recved_len >= 0 && recved_len < (ssize_t)HEADER_SIZE ) {
+        if( recved_len >= 0 && recved_len < (ssize_t)ASOCK_HEADER_SIZE ) {
             err_msg_ = "invalid datagram received (too short)";
             return true; // drop it
         }
         if( recved_len > 0) {
-            // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
+            // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
             //     << " / actual recved :" << recved_len );
 
             ctx_ptr->recv_buffer.IncreaseData(recved_len);
@@ -1391,7 +1391,7 @@ protected :
             char* complete_packet_data = new (std::nothrow) char [recved_len] ;
             if(complete_packet_data == NULL) {
                 err_msg_ = "memory alloc failed!";
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 ctx_ptr->recv_buffer.ReSet();
                 return true; // drop it
             }
@@ -1399,7 +1399,7 @@ protected :
             ctx_ptr->recv_buffer.GetData(recved_len, complete_packet_data )) {
                 //error !
                 err_msg_ = ctx_ptr->recv_buffer.GetErrMsg();
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 ctx_ptr->is_packet_len_calculated = false;
                 delete[] complete_packet_data; 
                 return false;
@@ -1409,25 +1409,25 @@ protected :
 
             // malformed, or truncated because the buffer is smaller than the datagram
             const size_t data_len = ParseHeader(complete_packet_data);
-            if(data_len != (size_t)recved_len - HEADER_SIZE) {
+            if(data_len != (size_t)recved_len - ASOCK_HEADER_SIZE) {
                 err_msg_ = "invalid datagram received (malformed or truncated)";
-                ELOG(err_msg_);
+                ASOCK_ELOG(err_msg_);
                 delete[] complete_packet_data;
                 return true; // drop it
             }
 
             if(cb_on_recved_complete_packet_!=nullptr) {
                 //invoke user specific callback
-                cb_on_recved_complete_packet_ (ctx_ptr, complete_packet_data + HEADER_SIZE ,
-                                               recved_len - HEADER_SIZE);
+                cb_on_recved_complete_packet_ (ctx_ptr, complete_packet_data + ASOCK_HEADER_SIZE ,
+                                               recved_len - ASOCK_HEADER_SIZE);
             } else {
                 //invoke user specific implementation
-                OnRecvedCompleteData(ctx_ptr,complete_packet_data + HEADER_SIZE ,
-                             recved_len - HEADER_SIZE);
+                OnRecvedCompleteData(ctx_ptr,complete_packet_data + ASOCK_HEADER_SIZE ,
+                             recved_len - ASOCK_HEADER_SIZE);
             }
             delete[] complete_packet_data;
 
-            // DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
+            // ASOCK_DBG_LOG("(usg:" << this->sock_usage_ << ")sock:" << ctx_ptr->socket
             //     << " / capacity : " << ctx_ptr->recv_buffer.GetCapacity()
             //     << " / total free : " << ctx_ptr->recv_buffer.GetTotalFreeSpace()
             //     << " / linear free : " << ctx_ptr->recv_buffer.GetLinearFreeSpace()

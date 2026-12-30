@@ -69,7 +69,7 @@ public :
         }
         client_ctx_.per_recv_io_ctx = new (std::nothrow) PER_IO_DATA;
         if (client_ctx_.per_recv_io_ctx == nullptr) {
-            DBG_ELOG("mem alloc failed");
+            ASOCK_DBG_ELOG("mem alloc failed");
             return false;
         }
         client_ctx_.socket = socket(AF_INET, SOCK_DGRAM, 0);

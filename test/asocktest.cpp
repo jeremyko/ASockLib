@@ -13,7 +13,7 @@
 #define TEST_IPC_PATH "asock.test.ipc"
 #define BUFFER_SIZE 1024
 // make buffer insufficient for test
-#define INSUFFICIENT_BUFFER_SIZE (4 + 20) // HEADER_SIZE(4) + user_data(20)
+#define INSUFFICIENT_BUFFER_SIZE (4 + 20) // ASOCK_HEADER_SIZE(4) + user_data(20)
 
 ////////////////////////////////////////////////////////////////////////////////
 template <typename Base>
@@ -36,7 +36,7 @@ class Server : public Base {
             cli_msg_ = packet;
         }
         if (!this->SendData(  ctx_ptr, data_ptr, len)) {
-            ELOG("error! "<< this->GetLastErrMsg());
+            ASOCK_ELOG("error! "<< this->GetLastErrMsg());
             return false;
         }
         return true;
@@ -75,8 +75,8 @@ TEST(AllTest, SendRecv) {
 	EXPECT_TRUE(clientTcp1.InitTcpClient("127.0.0.1", 9990, 3, INSUFFICIENT_BUFFER_SIZE));
     EXPECT_TRUE(clientTcp1.SendToServer(test_msg.c_str(), test_msg.length()));
 	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	LOG("BUF ==> svr : [" << serverTcp1.GetCliMsg() << " len : " << serverTcp1.GetCliMsg().length()<<"]");
-	LOG("    ==> cli : [" << clientTcp1.GetSvrRes() << " len : " << clientTcp1.GetSvrRes().length()<<"]");
+	ASOCK_LOG("BUF ==> svr : [" << serverTcp1.GetCliMsg() << " len : " << serverTcp1.GetCliMsg().length()<<"]");
+	ASOCK_LOG("    ==> cli : [" << clientTcp1.GetSvrRes() << " len : " << clientTcp1.GetSvrRes().length()<<"]");
     EXPECT_EQ(serverTcp1.GetCliMsg(), test_msg);
     EXPECT_EQ(clientTcp1.GetSvrRes(), test_msg);
 	clientTcp1.Disconnect();
@@ -88,8 +88,8 @@ TEST(AllTest, SendRecv) {
 	EXPECT_TRUE(clientTcp2.InitTcpClient("127.0.0.1", 9990));
 	EXPECT_TRUE(clientTcp2.SendToServer(test_msg.c_str(),test_msg.length()));
 	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	LOG( "TCP ==> svr : [" << serverTcp2.GetCliMsg() << " len : " << serverTcp2.GetCliMsg().length() <<"]");
-	LOG( "    ==> cli : [" << clientTcp2.GetSvrRes() << " len : " << clientTcp2.GetSvrRes().length() <<"]");
+	ASOCK_LOG( "TCP ==> svr : [" << serverTcp2.GetCliMsg() << " len : " << serverTcp2.GetCliMsg().length() <<"]");
+	ASOCK_LOG( "    ==> cli : [" << clientTcp2.GetSvrRes() << " len : " << clientTcp2.GetSvrRes().length() <<"]");
     EXPECT_EQ(serverTcp2.GetCliMsg(), test_msg);
     EXPECT_EQ(clientTcp2.GetSvrRes(), test_msg);
 	clientTcp2.Disconnect();
@@ -101,8 +101,8 @@ TEST(AllTest, SendRecv) {
 	EXPECT_TRUE(clientUdp.InitUdpClient("127.0.0.1", 9990, BUFFER_SIZE));
 	EXPECT_TRUE(clientUdp.SendToServer(test_msg.c_str(), test_msg.length()));
 	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	LOG("UDP ==> svr : [" << serverUdp.GetCliMsg() << " len : " << serverUdp.GetCliMsg().length()<<"]");
-	LOG("    ==> cli : [" << clientUdp.GetSvrRes() << " len : " << clientUdp.GetSvrRes().length()<<"]");
+	ASOCK_LOG("UDP ==> svr : [" << serverUdp.GetCliMsg() << " len : " << serverUdp.GetCliMsg().length()<<"]");
+	ASOCK_LOG("    ==> cli : [" << clientUdp.GetSvrRes() << " len : " << clientUdp.GetSvrRes().length()<<"]");
     EXPECT_EQ(serverUdp.GetCliMsg(), test_msg);
     EXPECT_EQ(clientUdp.GetSvrRes(), test_msg);
 	clientUdp.Disconnect();
@@ -114,8 +114,8 @@ TEST(AllTest, SendRecv) {
 	EXPECT_TRUE(clientIpc.InitIpcClient(TEST_IPC_PATH));
     EXPECT_TRUE(clientIpc.SendToServer(test_msg.c_str(), test_msg.length()));
 	std::this_thread::sleep_for(std::chrono::milliseconds(100)); 
-	LOG( "IPC ==> svr : [" << serverIpc.GetCliMsg() << " len : "<< serverIpc.GetCliMsg().length() <<"]");
-	LOG( "    ==> cli : [" << clientIpc.GetSvrRes() << " len : "<< clientIpc.GetSvrRes().length() <<"]");
+	ASOCK_LOG( "IPC ==> svr : [" << serverIpc.GetCliMsg() << " len : "<< serverIpc.GetCliMsg().length() <<"]");
+	ASOCK_LOG( "    ==> cli : [" << clientIpc.GetSvrRes() << " len : "<< clientIpc.GetSvrRes().length() <<"]");
     EXPECT_EQ(serverIpc.GetCliMsg(), test_msg);
     EXPECT_EQ(clientIpc.GetSvrRes(), test_msg);
 	clientIpc.Disconnect();

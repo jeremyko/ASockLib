@@ -129,7 +129,7 @@ inline uint64_t ReadBigEndian(const char* data, size_t byte_cnt) {
 // Appends a complete frame, with the header.
 inline void AppendFileFrame(std::vector<char>* out, EnumFileFrame type, uint32_t id,
                             const char* content = nullptr, size_t content_len = 0) {
-    AppendBigEndian(out, FILE_FRAME_FLAG | (FILE_FRAME_FIXED_LEN + content_len), HEADER_SIZE);
+    AppendBigEndian(out, FILE_FRAME_FLAG | (FILE_FRAME_FIXED_LEN + content_len), ASOCK_HEADER_SIZE);
     out->push_back(static_cast<char>(type));
     AppendBigEndian(out, id, 4);
     if (content_len > 0) {
