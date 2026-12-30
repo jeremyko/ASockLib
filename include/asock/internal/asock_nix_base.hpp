@@ -42,6 +42,7 @@ SOFTWARE.
 #include <unordered_map>
 #include "asock_comm.hpp"
 #include "asock_file.hpp"
+#include "asock_address.hpp"
 
 ////////////////////////////////////////////////////////////////////////////////
 namespace asock {
@@ -377,7 +378,7 @@ private:
             if(sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
                 //udp(server) 인 경우엔, 데이터와 client remote addr 정보를 함께 queue에 저장
                 memcpy( &pending_sent.udp_remote_addr, 
-                        &ctx_ptr->udp_remote_addr, 
+                        &ctx_ptr->client_addr,
                           sizeof(pending_sent.udp_remote_addr));
             }
             ctx_ptr->pending_send_deque.push_back(pending_sent);
@@ -402,8 +403,8 @@ private:
             if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
                 //UDP : all or nothing. no partial sent, send with header.
                 sent_len = sendto(ctx_ptr->socket,  data_position_ptr, remained_len , SEND_FLAGS,
-                                (struct sockaddr*)& ctx_ptr->udp_remote_addr,
-                                sizeof(ctx_ptr->udp_remote_addr)) ;
+                                (struct sockaddr*)& ctx_ptr->client_addr,
+                                ctx_ptr->client_addr.GetLen()) ;
             } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
                 //UDP : all or nothing. no partial sent, send with header.
                 sent_len = sendto(ctx_ptr->socket,  data_position_ptr, remained_len , SEND_FLAGS,
@@ -425,7 +426,7 @@ private:
                     if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
                         //udp(server) 인 경우엔, 데이터와 client remote addr 정보를 함께 queue에 저장
                         memcpy( &pending_sent.udp_remote_addr, 
-                                &ctx_ptr->udp_remote_addr, 
+                                &ctx_ptr->client_addr,
                                   sizeof(pending_sent.udp_remote_addr));
                     }
                     ctx_ptr->pending_send_deque.push_back(pending_sent);
@@ -869,12 +870,6 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // inet_addr() returns the same value for an error and for 255.255.255.255.
-    static bool IsValidIp(const std::string& ip) {
-        return inet_addr(ip.c_str()) != INADDR_NONE || ip == "255.255.255.255";
-    }
-
-    //-------------------------------------------------------------------------
     // ctx_lock must be held (or no other thread is using the context)
     // Drops the data that is waiting to be sent.
     static void ClearPendingSend(Context* ctx_ptr) {
@@ -941,7 +936,7 @@ protected :
                 sent_len = sendto(ctx_ptr->socket,  pending_sent.pending_sent_data,
                                   pending_sent.pending_sent_len, 
                                   SEND_FLAGS, (struct sockaddr*)& pending_sent.udp_remote_addr,
-                                  sizeof(pending_sent.udp_remote_addr)) ;
+                                  pending_sent.udp_remote_addr.GetLen()) ;
             } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
                 // UDP : all or nothing . no partial sent!
                 sent_len = sendto(ctx_ptr->socket,  pending_sent.pending_sent_data,
@@ -1456,12 +1451,12 @@ protected :
         // udp 인 경우에는 미리 최대 수신가능한 크기를 알아서 버퍼를 할당해야함.
         // In case of UDP, you need to know the maximum receivable size in advance and allocate a buffer.
 
-        SOCKLEN_T addrlen = sizeof(ctx_ptr->udp_remote_addr);
+        SOCKLEN_T addrlen = sizeof(ctx_ptr->client_addr);
         ssize_t recved_len = recvfrom(ctx_ptr->socket, //--> is listen_socket_
                                 ctx_ptr->recv_buffer.GetLinearAppendPtr(),
                                 max_data_len_ ,
                                 0,
-                                (struct sockaddr *)&ctx_ptr->udp_remote_addr,
+                                (struct sockaddr *)&ctx_ptr->client_addr,
                                 &addrlen ); 
         if( recved_len >= 0 && recved_len < (ssize_t)ASOCK_HEADER_SIZE ) {
             err_msg_ = "invalid datagram received (too short)";

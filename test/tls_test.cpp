@@ -101,7 +101,7 @@ class TlsTest : public ::testing::Test {
         SaveKey("key", key.get(), nullptr);
         SaveKey("locked_key", key.get(), "secret");
         SaveKey("other_key", CreateKey().get(), nullptr);
-        const char* names = "DNS:asock.test,IP:127.0.0.1";
+        const char* names = "DNS:asock.test,IP:127.0.0.1,IP:::1";
         SaveCert("cert", CreateCert(key.get(), SERVER_NAME, ca.get(), ca_key.get(), names,
                                     -day, day).get());
         SaveCert("expired", CreateCert(key.get(), SERVER_NAME, ca.get(), ca_key.get(), names,
@@ -980,6 +980,38 @@ TEST_F(TlsSocketTest, WebSocket) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Without a server_name, the certificate must contain what the client connects to.
+// The one of this test contains 127.0.0.1, but not localhost.
+TEST_F(TlsSocketTest, VerifiesTheGivenHost) {
+    EchoServer echo;
+    Run(echo);
+    asock::ASockTlsClient client;
+    EXPECT_FALSE(client.InitTlsClient("localhost", port_, ClientOptions("")));
+    EXPECT_NE(client.GetLastErrMsg().find("certificate"), std::string::npos)
+        << client.GetLastErrMsg();
+    EXPECT_TRUE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions("")))
+        << client.GetLastErrMsg();
+    client.Disconnect();
+    EXPECT_TRUE(client.InitTlsClient("localhost", port_, ClientOptions()))
+        << client.GetLastErrMsg();
+    client.Disconnect();
+}
+
+TEST_F(TlsSocketTest, Ipv6) {
+    EchoServer echo;
+    port_ = FreePort();
+    if (!echo.server.RunTlsServer("::1", port_, ServerOptions())) {
+        GTEST_SKIP() << "no IPv6 on this computer : " << echo.server.GetLastErrMsg();
+    }
+    Client peer;
+    ASSERT_TRUE(peer.client.InitTlsClient("::1", port_, ClientOptions("")))
+        << peer.client.GetLastErrMsg();
+    EXPECT_TRUE(peer.client.SendToServer("hi", 2));
+    EXPECT_TRUE(WaitFor([&] { return peer.recv_cnt == 1; }));
+    peer.client.Disconnect();
+}
+
+////////////////////////////////////////////////////////////////////////////////
 TEST_F(TlsSocketTest, ClientRefusesServer) {
     EchoServer echo;
     Run(echo);
@@ -988,7 +1020,6 @@ TEST_F(TlsSocketTest, ClientRefusesServer) {
     EXPECT_NE(client.GetLastErrMsg().find("certificate"), std::string::npos)
         << client.GetLastErrMsg();
     EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions("other.test")));
-    EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, ClientOptions("")));
     asock::TlsClientOptions system_ca; // it does not know the CA of this test
     system_ca.server_name = SERVER_NAME;
     EXPECT_FALSE(client.InitTlsClient(LOCAL_IP, port_, system_ca));

@@ -23,7 +23,8 @@ public :
     ///  - If you do not know the size in advance or if it exceeds the buffer,
     ///    dynamic memory allocation occurs internally.
     ///
-    /// @param bind_ip       IPv4 address, for example "127.0.0.1". "0.0.0.0" : all interfaces
+    /// @param bind_ip       IPv4 or IPv6 address, for example "127.0.0.1" or "::1".
+    ///        "0.0.0.0" : all interfaces, IPv4 only. "::" : all interfaces, IPv6 and IPv4
     /// @param bind_port     port to listen on
     /// @param max_data_len  initial size of the receive buffer of each connection, including
     ///        the 4 byte header

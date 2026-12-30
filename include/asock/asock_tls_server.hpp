@@ -21,7 +21,8 @@ public :
     /// Starts the server like ASockTcpServer::RunTcpServer(), see there for the other parameters.
     /// Returns false if the certificate or the private key is not usable, too.
     /// The files are read only here : run the server again to use a new certificate.
-    /// @param bind_ip       IPv4 address, for example "127.0.0.1". "0.0.0.0" : all interfaces
+    /// @param bind_ip       IPv4 or IPv6 address, for example "127.0.0.1" or "::1".
+    ///        "0.0.0.0" : all interfaces, IPv4 only. "::" : all interfaces, IPv6 and IPv4
     /// @param bind_port     port to listen on
     /// @param options       the certificate of the server
     /// @param max_data_len  initial size of the receive buffer of each connection, including

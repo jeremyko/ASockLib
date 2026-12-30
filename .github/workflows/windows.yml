@@ -47,6 +47,7 @@ jobs:
           ./out/test/${{ matrix.config }}/filetest 2>&1 | tee -a test.log
           ./out/test/${{ matrix.config }}/tlstest 2>&1 | tee -a test.log
           ./out/test/${{ matrix.config }}/websockettest 2>&1 | tee -a test.log
+          ./out/test/${{ matrix.config }}/addresstest 2>&1 | tee -a test.log
           ./out/test/${{ matrix.config }}/regressiontest 2>&1 | tee -a test.log
           ./out/test/${{ matrix.config }}/regressiontest --gtest_filter="*ServerThread*" --gtest_repeat=5 2>&1 | tee -a test.log
       # Shown on the summary page of the run.

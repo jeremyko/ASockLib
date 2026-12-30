@@ -85,7 +85,16 @@ SOFTWARE.
 namespace asock {
 /// @cond INTERNAL
 typedef struct  sockaddr_in SOCKADDR_IN ;
+typedef struct  sockaddr_in6 SOCKADDR_IN6 ;
 typedef struct  sockaddr    SOCKADDR ;
+// The address of a TCP or UDP socket. v4.sin_family tells which one is used, also for v6.
+typedef union _SOCKET_ADDRESS_ {
+    SOCKADDR_IN  v4;
+    SOCKADDR_IN6 v6;
+    socklen_t GetLen() const {
+        return v4.sin_family == AF_INET6 ? sizeof(v6) : sizeof(v4);
+    }
+} SocketAddress ;
 /// @endcond
 /// See the max_event argument of the servers.
 const size_t  DEFAULT_MAX_EVENT =100;
@@ -172,7 +181,7 @@ inline size_t GetCpuCoreCount() {
 typedef struct _PENDING_SENT_ {
     char*       pending_sent_data ; // new[]. With the header, for TLS encrypted
     size_t      pending_sent_len  ; // what is still to be sent
-    SOCKADDR_IN udp_remote_addr   ; //for udp pending sent 
+    SocketAddress udp_remote_addr ; //for udp pending sent
 } PENDING_SENT ;
 
 /// @endcond
@@ -263,8 +272,16 @@ typedef struct _Context_ {
     bool            is_sent_pending {false}; // new data must wait too : keep the order
     std::atomic<bool> is_connected {false}; // read by user threads
     /// @endcond
-    /// UDP server only : the address of the peer that sent this packet.
-    SOCKADDR_IN     udp_remote_addr {}; //for udp
+    union {
+        /// UDP server only : the address of the peer that sent this packet, if the server uses an
+        /// IPv4 address. ASockServerBase::GetClientAddress() is easier, and works for TCP too.
+        SOCKADDR_IN   udp_remote_addr;
+        /// The same if the server uses an IPv6 address, for example "::".
+        SOCKADDR_IN6  udp_remote_addr6;
+        /// @cond INTERNAL
+        SocketAddress client_addr {}; // server only : for TCP too
+        /// @endcond
+    };
     /// @cond INTERNAL
     // not null while the received data is being handled with SetSendBatching(true)
     std::vector<char>* send_batch {nullptr};
@@ -368,10 +385,18 @@ typedef struct _Context_ {
     size_t       searched_len {0};
     std::atomic<bool> is_connected {false}; // read by user threads
     /// @endcond
-    /// UDP server only : the address of the peer that sent this packet.
-    SOCKADDR_IN  udp_remote_addr {}; //for udp
+    union {
+        /// UDP server only : the address of the peer that sent this packet, if the server uses an
+        /// IPv4 address. ASockServerBase::GetClientAddress() is easier, and works for TCP too.
+        SOCKADDR_IN   udp_remote_addr;
+        /// The same if the server uses an IPv6 address, for example "::".
+        SOCKADDR_IN6  udp_remote_addr6;
+        /// @cond INTERNAL
+        SocketAddress client_addr {}; // server only : for TCP too
+        /// @endcond
+    };
     /// @cond INTERNAL
-    SOCKLEN_T    udp_remote_addr_len {sizeof(SOCKADDR_IN)}; //must be valid until WSARecvFrom completes
+    SOCKLEN_T    udp_remote_addr_len {sizeof(SocketAddress)}; //must be valid until WSARecvFrom completes
     std::deque<PENDING_SENT> pending_send_deque ; // client only : oldest first
     bool         is_sent_pending {false}; // client only : new data must wait too, keep the order
     // not null while the received data is being handled with SetSendBatching(true)

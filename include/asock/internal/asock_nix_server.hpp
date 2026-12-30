@@ -249,14 +249,32 @@ public :
     int GetCountOfClients(){
         return client_cnt_;
     }
+    //-------------------------------------------------------------------------
+    /// The ip address and the port of a client, for example "192.168.0.5" or "2001:db8::5".
+    /// Use this within the callbacks of this connection, also when it is already closed.
+    /// @param ctx_ptr  the Context that the callback was given
+    /// @param ip       gets the address. IPv4 clients of an IPv6 server : without "::ffff:"
+    /// @param port     gets the port, may be nullptr
+    /// @return false for IPC : its clients have no address
+    bool GetClientAddress(Context* ctx_ptr, std::string* ip, int* port = nullptr) {
+        if (!GetAddressText(ctx_ptr->client_addr, ip, port)) {
+            err_msg_ = "error [the client has no ip address]";
+            return false;
+        }
+        return true;
+    }
 
 private:
     /// @cond INTERNAL
+    struct NewClient {
+        SOCKET_T      fd;
+        SocketAddress addr;
+    };
     // What one server thread works with. A client belongs to one ServerLoop until it is
     // disconnected.
     struct ServerLoop {
         std::mutex            lock ;
-        std::vector<SOCKET_T> new_clients ; // accepted by other threads, needs lock
+        std::vector<NewClient> new_clients ; // accepted by other threads, needs lock
 #ifdef __linux__
         int     ep_fd   {-1}; // the listening socket and the clients of this thread
         int     wake_fd {-1};  // signaled if new_clients is not empty
@@ -269,8 +287,8 @@ private:
         ServerLoop() {}
         // Clients in new_clients have no Context yet : nobody else closes them.
         ~ServerLoop() {
-            for (SOCKET_T client_fd : new_clients) {
-                close(client_fd);
+            for (const NewClient& new_client : new_clients) {
+                close(new_client.fd);
             }
 #ifdef __linux__
             if (wake_fd != -1) {
@@ -388,6 +406,7 @@ private:
     bool AcceptNewClient(ServerLoop* loop) {
         while(true) {
             int client_fd = -1;
+            NewClient new_client = {};
             if(sock_usage_ == SOCK_USAGE_IPC_SERVER) {
                 SOCKADDR_UN client_addr ; 
                 SOCKLEN_T client_addr_size = sizeof(client_addr);
@@ -395,10 +414,9 @@ private:
                                  (SOCKADDR*)&client_addr,
                              &client_addr_size );
             } else if ( sock_usage_ == SOCK_USAGE_TCP_SERVER ) {
-                SOCKADDR_IN client_addr  ;
-                SOCKLEN_T client_addr_size =sizeof(client_addr);
+                SOCKLEN_T client_addr_size =sizeof(new_client.addr);
                 client_fd = accept(listen_socket_,
-                                 (SOCKADDR*)&client_addr,
+                                 (SOCKADDR*)&new_client.addr,
                              &client_addr_size );
             }
             if (client_fd == -1) {
@@ -421,10 +439,11 @@ private:
             }
             // The clients are distributed evenly, whichever thread accepts them.
             ServerLoop* target = loops_[next_loop_++ % loops_.size()].get();
+            new_client.fd = client_fd;
             if(target == loop) {
-                AddNewClient(client_fd, loop);
+                AddNewClient(new_client, loop);
             } else {
-                HandOverClient(client_fd, target);
+                HandOverClient(new_client, target);
             }
         }//while : accept
         return true;
@@ -432,9 +451,9 @@ private:
 
     //-------------------------------------------------------------------------
     // Another thread will handle this client.
-    void HandOverClient(SOCKET_T client_fd, ServerLoop* target) {
+    void HandOverClient(const NewClient& new_client, ServerLoop* target) {
         std::lock_guard<std::mutex> lock(target->lock);
-        target->new_clients.push_back(client_fd);
+        target->new_clients.push_back(new_client);
 #ifdef __linux__
         const uint64_t one = 1;
         if(write(target->wake_fd, &one, sizeof(one)) < 0) {
@@ -452,7 +471,7 @@ private:
     //-------------------------------------------------------------------------
     // Clients that were accepted by other threads
     void AddHandedOverClients(ServerLoop* loop) {
-        std::vector<SOCKET_T> new_clients;
+        std::vector<NewClient> new_clients;
         {//lock scope
             std::lock_guard<std::mutex> lock(loop->lock);
 #ifdef __linux__
@@ -463,15 +482,16 @@ private:
 #endif
             new_clients.swap(loop->new_clients);
         }
-        for (SOCKET_T client_fd : new_clients) {
-            AddNewClient(client_fd, loop);
+        for (const NewClient& new_client : new_clients) {
+            AddNewClient(new_client, loop);
         }
     }
 
     //-------------------------------------------------------------------------
     // The calling thread handles this client from now on.
     // If it fails, only this client is closed.
-    void AddNewClient(SOCKET_T client_fd, ServerLoop* loop) {
+    void AddNewClient(const NewClient& new_client, ServerLoop* loop) {
+        const SOCKET_T client_fd = new_client.fd;
         DisableSigPipe(client_fd);
         if(!SetSocketNonBlocking(client_fd)) {
             close(client_fd);
@@ -486,6 +506,7 @@ private:
         {//lock scope
             std::lock_guard<std::mutex> lock(client_context_ptr->ctx_lock);
             client_context_ptr->socket = client_fd;
+            client_context_ptr->client_addr = new_client.addr;
 #ifdef __linux__
             client_context_ptr->ep_fd = loop->ep_fd;
 #else
@@ -999,12 +1020,18 @@ private:
     // Creates the listening socket and starts the threads.
     // returns false if it failed : the caller releases everything.
     bool StartServer() {
+        SocketAddress server_addr = {};
+        if( sock_usage_ != SOCK_USAGE_IPC_SERVER &&
+            !ParseIp(server_ip_, server_port_, &server_addr)) {
+            err_msg_ = "invalid ip address [" + server_ip_ + "]";
+            return false;
+        }
         if( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             listen_socket_ = socket(AF_UNIX,SOCK_STREAM,0) ;
         } else if ( sock_usage_ == SOCK_USAGE_TCP_SERVER ) {
-            listen_socket_ = socket(AF_INET,SOCK_STREAM,0) ;
+            listen_socket_ = socket(server_addr.v4.sin_family,SOCK_STREAM,0) ;
         } else if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-            listen_socket_ = socket(AF_INET,SOCK_DGRAM,0) ;
+            listen_socket_ = socket(server_addr.v4.sin_family,SOCK_DGRAM,0) ;
         }
         if( listen_socket_ < 0 ) {
             err_msg_ = "init error [" + std::string(strerror(errno)) + "]";
@@ -1032,6 +1059,15 @@ private:
                 return false;
             }
         }
+        // "::" accepts IPv4 clients too. The default is not the same on every system.
+        int opt_off=0;
+        if (server_addr.v4.sin_family == AF_INET6 &&
+            setsockopt(listen_socket_,IPPROTO_IPV6,
+                  IPV6_V6ONLY,&opt_off,sizeof(opt_off))==-1) {
+            err_msg_ = "setsockopt IPV6_V6ONLY error ["  +
+                        std::string(strerror(errno)) + "]";
+            return false;
+        }
 
         if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             SOCKADDR_UN ipc_server_addr ;
@@ -1050,19 +1086,9 @@ private:
 
         } else if (sock_usage_ == SOCK_USAGE_TCP_SERVER || 
                    sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-            if(!IsValidIp(server_ip_)) {
-                err_msg_ = "invalid ip address [" + server_ip_ + "]";
-                return false;
-            }
-            SOCKADDR_IN    server_addr  ;
-            memset((void *)&server_addr,0x00,sizeof(server_addr)) ;
-            server_addr.sin_family      = AF_INET ;
-            server_addr.sin_addr.s_addr = inet_addr(server_ip_.c_str()) ;
-            server_addr.sin_port = htons(server_port_);
-
             result = bind(listen_socket_,
                         (SOCKADDR*)&server_addr,
-                         sizeof(server_addr)) ;
+                         server_addr.GetLen()) ;
         }
 
         if ( result < 0 ) {

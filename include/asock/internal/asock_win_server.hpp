@@ -301,6 +301,20 @@ public :
         return client_cnt_ ; 
     }
     //-------------------------------------------------------------------------
+    /// The ip address and the port of a client, for example "192.168.0.5" or "2001:db8::5".
+    /// Use this within the callbacks of this connection, also when it is already closed.
+    /// @param ctx_ptr  the Context that the callback was given
+    /// @param ip       gets the address. IPv4 clients of an IPv6 server : without "::ffff:"
+    /// @param port     gets the port, may be nullptr
+    /// @return false for IPC : its clients have no address
+    bool GetClientAddress(Context* ctx_ptr, std::string* ip, int* port = nullptr) {
+        if (!GetAddressText(ctx_ptr->client_addr, ip, port)) {
+            err_msg_ = "error [the client has no ip address]";
+            return false;
+        }
+        return true;
+    }
+    //-------------------------------------------------------------------------
     /// @cond INTERNAL
     // The number of Contexts that are ready for new clients, for tests and debugging.
     size_t GetCountOfContextQueue(){ 
@@ -457,12 +471,20 @@ private :
     // The worker threads are running already.
     // returns false if it failed : the caller releases everything.
     bool StartServer() {
+        SocketAddress server_addr = {};
+        if (sock_usage_ != SOCK_USAGE_IPC_SERVER &&
+            !ParseIp(server_ip_, server_port_, &server_addr)) {
+            err_msg_ = "invalid ip address [" + server_ip_ + "]";
+            return false;
+        }
         if ( sock_usage_ == SOCK_USAGE_IPC_SERVER ) {
             listen_socket_ = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
         } else if ( sock_usage_ == SOCK_USAGE_TCP_SERVER ) {
-            listen_socket_ = WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+            listen_socket_ = WSASocketW(server_addr.v4.sin_family, SOCK_STREAM, 0, NULL, 0,
+                                        WSA_FLAG_OVERLAPPED);
         } else if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-            listen_socket_ = WSASocketW(AF_INET, SOCK_DGRAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+            listen_socket_ = WSASocketW(server_addr.v4.sin_family, SOCK_DGRAM, 0, NULL, 0,
+                                        WSA_FLAG_OVERLAPPED);
         }
         if (listen_socket_ == INVALID_SOCKET) {
             BuildErrMsgString(WSAGetLastError());
@@ -489,6 +511,15 @@ private :
             }
         }
 
+        // "::" accepts IPv4 clients too. The default is not the same on every system.
+        int opt_off = 0;
+        if (server_addr.v4.sin_family == AF_INET6 &&
+            setsockopt(listen_socket_, IPPROTO_IPV6, IPV6_V6ONLY,
+                       (char*)&opt_off, sizeof(opt_off)) == SOCKET_ERROR) {
+            BuildErrMsgString(WSAGetLastError());
+            return false;
+        }
+
         int result = -1;
         if (sock_usage_ == SOCK_USAGE_IPC_SERVER) {
             SOCKADDR_UN ipc_server_addr;
@@ -512,18 +543,9 @@ private :
 
         } else if (sock_usage_ == SOCK_USAGE_TCP_SERVER || 
                    sock_usage_ == SOCK_USAGE_UDP_SERVER) {
-            SOCKADDR_IN    server_addr  ;
-            memset((void *)&server_addr,0x00,sizeof(server_addr)) ;
-            server_addr.sin_family = AF_INET;
-            if (inet_pton(AF_INET, server_ip_.c_str(), &(server_addr.sin_addr)) != 1) {
-                err_msg_ = "invalid ip address [" + server_ip_ + "]";
-                return false;
-            }
-            server_addr.sin_port = htons((unsigned short)server_port_);
-
             result = bind(listen_socket_, 
                           (SOCKADDR*)&server_addr, 
-                          sizeof(server_addr));
+                          server_addr.GetLen());
         }
         if (result < 0) {
             BuildErrMsgString(WSAGetLastError());
@@ -795,7 +817,7 @@ private :
         if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
             result = WSASendTo(ctx_ptr->socket, &(per_io_ctx->wsabuf), 1,
                                &dw_send_bytes, 0,
-                               (SOCKADDR*)&ctx_ptr->udp_remote_addr, sizeof(SOCKADDR_IN),
+                               (SOCKADDR*)&ctx_ptr->client_addr, ctx_ptr->client_addr.GetLen(),
                                &(per_io_ctx->overlapped), NULL);
         } else {
             result = WSASend(ctx_ptr->socket, &(per_io_ctx->wsabuf), 1,
@@ -972,10 +994,10 @@ private :
             ctx->recv_ref_cnt++;
             int result = -1;
             if (sock_usage_ == SOCK_USAGE_UDP_SERVER) {
-                ctx->udp_remote_addr_len = sizeof(ctx->udp_remote_addr);
+                ctx->udp_remote_addr_len = sizeof(ctx->client_addr);
                 result = WSARecvFrom(ctx->socket, &(per_io_ctx->wsabuf), 1,
                                      &dw_recv_bytes, &dw_flags,
-                                     (struct sockaddr*)& ctx->udp_remote_addr,
+                                     (struct sockaddr*)& ctx->client_addr,
                                      &ctx->udp_remote_addr_len,
                                      &(per_io_ctx->overlapped), NULL);
             } else {
@@ -1209,7 +1231,12 @@ private :
             };
             tls_handshakes_.DisconnectExpired(disconnect);
             closing_clients_.DisconnectExpired(disconnect);
-            SOCKET_T client_sock = WSAAccept(listen_socket_, NULL, NULL, NULL, 0);
+            SocketAddress client_addr = {};
+            int client_addr_len = sizeof(client_addr);
+            const bool is_ipc = sock_usage_ == SOCK_USAGE_IPC_SERVER; // it has no such address
+            SOCKET_T client_sock = WSAAccept(listen_socket_,
+                                             is_ipc ? NULL : (SOCKADDR*)&client_addr,
+                                             is_ipc ? NULL : &client_addr_len, NULL, 0);
             if (client_sock == INVALID_SOCKET) {
                 int last_err = WSAGetLastError();
                 if (WSAEWOULDBLOCK == last_err) {
@@ -1247,6 +1274,7 @@ private :
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
                 ctx_ptr->socket = client_sock;
                 ctx_ptr->sock_id_copy = client_sock; //for debuggin
+                ctx_ptr->client_addr = client_addr;
             }
             if (!AssociateWithPort(ctx_ptr)) {
                 CloseCtxSocket(ctx_ptr);

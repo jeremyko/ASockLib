@@ -19,9 +19,10 @@ public :
     ///  - If you do not know the size in advance or if it exceeds the buffer,
     ///    dynamic memory allocation occurs internally.
     ///
-    /// @param server_ip             IPv4 address, host names are not resolved
+    /// @param server_ip             host name (for example "chat.example.com"), IPv4 or IPv6
+    ///        address. If a name has several addresses, the one that answers first is used.
     /// @param server_port           port of the server
-    /// @param connect_timeout_secs  give up after this time
+    /// @param connect_timeout_secs  give up after this time, includes looking up the host name
     /// @param max_data_len          initial size of the receive buffer, including the 4 byte header
     /// @return true if connected, also if it already was. Otherwise see GetLastErrMsg().
     bool InitTcpClient(const char* server_ip, unsigned short server_port,
@@ -40,15 +41,8 @@ public :
         if(!SetBufferCapacity(max_data_len) ) {
             return false;
         }
-        if(!IsValidIp(server_ip)) {
-            err_msg_ = "invalid ip address [" + std::string(server_ip) + "]";
-            return false;
-        }
-        client_ctx_.socket = socket(AF_INET,SOCK_STREAM,0);
-        memset((void *)&tcp_server_addr_,0x00,sizeof(tcp_server_addr_));
-        tcp_server_addr_.sin_family = AF_INET;
-        tcp_server_addr_.sin_addr.s_addr = inet_addr(server_ip);
-        tcp_server_addr_.sin_port = htons(server_port);
+        server_ip_   = server_ip ;
+        server_port_ = server_port;
         return ConnectToServer();
 #elif WIN32
         if(IsConnected()) {
@@ -73,15 +67,6 @@ public :
             ASOCK_DBG_ELOG("mem alloc failed");
             return false;
         }
-        client_ctx_.socket = socket(AF_INET, SOCK_STREAM, 0);
-        memset((void *)&tcp_server_addr_, 0x00, sizeof(tcp_server_addr_));
-        tcp_server_addr_.sin_family = AF_INET;
-        if (inet_pton(AF_INET, server_ip_.c_str(), &(tcp_server_addr_.sin_addr)) != 1) {
-            err_msg_ = "invalid ip address [" + server_ip_ + "]";
-            Disconnect();
-            return false;
-        }
-        tcp_server_addr_.sin_port = htons((unsigned short)server_port_);
         return ConnectToServer();
 #endif
     }

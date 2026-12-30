@@ -61,6 +61,7 @@ typedef struct _TLS_CLIENT_OPTIONS_ {
     /// Empty : the ones that the system trusts.
     std::string ca_file;
     /// The host name or ip address that the certificate of the server must contain.
+    /// Empty : the one that is given to InitTlsClient().
     std::string server_name;
     /// false : anyone can pretend to be the server. Only for tests.
     bool is_verify_server {true};

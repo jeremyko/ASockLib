@@ -341,8 +341,9 @@ protected :
 
     std::atomic<bool> is_connected_ {false}; // false : the client thread must end
     Context     client_ctx_;
-    SOCKADDR_IN tcp_server_addr_ ; // one of these three is used
-    SOCKADDR_IN udp_server_addr_ ;
+    std::string server_ip_ ;  // or the host name
+    int         server_port_ {-1};
+    SocketAddress udp_server_addr_ ;
     SOCKADDR_UN ipc_conn_addr_   ;
     std::atomic<bool> is_client_thread_running_ {false}; // see IsConnected()
     std::thread client_thread_ ;
@@ -363,8 +364,8 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // Connects to the address that the derived class has prepared, and starts the client thread.
-    // If it fails, everything is released again. client_ctx_.socket must be created before.
+    // Connects to the server that the derived class has set, and starts the client thread.
+    // If it fails, everything is released again. IPC : client_ctx_.socket must be created before.
     bool ConnectToServer() {
         if(!TryConnect()) {
             CloseClient();
@@ -376,8 +377,60 @@ protected :
 
 private :
     //-------------------------------------------------------------------------
+    // TCP, UDP only. Finds the addresses of the server and creates client_ctx_.socket.
+    // TCP : it is connected already. UDP : nobody knows which address answers, so an IPv4 one is
+    // preferred, for servers that do not use IPv6.
+    bool OpenSocket(const std::chrono::steady_clock::time_point& deadline) {
+        std::vector<SocketAddress> addresses;
+        std::string err_msg;
+        if (!ResolveHost(server_ip_, server_port_, deadline,
+                         [](int error) { return std::string(gai_strerror(error)); },
+                         &addresses, &err_msg)) {
+            err_msg_ = err_msg;
+            return false;
+        }
+        if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+            udp_server_addr_ = addresses[0];
+            for (const SocketAddress& address : addresses) {
+                if (address.v4.sin_family == AF_INET) {
+                    udp_server_addr_ = address;
+                    break;
+                }
+            }
+            client_ctx_.socket = socket(udp_server_addr_.v4.sin_family, SOCK_DGRAM, 0);
+            return true; // the caller checks it
+        }
+        AddressConnector connector;
+        client_ctx_.socket = connector.Connect(addresses, deadline, [this](SOCKET_T sock) {
+            DisableSigPipe(sock);
+            return SetSocketNonBlocking(sock);
+        });
+        if (client_ctx_.socket != NO_SOCKET) {
+            return true;
+        }
+        if (connector.errors.size() < addresses.size()) {
+            err_msg_ = "connect timeout";
+            return false;
+        }
+        for (const auto& error : connector.errors) {
+            std::string ip;
+            if (addresses.size() > 1 && GetAddressText(error.first, &ip, nullptr)) {
+                ip += " : ";
+            }
+            err_msg += (err_msg.empty() ? "" : ", ") + ip + strerror(error.second);
+        }
+        err_msg_ = "connect error [" + err_msg + "]";
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
     // returns false if it failed : the caller releases everything.
     bool TryConnect() {
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
+        if( sock_usage_ != SOCK_USAGE_IPC_CLIENT && !OpenSocket(deadline)) {
+            return false;
+        }
         if( client_ctx_.socket < 0 ) {
             err_msg_ = "error : server socket is invalid" ;
             return false;
@@ -392,21 +445,18 @@ private :
                        std::string(client_ctx_.recv_buffer.GetErrMsg());
             return false;
         }
-        const std::chrono::steady_clock::time_point deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
         int result = -1;
         if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
             result = connect(client_ctx_.socket,(SOCKADDR*)&ipc_conn_addr_,
                              (SOCKLEN_T)sizeof(SOCKADDR_UN)) ; 
         } else if ( sock_usage_ == SOCK_USAGE_TCP_CLIENT ) {
-            result = connect(client_ctx_.socket,(SOCKADDR*)&tcp_server_addr_,
-                             (SOCKLEN_T)sizeof(SOCKADDR_IN)) ;
+            result = 0; // see OpenSocket()
         } else if ( sock_usage_ == SOCK_USAGE_UDP_CLIENT ) {
             if(!SetSockoptSndRcvBufUdp(client_ctx_.socket)) {
                 return false;
             }
             result = connect(client_ctx_.socket,(SOCKADDR*)&udp_server_addr_,
-                             (SOCKLEN_T)sizeof(SOCKADDR_IN)) ;
+                             udp_server_addr_.GetLen()) ;
         } else {
             err_msg_ = "invalid socket usage" ;
             return false;

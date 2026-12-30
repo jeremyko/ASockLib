@@ -13,7 +13,8 @@ public :
     /// Starts the server and returns, the callbacks are invoked by its own threads.
     /// Set the callbacks and the options before.
     /// Linux, macOS : SIGPIPE is ignored in the whole process from now on.
-    /// @param bind_ip       IPv4 address, for example "127.0.0.1". "0.0.0.0" : all interfaces
+    /// @param bind_ip       IPv4 or IPv6 address, for example "127.0.0.1" or "::1".
+    ///        "0.0.0.0" : all interfaces, IPv4 only. "::" : all interfaces, IPv6 and IPv4
     /// @param bind_port     port to listen on
     /// @param max_data_len  size of the receive buffer of each connection. Messages may be larger,
     ///        see SetMaxPacketLen().

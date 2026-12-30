@@ -33,6 +33,7 @@ SOFTWARE.
 #include <string>
 #include "asock_comm.hpp"
 #include "asock_file.hpp"
+#include "asock_address.hpp"
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)

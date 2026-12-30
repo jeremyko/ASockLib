@@ -194,15 +194,14 @@ protected :
     int  connect_timeout_secs_{ 10 }; // for connecting, and the handshake of TLS
     std::atomic<bool> is_connected_ {false}; // false : the client thread must end
     Context     client_ctx_; 
-    SOCKADDR_IN tcp_server_addr_ ; // one of these three is used
-    SOCKADDR_IN udp_server_addr_ ;
+    SocketAddress udp_server_addr_ ;
     SOCKADDR_UN ipc_conn_addr_;
     std::thread client_thread_;
     // To find out if a function is called within a callback. Empty : no thread
     std::atomic<std::thread::id> client_thread_id_ {std::thread::id()};
     std::mutex  disconnect_lock_; // several threads may call Disconnect() at once
     std::atomic<bool> is_client_thread_running_ {false}; // see IsConnected()
-    std::string server_ip_ ;
+    std::string server_ip_ ;  // or the host name
     std::string server_ipc_socket_path_ = "";
     int         server_port_ {-1};
 
@@ -224,7 +223,7 @@ protected :
     int SendRaw(const char* data, size_t len) {
         if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
             return sendto(client_ctx_.socket, data, (int)len, 0,
-                          (SOCKADDR*)&udp_server_addr_, sizeof(udp_server_addr_));
+                          (SOCKADDR*)&udp_server_addr_, udp_server_addr_.GetLen());
         }
         return send(client_ctx_.socket, data, (int)len, 0);
     }
@@ -344,8 +343,8 @@ protected :
     }
 
     //-------------------------------------------------------------------------
-    // Connects to the address that the derived class has prepared, and starts the client thread.
-    // If it fails, everything is released again. client_ctx_.socket must be created before.
+    // Connects to the server that the derived class has set, and starts the client thread.
+    // If it fails, everything is released again. IPC : client_ctx_.socket must be created before.
     bool ConnectToServer() {
         if (!TryConnect()) {
             Disconnect();
@@ -355,8 +354,73 @@ protected :
     }
 
     //-------------------------------------------------------------------------
+    // TCP, UDP only. Finds the addresses of the server and creates client_ctx_.socket.
+    // TCP : it is connected already. UDP : nobody knows which address answers, so an IPv4 one is
+    // preferred, for servers that do not use IPv6.
+    bool OpenSocket(const std::chrono::steady_clock::time_point& deadline) {
+        std::vector<SocketAddress> addresses;
+        std::string err_msg;
+        if (!ResolveHost(server_ip_, server_port_, deadline,
+                         [this](int error) { return GetErrorText(error); },
+                         &addresses, &err_msg)) {
+            err_msg_ = err_msg;
+            return false;
+        }
+        if (sock_usage_ == SOCK_USAGE_UDP_CLIENT) {
+            udp_server_addr_ = addresses[0];
+            for (const SocketAddress& address : addresses) {
+                if (address.v4.sin_family == AF_INET) {
+                    udp_server_addr_ = address;
+                    break;
+                }
+            }
+            client_ctx_.socket = socket(udp_server_addr_.v4.sin_family, SOCK_DGRAM, 0);
+            return true; // the caller checks it
+        }
+        AddressConnector connector;
+        client_ctx_.socket = connector.Connect(addresses, deadline, [this](SOCKET_T sock) {
+            return SetSocketNonBlocking(sock);
+        });
+        if (client_ctx_.socket != NO_SOCKET) {
+            return true;
+        }
+        if (connector.errors.size() < addresses.size()) {
+            // Before Windows 10 2004, WSAPoll does not report a refused connection.
+            err_msg_ = "connect timeout";
+            return false;
+        }
+        if (addresses.size() == 1) {
+            BuildErrMsgString(connector.errors[0].second);
+            return false;
+        }
+        for (const auto& error : connector.errors) {
+            std::string ip;
+            GetAddressText(error.first, &ip, nullptr);
+            err_msg += (err_msg.empty() ? "" : ", ") + ip + " : " + GetErrorText(error.second);
+        }
+        err_msg_ = "connect error [" + err_msg + "]";
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
+    // One line, for a message that contains more than this.
+    std::string GetErrorText(int err_no) {
+        BuildErrMsgString(err_no);
+        std::string text = GetLastErrMsg();
+        while (!text.empty() && (text.back() == '\r' || text.back() == '\n')) {
+            text.pop_back();
+        }
+        return text;
+    }
+
+    //-------------------------------------------------------------------------
     // returns false if it failed : the caller releases everything.
     bool TryConnect() {
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
+        if (sock_usage_ != SOCK_USAGE_IPC_CLIENT && !OpenSocket(deadline)) {
+            return false;
+        }
         if (client_ctx_.socket == INVALID_SOCKET) {
             BuildErrMsgString(WSAGetLastError());
             return false;
@@ -377,17 +441,12 @@ protected :
             }
             return RunClientThread();
         }
-
-        const std::chrono::steady_clock::time_point deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_secs_);
-        int result = -1;
-        if ( sock_usage_ == SOCK_USAGE_IPC_CLIENT ) {
-            result = connect(client_ctx_.socket, (SOCKADDR*)&ipc_conn_addr_,
-                             (SOCKLEN_T)sizeof(SOCKADDR_UN));
-        } else if ( sock_usage_ == SOCK_USAGE_TCP_CLIENT ) {
-            result = connect(client_ctx_.socket, (SOCKADDR*)&tcp_server_addr_, 
-                             (SOCKLEN_T)sizeof(SOCKADDR_IN));
+        if (sock_usage_ == SOCK_USAGE_TCP_CLIENT) {
+            return StartTls(deadline) && RunClientThread(); // connected, see OpenSocket()
         }
+
+        int result = connect(client_ctx_.socket, (SOCKADDR*)&ipc_conn_addr_,
+                             (SOCKLEN_T)sizeof(SOCKADDR_UN));
         if (result == SOCKET_ERROR) {
             int last_err = WSAGetLastError();
             if (last_err != WSAEWOULDBLOCK) {
@@ -609,10 +668,10 @@ protected :
         const bool is_udp = (sock_usage_ == SOCK_USAGE_UDP_CLIENT);
         int ret = -1;
         if (is_udp) {
-            client_ctx_.udp_remote_addr_len = sizeof(client_ctx_.udp_remote_addr);
+            client_ctx_.udp_remote_addr_len = sizeof(client_ctx_.client_addr);
             ret = recvfrom(client_ctx_.socket,
                            buffer->GetLinearAppendPtr(), (int)want_recv_len, 0,
-                           (struct sockaddr*)&client_ctx_.udp_remote_addr,
+                           (struct sockaddr*)&client_ctx_.client_addr,
                            &client_ctx_.udp_remote_addr_len);
         } else {
             ret = recv(client_ctx_.socket,

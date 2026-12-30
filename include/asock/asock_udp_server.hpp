@@ -20,7 +20,8 @@ public :
     /// Linux, macOS : SIGPIPE is ignored in the whole process from now on.
     /// In case of UDP, you need to know the maximum receivable size in advance
     /// and allocate a buffer.
-    /// @param bind_ip       IPv4 address, for example "127.0.0.1". "0.0.0.0" : all interfaces
+    /// @param bind_ip       IPv4 or IPv6 address, for example "127.0.0.1" or "::1".
+    ///        "0.0.0.0" : all interfaces, IPv4 only. "::" : all interfaces, IPv6 and IPv4
     /// @param bind_port     port to receive on
     /// @param max_data_len  the largest datagram that can be received : your data and the 4 byte
     ///        header. Larger ones are dropped.
