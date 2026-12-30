@@ -33,6 +33,11 @@ callback. If both are there, only the callback that was set is invoked.
 They are invoked by the threads of asock, for different clients at the same time. See
 asock::ASockServerBase::SetServerThreadCount().
 
+## Addresses
+
+Clients accept host names, IPv4 and IPv6 addresses. Servers accept IPv4 and IPv6 addresses,
+`"::"` is for both. asock::ASockServerBase::GetClientAddress() tells who the client is.
+
 ## Which function sends?
 
 | Where | Function |

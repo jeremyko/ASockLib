@@ -9,6 +9,7 @@ For those who change asock itself. Users of the library do not need this.
 | `asock_*_server.hpp`, `asock_*_client.hpp` | the public classes: check the arguments, choose the transport |
 | `internal/asock_comm.hpp` | `Context`, packet header, `PacketFormat`, `ConnectionTable`, `TlsHandshakeTable`, `TlsSession`, log macros |
 | `internal/asock_buffer.hpp` | `CumBuffer`, the circular receive buffer |
+| `internal/asock_address.hpp` | `ResolveHost()`, `AddressConnector`, address texts: host names, IPv4 and IPv6 for all platforms |
 | `internal/asock_nix_*.hpp` | Linux (epoll) and macOS (kqueue) |
 | `internal/asock_win_*.hpp` | Windows: servers use IOCP, clients use `WSAPoll` |
 | `internal/asock_tls_openssl.hpp` | `TlsSession` made with OpenSSL. Only the TLS classes include it. |
@@ -55,6 +56,26 @@ the `Context` of a living connection and locks it.
 On windows, the system uses the memory of a `Context` until every outstanding operation has
 completed. `recv_ref_cnt` and `send_ref_cnt` count them, and the `Context` is reused only when
 both are 0. `StopServer()` closes the sockets and waits for that.
+
+## Addresses and connecting
+
+`SocketAddress` is an IPv4 or IPv6 address. `ParseIp()` reads one without asking a DNS server,
+servers use only this.
+
+`OpenSocket()` of a client calls `ResolveHost()`. `getaddrinfo()` cannot be interrupted, so names
+are looked up in a detached thread that uses nothing of the client: after the timeout, the
+client goes on and the thread ends alone. `AddressConnector` then connects to the first address,
+and to the next one if nothing has happened for 250 ms or if one has failed, without giving up
+the others. This matters on Windows: `localhost` is `::1` first, and a refused connection is
+reported only after 2 seconds.
+
+A server socket with an IPv6 address always gets `IPV6_V6ONLY = 0`. The default is 1 on windows
+and 0 on Linux and macOS. Its IPv4 clients have IPv4-mapped IPv6 addresses (RFC 4291),
+`GetAddressText()` removes the prefix of these.
+
+`Context::client_addr` is set when a client is accepted, and by every datagram that is received.
+It is not cleared when the connection ends: the disconnected callback may still ask for it.
+`udp_remote_addr` is the same memory, for programs that were written before.
 
 ## Receiving
 

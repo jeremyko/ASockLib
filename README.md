@@ -14,6 +14,7 @@ protocols like HTTP, see [Raw mode](#raw-mode-tcp-tls-ipc). For web pages, see
 
 - Supports TCP, UDP and Unix Domain Socket(UDS).
 - Supports TLS for TCP (optional, needs OpenSSL).
+- Host names, IPv4 and IPv6.
 - Sends files of any size (TCP, TLS, UDS).
 - Streams large data with little memory: `OnSendReady()` tells you when to send more (TCP, TLS, UDS).
 - Raw mode for other protocols such as HTTP or Redis: only your bytes are sent (TCP, TLS, UDS).
@@ -160,6 +161,50 @@ streaming.
   find_package(asock CONFIG REQUIRED)
   target_link_libraries(yours PRIVATE asock::asock)
   ```
+
+## Host names and IP addresses
+
+Clients accept a host name, an IPv4 or an IPv6 address:
+
+```cpp
+client.InitTcpClient("chat.example.com", 9990);
+client.InitTcpClient("192.168.0.5", 9990);
+client.InitTcpClient("2001:db8::5", 9990);
+```
+
+- A name can have several addresses. If the first one does not answer within 0.25 seconds, the
+  next one is tried too, and the first connection that succeeds is used.
+- The timeout of `InitTcpClient()` and `InitTlsClient()` includes looking up the name.
+- UDP cannot know whether an address answers. `InitUdpClient()` uses the first IPv4 address of
+  the name, or an IPv6 one if there is no other.
+
+Servers need an IP address, it decides who can connect:
+
+| Address | Clients |
+|---|---|
+| `"127.0.0.1"`, `"::1"` | only programs on the same computer |
+| `"0.0.0.0"` | IPv4, all network interfaces |
+| `"::"` | IPv6 and IPv4, all network interfaces |
+
+On Windows, one server with `"::"` and another one with `"0.0.0.0"` can use the same port
+without an error. Only one of them then gets the IPv4 clients, so do not start both.
+
+A server can ask who the client is, for example to write a log or to block an address:
+
+```cpp
+void OnClientConnected(asock::Context* context_ptr) override {
+    std::string ip;
+    int port = 0;
+    if (GetClientAddress(context_ptr, &ip, &port)) {
+        std::cout << ip << " port " << port << "\n"; // 192.168.0.5 port 50123
+    }
+}
+```
+
+- It works in all callbacks of a TCP, TLS, WebSocket or UDP server, also in
+  `OnClientDisconnected()`. For UDP, it is the sender of the packet.
+- An IPv4 client is always shown like `192.168.0.5`, also by a server with `"::"`.
+- Behind a reverse proxy, this is the address of the proxy.
 
 ## Wire format
 
@@ -387,11 +432,10 @@ if (!server.RunTlsServer("0.0.0.0", 9990, tls)) {
 #include "asock/asock_tls_client.hpp"
 
 asock::TlsClientOptions tls;
-tls.ca_file     = "ca.pem";           // leave it empty to use the CAs that the system trusts
-tls.server_name = "chat.example.com"; // the certificate of the server must contain it
+tls.ca_file = "ca.pem"; // leave it empty to use the CAs that the system trusts
 
-asock::ASockTlsClient client;
-if (!client.InitTlsClient("10.0.0.5", 9990, tls)) {
+asock::ASockTlsClient client; // the certificate of the server must contain this name :
+if (!client.InitTlsClient("chat.example.com", 9990, tls)) {
     std::cerr << client.GetLastErrMsg() << "\n"; // for example : hostname mismatch
 }
 ```
@@ -447,7 +491,9 @@ If you copied the headers (option 1), link OpenSSL yourself: `-lssl -lcrypto`
 - All files are PEM. `cert_file` must contain the full chain (certbot: `fullchain.pem`).
 - `ca_file` empty: the trust store of the system is used. Set it only for a private CA, it
   then replaces the trust store.
-- `server_name` is required : the DNS name or IP address in the certificate of the server.
+- The certificate of the server must contain the host name or IP address that is given to
+  `InitTlsClient()`. If it contains another one, set `server_name` to that, for example to
+  connect to `"10.0.0.5"` with a certificate for `chat.example.com`.
 
 ## Using several CPU cores (TCP, IPC server)
 
