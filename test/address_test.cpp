@@ -160,7 +160,7 @@ class Peer {
     }
 
   private:
-    asock::SOCKET_T sock_;
+    asock::SOCKET_T sock_ {0};
     bool            is_open_ {false};
 };
 
@@ -654,6 +654,7 @@ TEST_F(AddressSocketTest, WebSocketRequest) {
         std::lock_guard<std::mutex> guard(lock);
         EXPECT_EQ(address, peer.GetOwnAddress());
     }
+    server.StopServer();
 }
 
 TEST_F(AddressSocketTest, IpcClientsHaveNoAddress) {
