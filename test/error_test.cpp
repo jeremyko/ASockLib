@@ -942,6 +942,10 @@ TEST_F(ErrorTest, TooManyOpenFiles) {
         EXPECT_EQ(echo.log.GetLast().msg.find("accept error ["), 0u) << echo.log.GetLast().msg;
         limit.Restore();
         ASSERT_TRUE(WaitFor([&] { return echo.connected_cnt == round + 1; }));
+        // Closing the connection makes room for a file : not during the next round.
+        peer.Close();
+        ASSERT_TRUE(WaitFor([&] { return echo.server.GetCountOfClients() == 0; }));
+        SleepMs(50);
     }
     EXPECT_TRUE(echo.server.IsServerRunning());
 }
