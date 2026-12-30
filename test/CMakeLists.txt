@@ -36,6 +36,9 @@ target_link_libraries(filetest PRIVATE GTest::gtest GTest::gtest_main asock)
 add_executable(regressiontest regression_test.cpp macro_test.cpp)
 target_link_libraries(regressiontest PRIVATE GTest::gtest GTest::gtest_main asock)
 
+add_executable(websockettest websocket_test.cpp)
+target_link_libraries(websockettest PRIVATE GTest::gtest GTest::gtest_main asock)
+
 if(TARGET asock::tls)
   add_executable(tlstest tls_test.cpp)
   target_link_libraries(tlstest PRIVATE GTest::gtest GTest::gtest_main asock::tls)

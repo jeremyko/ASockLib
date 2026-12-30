@@ -245,7 +245,7 @@ public :
     }
     //-------------------------------------------------------------------------
     /// The number of connected clients. Always 0 for UDP.
-    /// TLS : without the ones whose handshake is not completed.
+    /// TLS, WebSocket : without the ones whose handshake is not completed.
     int GetCountOfClients(){
         return client_cnt_;
     }
@@ -299,7 +299,7 @@ private:
     std::vector<std::thread> server_threads_ ; // one for each element of loops_
     std::mutex        stop_lock_ ; // several threads may call StopServer() at once
     ConnectionTable   connections_ ; // for the functions that need a connection_id
-    TlsHandshakeTable tls_handshakes_ ; // TLS only : the user does not know these yet
+    TlsHandshakeTable tls_handshakes_ ; // TLS, WebSocket : the user does not know these yet
     TlsHandshakeTable closing_clients_ ; // everything was sent, see DisconnectAfterSendById()
     std::string       bound_ipc_path_ ; // the socket file that this server created
     std::atomic<bool> is_need_server_run_ {true}; // false : the server threads must end
@@ -311,8 +311,8 @@ private:
     std::function<void(Context*)> cb_on_client_disconnected_ {nullptr};
     /// @endcond
     /// Inheritance usage : override this to be notified of new clients.
-    /// TCP, TLS, IPC only. Invoked before the first packet of this client, for TLS after the
-    /// handshake is completed. You can already send with SendData(). To send later, keep
+    /// TCP, TLS, IPC only. Invoked before the first packet of this client, for TLS and WebSocket
+    /// after the handshake is completed. You can already send with SendData(). To send later, keep
     /// Context::connection_id.
     virtual void OnClientConnected(Context*) {};
     /// Inheritance usage : override this to be notified of closed connections.
@@ -494,6 +494,7 @@ private:
             client_context_ptr->is_connected = true;
             is_ok = CreateTlsSession(&client_context_ptr->tls);
             client_context_ptr->is_tls_handshaking = client_context_ptr->tls != nullptr;
+            client_context_ptr->is_ws_handshaking = is_websocket_;
         }
         if(!is_ok) {
             ASOCK_ELOG(err_msg_);
@@ -520,7 +521,7 @@ private:
             close(client_fd);
             return;
         }
-        if(client_context_ptr->tls != nullptr) {
+        if(client_context_ptr->IsHandshaking()) {
             tls_handshakes_.Add(client_context_ptr, tls_handshake_timeout_secs_);
             return; // see OnTlsHandshakeCompleted()
         }
@@ -531,6 +532,10 @@ private:
     // Invoked by the thread that handles this client.
     void OnTlsHandshakeCompleted(Context* client_context_ptr) override {
         tls_handshakes_.Remove(client_context_ptr);
+        if(client_context_ptr->is_ws_handshaking) {
+            tls_handshakes_.Add(client_context_ptr, tls_handshake_timeout_secs_);
+            return; // see CompleteWebSocketHandshake()
+        }
         NotifyClientConnected(client_context_ptr);
     }
 
@@ -584,7 +589,7 @@ private:
             client_ctx->is_connected = false;
         }
         // The user does not know this connection if the handshake was not completed.
-        const bool is_notified = !client_ctx->is_tls_handshaking;
+        const bool is_notified = !client_ctx->IsHandshaking();
         if (is_notified) {
             client_cnt_--;
         } else {
@@ -618,7 +623,7 @@ private:
             FailFiles(client_ctx);
         }
         if (!is_notified) {
-            ASOCK_DBG_LOG("tls handshake was not completed");
+            ASOCK_DBG_LOG("handshake was not completed");
         } else if (cb_on_client_disconnected_ != nullptr) {
             cb_on_client_disconnected_(client_ctx);
         } else {
@@ -652,7 +657,7 @@ private:
 
     //-------------------------------------------------------------------------
     // TCP, IPC : handles the events until the server is stopped. It wakes up at least every
-    // 100 ms to check that, and to disconnect clients that do not complete the TLS handshake.
+    // 100 ms to check that, and to disconnect clients that do not complete the handshake.
     void ServerThreadRoutine(ServerLoop* loop) {
 #ifdef __APPLE__
         struct timespec ts;
@@ -904,7 +909,7 @@ protected :
     std::string server_ip_ ;
     std::string server_ipc_socket_path_ ="";
     int         server_port_ {-1};
-    int         tls_handshake_timeout_secs_ {10}; // see TlsServerOptions
+    int         tls_handshake_timeout_secs_ {10}; // see TlsServerOptions, also for WebSocket
     int         close_timeout_secs_ {10}; // see DisconnectAfterSendById()
 
     //-------------------------------------------------------------------------
@@ -926,7 +931,70 @@ protected :
         return true;
     }
 
+    //-------------------------------------------------------------------------
+    // WebSocket only. Within a callback of this connection. The request of the client was
+    // accepted : the user is notified now.
+    void CompleteWebSocketHandshake(Context* ctx_ptr) {
+        {//lock scope
+            std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+            ctx_ptr->is_ws_handshaking = false;
+        }
+        OnTlsHandshakeCompleted(ctx_ptr);
+    }
+
+    //-------------------------------------------------------------------------
+    // Sends the same data to all clients. returns how many of them have accepted it, see
+    // SendDataById().
+    size_t SendDataToAll(const char* data_ptr, size_t len) {
+        size_t accepted_cnt = 0;
+        for (const uint64_t connection_id : connections_.GetIds()) {
+            if (SendDataById(connection_id, data_ptr, len)) {
+                accepted_cnt++;
+            }
+        }
+        return accepted_cnt;
+    }
+
+    //-------------------------------------------------------------------------
+    // Sends this and what is waiting, but nothing after it, see DisconnectAfterSendById().
+    // If too much data is waiting already, only this data is dropped.
+    // returns false if that connection is already closed
+    // This one : within a callback of this connection. The user need not know it yet.
+    bool SendLastData(Context* ctx_ptr, const char* data_ptr, size_t len) {
+        if (ctx_ptr->IsHandshaking()) {
+            tls_handshakes_.Remove(ctx_ptr); // the time limit of closing begins
+        }
+        std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);
+        return SendLastDataLocked(ctx_ptr, data_ptr, len);
+    }
+    bool SendLastDataById(uint64_t connection_id, const char* data_ptr, size_t len) {
+        std::unique_lock<std::mutex> ctx_guard;
+        Context* ctx_ptr = connections_.FindAndLock(connection_id, ctx_guard);
+        if (ctx_ptr == nullptr) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        return SendLastDataLocked(ctx_ptr, data_ptr, len);
+    }
+
 private:
+    //-------------------------------------------------------------------------
+    // ctx_lock must be held. See SendLastData().
+    bool SendLastDataLocked(Context* ctx_ptr, const char* data_ptr, size_t len) {
+        if (!ctx_ptr->is_connected) {
+            err_msg_ = "error [not connected]";
+            return false;
+        }
+        if (ctx_ptr->is_disconnect_requested || ctx_ptr->is_disconnect_after_send) {
+            return true;
+        }
+        SendDataLocked(ctx_ptr, data_ptr, len);
+        if (!RequestDisconnectAfterSend(ctx_ptr)) {
+            RequestDisconnect(ctx_ptr);
+        }
+        return true;
+    }
+
     //-------------------------------------------------------------------------
     // Creates the listening socket and starts the threads.
     // returns false if it failed : the caller releases everything.

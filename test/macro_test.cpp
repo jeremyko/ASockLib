@@ -19,6 +19,7 @@ std::ostringstream& UserLog(const char* severity);
 #include "asock/asock_udp_server.hpp"
 #include "asock/asock_ipc_client.hpp"
 #include "asock/asock_ipc_server.hpp"
+#include "asock/asock_websocket_server.hpp"
 
 std::ostringstream& UserLog(const char* severity) {
     static std::ostringstream user_log;

@@ -225,6 +225,7 @@ public :
 const size_t TLS_RECV_LEN = 16 * 1024;
 
 struct FileTransfer; // see asock_file.hpp
+struct WebSocketSession; // see asock_websocket.hpp
 
 //-----------------------------------------------------------------------------
 #if defined __APPLE__ || defined __linux__ 
@@ -294,6 +295,12 @@ typedef struct _Context_ {
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
     // Server only : the user does not know this connection until the handshake is completed.
     bool is_tls_handshaking {false};
+    bool is_ws_handshaking {false}; // WebSocket only, it follows the handshake of TLS
+    bool IsHandshaking() const {
+        return is_tls_handshaking || is_ws_handshaking;
+    }
+    // WebSocket server only. nullptr : nothing was received yet
+    std::shared_ptr<WebSocketSession> websocket;
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     // nullptr : no file was sent or received yet. Needs ctx_lock.
     std::shared_ptr<FileTransfer> files;
@@ -396,6 +403,12 @@ typedef struct _Context_ {
     std::unique_ptr<TlsSession> tls; // nullptr : the data is not encrypted
     // Server only : the user does not know this connection until the handshake is completed.
     bool is_tls_handshaking {false};
+    bool is_ws_handshaking {false}; // WebSocket only, it follows the handshake of TLS
+    bool IsHandshaking() const {
+        return is_tls_handshaking || is_ws_handshaking;
+    }
+    // WebSocket server only. nullptr : nothing was received yet
+    std::shared_ptr<WebSocketSession> websocket;
     std::chrono::steady_clock::time_point tls_deadline; // see TlsHandshakeTable
     // nullptr : no file was sent or received yet. Needs ctx_lock.
     std::shared_ptr<FileTransfer> files;
@@ -568,6 +581,16 @@ public :
         ctx_ptr->connection_id = ++last_id;
         table_[ctx_ptr->connection_id] = ctx_ptr;
     }
+    // Every connection that exists now.
+    std::vector<uint64_t> GetIds() {
+        std::lock_guard<std::mutex> lock(table_lock_);
+        std::vector<uint64_t> ids;
+        ids.reserve(table_.size());
+        for (const auto& item : table_) {
+            ids.push_back(item.first);
+        }
+        return ids;
+    }
     // Afterwards nobody finds this Context any more, but a thread that found it before
     // may still hold its ctx_lock : lock it once before the Context is reused or deleted.
     void Remove(Context* ctx_ptr) {
@@ -595,7 +618,7 @@ private :
 };
 
 //-----------------------------------------------------------------------------
-// The clients of a server that did not complete the TLS handshake yet.
+// The clients of a server that did not complete the handshake of TLS or WebSocket yet.
 // Without a time limit, clients that connect and do nothing would stay forever.
 // The same applies to clients that do not close the connection after DisconnectAfterSendById() :
 // the server has another table for them.

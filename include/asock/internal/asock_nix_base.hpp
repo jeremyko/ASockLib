@@ -655,6 +655,7 @@ protected :
     bool    is_raw_mode_ {false}; // see SetRawMode()
     // raw mode only : see SetPacketDelimiter(), SetPacketLengthField()
     PacketFormat packet_format_;
+    bool    is_websocket_ {false}; // server only : see ASockWebSocketServer
     size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
     bool    is_send_batching_ {false}; // see SetSendBatching()
     LastErrMsg  err_msg_ ; // see GetLastErrMsg()
@@ -671,6 +672,16 @@ protected :
     struct  epoll_event* ep_events_{nullptr};
     int     ep_fd_ {-1};
 #endif
+
+    //-------------------------------------------------------------------------
+    // WebSocket only. Gives a complete message to the user.
+    void GiveCompleteData(Context* ctx_ptr, const char* data, size_t len) {
+        if(cb_on_recved_complete_packet_ != nullptr) {
+            cb_on_recved_complete_packet_(ctx_ptr, data, len);
+        } else {
+            OnRecvedCompleteData(ctx_ptr, data, len);
+        }
+    }
 
     //-------------------------------------------------------------------------
     // Overridden by the TLS classes.
@@ -1597,6 +1608,8 @@ protected :
             ctx_ptr->searched_len = 0;
             ctx_ptr->tls.reset();
             ctx_ptr->is_tls_handshaking = false;
+            ctx_ptr->is_ws_handshaking = false;
+            ctx_ptr->websocket.reset();
             ctx_ptr->files.reset();
             ClearPendingSend(ctx_ptr);
         }

@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include "asock/asock_tls_client.hpp"
 #include "asock/asock_tls_server.hpp"
+#include "asock/asock_tls_websocket_server.hpp"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -886,6 +887,96 @@ TEST_F(TlsSocketTest, PacketFormat) {
         peer.client.Disconnect();
         EXPECT_TRUE(peer.received == sent);
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// wss:// : the protocol itself is tested in websocket_test.cpp
+TEST_F(TlsSocketTest, WebSocket) {
+    asock::ASockTlsWebSocketServer server;
+    std::atomic<int> connected_cnt{0};
+    std::atomic<int> disconnected_cnt{0};
+    server.SetCbOnWebSocketRequest([](asock::Context*, const asock::WebSocketRequest& request) {
+        return request.path == "/chat";
+    });
+    server.SetCbOnClientConnected([&](asock::Context* ctx_ptr) {
+        connected_cnt++;
+        EXPECT_TRUE(server.SendText(ctx_ptr, "welcome", 7));
+    });
+    server.SetCbOnClientDisconnected([&](asock::Context*) { disconnected_cnt++; });
+    server.SetCbOnRecvedCompletePacket([&](asock::Context* ctx_ptr, const char* data, size_t len) {
+        return server.SendBinary(ctx_ptr, data, len);
+    });
+    port_ = FreePort();
+    asock::TlsServerOptions options = ServerOptions();
+    EXPECT_FALSE(server.RunTlsWebSocketServer(LOCAL_IP, port_, ServerOptions("garbage")));
+    options.handshake_timeout_secs = 1;
+    ASSERT_TRUE(server.RunTlsWebSocketServer(LOCAL_IP, port_, options)) << server.GetLastErrMsg();
+
+    const std::string request = " HTTP/1.1\r\nHost: asock.test\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    const std::string message(300000, 'm');
+    std::string frame("\x82\xFF\x00\x00\x00\x00", 6); // binary, masked with zeros
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        frame += static_cast<char>((message.size() >> shift) & 0xFF);
+    }
+    frame += std::string(4, '\0') + message;
+    const std::string close_frame("\x88\x82\0\0\0\0\x03\xE8", 8);
+    std::string expected("\x81\x07welcome\x82\x7F\0\0\0\0", 15);
+    expected += frame.substr(6, 4) + message + std::string("\x88\x02\x03\xE8");
+
+    struct RawClient {
+        std::mutex lock;
+        std::string received;
+        std::atomic<bool> is_disconnected{false};
+        asock::ASockTlsClient client;
+        RawClient() {
+            client.SetRawMode(true);
+            client.SetCbOnRecvedRawData([this](asock::Context*, const char* data, size_t len) {
+                std::lock_guard<std::mutex> guard(lock);
+                received.append(data, len);
+                return len;
+            });
+            client.SetCbOnDisconnectedFromServer([this] { is_disconnected = true; });
+        }
+        std::string Received() {
+            std::lock_guard<std::mutex> guard(lock);
+            return received;
+        }
+    };
+    {
+        RawClient peer;
+        ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        EXPECT_EQ(connected_cnt, 0); // the handshake of tls is not enough
+        EXPECT_EQ(server.GetCountOfClients(), 0);
+        const std::string all = "GET /chat" + request + frame + close_frame;
+        ASSERT_TRUE(peer.client.SendToServer(all.data(), all.size()));
+        EXPECT_TRUE(WaitFor([&] { return peer.is_disconnected.load(); }));
+        const std::string received = peer.Received();
+        EXPECT_EQ(received.compare(0, 13, "HTTP/1.1 101 "), 0);
+        const size_t head_end = received.find("\r\n\r\n");
+        ASSERT_NE(head_end, std::string::npos);
+        EXPECT_TRUE(received.substr(head_end + 4) == expected);
+    }
+    EXPECT_TRUE(WaitFor([&] { return disconnected_cnt == 1; }));
+    {
+        RawClient peer;
+        ASSERT_TRUE(peer.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        const std::string other = "GET /other" + request;
+        ASSERT_TRUE(peer.client.SendToServer(other.data(), other.size()));
+        EXPECT_TRUE(WaitFor([&] { return peer.is_disconnected.load(); }));
+        EXPECT_EQ(peer.Received().compare(0, 22, "HTTP/1.1 403 Forbidden"), 0);
+    }
+    {
+        RawClient silent; // completes only the handshake of tls
+        ASSERT_TRUE(silent.client.InitTlsClient(LOCAL_IP, port_, ClientOptions()));
+        EXPECT_TRUE(WaitFor([&] { return silent.is_disconnected.load(); }));
+        EXPECT_EQ(silent.Received(), "");
+    }
+    EXPECT_EQ(connected_cnt, 1);
+    EXPECT_EQ(disconnected_cnt, 1);
+    server.StopServer();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

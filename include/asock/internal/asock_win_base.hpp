@@ -280,6 +280,7 @@ protected :
     bool    is_raw_mode_ {false}; // see SetRawMode()
     // raw mode only : see SetPacketDelimiter(), SetPacketLengthField()
     PacketFormat packet_format_;
+    bool    is_websocket_ {false}; // server only : see ASockWebSocketServer
     size_t  max_pending_send_size_ {DEFAULT_MAX_PENDING_SEND_SIZE}; // see SetMaxPendingSendSize()
     bool    is_send_batching_ {false}; // see SetSendBatching()
     bool    is_winsock_init_ {false}; // see InitWinsock()
@@ -406,6 +407,16 @@ protected :
             return false;
         }
         return true;
+    }
+
+    //-------------------------------------------------------------------------
+    // WebSocket only. Gives a complete message to the user.
+    void GiveCompleteData(Context* ctx_ptr, const char* data, size_t len) {
+        if(cb_on_recved_complete_packet_ != nullptr) {
+            cb_on_recved_complete_packet_(ctx_ptr, data, len);
+        } else {
+            OnRecvedCompleteData(ctx_ptr, data, len);
+        }
     }
 
     //-------------------------------------------------------------------------
