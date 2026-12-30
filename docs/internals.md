@@ -65,6 +65,12 @@ both are 0. `StopServer()` closes the sockets and waits for that.
 4. The rest stays in the buffer until more data arrives. `MoveToFront()` moves it to the front
    if the packet would not fit before the end of the buffer.
 
+With `SetRawMode(true)`, `HandleRecvedRawData()` replaces steps 2 to 4. The callback gets
+everything that is in the buffer, and returns how much of it was used. After that, the rest is
+always at the front of the buffer, and there is free space behind it: the buffer is enlarged if
+necessary, up to `SetMaxPacketLen()`. So the code that receives is the same in both modes, and
+the data never wraps around the end of the buffer.
+
 ## Sending
 
 1. `IsPendingSendFull()` refuses the packet if too much data is waiting.
@@ -76,9 +82,21 @@ both are 0. `StopServer()` closes the sockets and waits for that.
 
 As soon as data waits, later packets wait behind it, so the order never changes.
 
+With `SetRawMode(true)`, `GetHeaderLen()` is 0. That is the only difference.
+
 If `IsPendingSendFull()` refuses a packet, it notes that in the `Context`. The thread that has
 sent waiting data then calls `NotifySendReady()`, which invokes `OnSendReady()` once if there
 is enough room.
+
+## Closing after sending
+
+`DisconnectAfterSendById()` only sets `is_disconnect_after_send`. From then on, nothing more is
+accepted from the user, and received data is thrown away. It must still be received: if a socket
+with unread data is closed, the system may drop data that the peer did not get yet.
+
+When nothing is waiting any more, `CloseIfAllSent()` closes the direction of sending. The
+connection ends as usual when the peer closes it too. `closing_clients_` (a `TlsHandshakeTable`)
+disconnects peers that do not do that in time.
 
 ## Files
 

@@ -6,7 +6,8 @@ You send a message, and the callback of the other side gets the whole message. A
 rest: splitting the byte stream into messages, waiting when the peer is slow, and sending from
 any thread. The same code works on Linux, macOS and Windows, and they can talk to each other.
 
-To communicate with a program that uses another library, see [Wire format](#wire-format).
+To communicate with a program that uses another library, see [Wire format](#wire-format). For
+protocols like HTTP, see [Raw mode](#raw-mode-tcp-tls-ipc).
 
 ## Features
 
@@ -14,6 +15,7 @@ To communicate with a program that uses another library, see [Wire format](#wire
 - Supports TLS for TCP (optional, needs OpenSSL).
 - Sends files of any size (TCP, TLS, UDS).
 - Streams large data with little memory: `OnSendReady()` tells you when to send more (TCP, TLS, UDS).
+- Raw mode for other protocols such as HTTP or Redis: only your bytes are sent (TCP, TLS, UDS).
 - It performs buffering internally(TCP,UDS).
 - When all user data is received, the user-specified callback is called.
 - No repeat send calls until all are sent. When send returns
@@ -167,6 +169,61 @@ most significant byte first (big endian). It is the same on all platforms.
 ```
 
 A program that uses another library must send this header too, and expect it when it receives.
+If it can not do that, use the raw mode.
+
+## Raw mode (TCP, TLS, IPC)
+
+`SetRawMode(true)` turns the header off: ASock sends exactly your bytes, and gives you the
+received bytes as they are. Use it to communicate with programs that do not know ASock, for
+example to write an HTTP server or a Redis client. It is off by default.
+
+A message can arrive in several pieces, or together with the next one. You decide where a
+message ends, and return how many bytes you have used:
+
+```cpp
+class LineServer : public asock::ASockTcpServer {
+  public:
+    LineServer() { SetRawMode(true); } // before running the server
+  private:
+    // in this protocol, every message ends with a newline
+    size_t OnRecvedRawData(asock::Context* context_ptr,
+                           const char* const data_ptr, size_t len) override {
+        const void* end = std::memchr(data_ptr, '\n', len);
+        if (end == nullptr) {
+            return 0; // not complete : called again when more data has arrived
+        }
+        const size_t line_len = static_cast<const char*>(end) - data_ptr + 1;
+        SendData(context_ptr, data_ptr, line_len); // send it back
+        return line_len; // called again at once if more data is left
+    }
+};
+```
+
+Complete programs: [server_tcp_http.cpp](sample/server_tcp_http.cpp), [client_tcp_redis.cpp](sample/client_tcp_redis.cpp).
+
+- **If both sides use ASock, call `SetRawMode(true)` on both.** ASock does not detect a
+  difference: one side would treat the header as data, or the first 4 bytes of the data as a
+  length.
+- You always get all bytes that you did not use yet, in one piece. If `SetMaxPacketLen()` bytes
+  (64MB by default) or more are left, the connection is closed. So choose a lower limit for a
+  server, and use large data piece by piece instead of waiting for all of it.
+- `context_ptr->user_data` is for you, for example for the state of your parser. Each connection
+  has its own, and ASock releases it when the connection is closed:
+
+  ```cpp
+  void OnClientConnected(asock::Context* context_ptr) override {
+      context_ptr->user_data = std::make_shared<MyState>();
+  }
+  // in the other callbacks of this connection
+  MyState* state = static_cast<MyState*>(context_ptr->user_data.get());
+  ```
+
+- Send a message with one `SendData()` call. If you send its header and its body with two calls,
+  the system may delay the second one. `SetSendBatching(true)` avoids that too.
+- To close the connection after the last answer, use `DisconnectAfterSendById()`.
+- Without inheritance, use `SetCbOnRecvedRawData()`.
+- TLS, `SendDataById()`, `OnSendReady()` and the limits work as usual. Files can not be sent, and
+  UDP is not supported.
 
 ## Encryption (TLS)
 
@@ -431,7 +488,7 @@ if (!server.SendDataById(id, data_ptr, len)) {
 - After the call, `SendData()` fails and no more packets of this client are given to you.
 - Data that is still waiting to be sent is dropped. Data sent right before may be lost too
   if the client is still sending. If the last message must arrive, let the client
-  disconnect after it received the message.
+  disconnect after it received the message, or call `DisconnectAfterSendById()`.
 - It returns `false` if that connection is already closed.
 - ASock does not disconnect slow clients by itself. Call `DisconnectById()` if you want that.
 
@@ -444,6 +501,18 @@ if (!server.SendDataById(id, data_ptr, len)) {
   ```
 
 - Returning `false` from `OnRecvedCompleteData()` does not disconnect the client.
+
+`DisconnectAfterSendById()` sends everything that is waiting, and closes the connection then:
+
+```cpp
+server.SendDataById(id, data_ptr, len);
+server.DisconnectAfterSendById(id); // returns immediately
+```
+
+- It then waits until the client has closed the connection too, but not longer than 10 seconds.
+  After that, `OnClientDisconnected()` is called.
+- There is no time limit while data is still waiting, because the client receives slowly. If that
+  takes too long, call `DisconnectById()`.
 
 ## Send batching (TCP, IPC)
 
