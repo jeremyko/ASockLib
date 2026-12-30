@@ -326,7 +326,8 @@ TEST_F(AddressTest, HasNoTextForOtherFamilies) {
 // They must not be looked up : that would take a while, and a server could answer.
 TEST_F(AddressTest, ReportsTypingErrorsAtOnce) {
     for (const char* host : {"", "127.0.0.300", "1.2.3.4.5", "1.2.3.4.", "[::1]", "::1::", "a b",
-                             "127.0.0.1:80", "http://localhost", "localhost/", "fe80::1%"}) {
+                             "127.0.0.1:80", "http://localhost", "localhost/", "fe80::1%",
+                             "fe80::1%nosuchif"}) {
         std::vector<SocketAddress> addresses;
         std::string err_msg;
         EXPECT_FALSE(Resolve(host, 5000, &addresses, &err_msg)) << host;

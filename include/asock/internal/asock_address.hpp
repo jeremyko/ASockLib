@@ -92,6 +92,9 @@ inline bool ParseIp(const std::string& ip, int port, SocketAddress* address) {
         LookUpAddresses(ip, AI_NUMERICHOST, port, &addresses) != 0 || addresses.empty()) {
         return false;
     }
+    if (ip.find('%') != std::string::npos && addresses[0].v6.sin6_scope_id == 0) {
+        return false; // macOS : there is no such network interface
+    }
     *address = addresses[0];
     return true;
 }
