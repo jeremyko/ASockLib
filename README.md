@@ -1,16 +1,59 @@
 # ASockLib
 
-**A portable C++11 header-only library for exchanging messages and files over TCP, UDP and Unix domain sockets.**
+**A versatile, portable C++ socket library: whole messages by default, raw bytes when you need them.**
 
-You send a message, and the callback of the other side gets the whole message. ASock does the
-rest: splitting the byte stream into messages, waiting when the peer is slow, and sending from
-any thread. The same code works on Linux, macOS and Windows, and they can talk to each other.
+Header-only C++11, no dependencies (only TLS needs OpenSSL).
 
-To communicate with a program that uses another library, see
-[Wire format](docs/guide/raw-mode.md). For protocols like HTTP, see
-[Raw mode](docs/guide/raw-mode.md). For web pages, see
-[WebSocket server](docs/guide/websocket-server.md). To connect to a WebSocket server, see
-[WebSocket client](docs/guide/websocket-client.md).
+You write the callback. ASock does the rest: TCP buffering (your callback gets whole messages),
+event loops, threads, slow clients, reconnecting, TLS and WebSocket.
+
+The same code runs on Linux, macOS and Windows, and they can talk to each other.
+
+This is a complete chat server for web pages:
+
+```cpp
+#include <iostream>
+#include "asock/asock_websocket_server.hpp"
+
+int main() {
+    asock::ASockWebSocketServer server;
+    // called once for every complete message
+    server.SetCbOnRecvedCompletePacket([&](asock::Context*, const char* data, size_t len) {
+        return server.SendTextToAll(data, len) > 0; // to every open browser
+    });
+    if (!server.RunWebSocketServer("127.0.0.1", 9990)) {
+        std::cerr << server.GetLastErrMsg() << "\n";
+        return 1;
+    }
+    std::cin.get(); // Enter stops the server
+}
+```
+
+In the browser, `new WebSocket("ws://127.0.0.1:9990")` is enough to join.
+
+## Why ASock?
+
+What you no longer have to write:
+
+| Without ASock | With ASock |
+|---|---|
+| buffer the received bytes until a message is complete | automatic TCP buffering: the callback gets [whole messages](docs/guide/raw-mode.md) |
+| keep the data if `send()` fails with `EAGAIN` / `EWOULDBLOCK` (Linux, macOS) or `WSAEWOULDBLOCK` (Windows), and try again later | automatic too: ASock buffers the data and retries by itself, up to a [limit for each connection](docs/guide/sending.md) |
+| an event loop for every system: epoll, kqueue, IOCP | start the server, that is all |
+| use locks to send from other threads, and check if the client is still connected | [`SendDataById()`](docs/guide/sending.md): call it from any thread, it returns `false` if the client is gone |
+| connect again after the connection was lost | [`SetAutoReconnect()`](docs/guide/connections.md) |
+| a web server in between, so that web pages can reach your program | [`ASockWebSocketServer`](docs/guide/websocket-server.md): they connect directly |
+| your own protocol to transfer files | [`SendFileById()`](docs/guide/files.md): files of any size |
+| OpenSSL code for encrypted connections | [`ASockTlsServer`](docs/guide/tls.md): the same callbacks |
+
+- **Learn it once.** TCP, TLS, UDP, Unix domain sockets and WebSocket use the same callbacks.
+- **Talks to programs without ASock.** [Raw mode](docs/guide/raw-mode.md) sends only your bytes:
+  HTTP, Redis, or your own protocol. The [WebSocket client](docs/guide/websocket-client.md)
+  connects to any WebSocket server.
+- **Tested.** More than 400 tests run on all three systems, on Linux and macOS also with the
+  address and thread sanitizers.
+- **Fast, too.** The speed is similar to
+  [Asio](https://github.com/jeremyko/ASockLib/blob/master/bench/result/asock-asio-bench.md).
 
 **Documentation: <https://jeremyko.github.io/ASockLib/>**
 
@@ -28,10 +71,6 @@ To communicate with a program that uses another library, see
 - Clients can connect again by themselves if the connection is lost (TCP, TLS, UDS).
 - Socket options such as keep alive and `TCP_NODELAY`, with the same functions on all systems.
 - One callback for all errors, for your own log: `OnError()` also tells which client it was.
-- It performs buffering internally(TCP,UDS).
-- When all user data is received, the user-specified callback is called.
-- No repeat send calls until all are sent. When send returns
-WSAEWOULDBLOCK / EWOULDBLOCK / EAGAIN, It will be added to the queue and sent later.
 - Composition or Inheritance class usage.
 - Using epoll (linux), kqueue (macOS) and winsock (windows).
 - No additional dependencies required (except for TLS).
