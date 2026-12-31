@@ -198,7 +198,7 @@ public:
     }
 
     //-------------------------------------------------------------------------
-    //버퍼내 cur_read_ 만 이동.
+    //moves only cur_read_ within the buffer.
     // Removes the first len bytes without copying them.
     cumbuffer::OP_RESULT ConsumeData(size_t len) {
         const cumbuffer::OP_RESULT valid = ValidateBuffer(len);
@@ -307,7 +307,6 @@ public:
         if (cur_write_ == buffer_len_ && buffer_len_ != cumulated_len_) {
             //cur_write_ is at last position and buffer has free space
             //-> append at 0  
-            //cur_write_ -> 버퍼 마지막 위치하고, 버퍼에 공간이 존재. -> 처음에 저장
             //XXX dangerous XXX 
             //this is not a simple get function, cur_write_ changes !!
             cur_write_ = 0;

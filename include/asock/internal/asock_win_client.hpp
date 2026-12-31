@@ -470,7 +470,7 @@ protected :
         CloseSocket();
         if (client_ctx_.per_recv_io_ctx) {
             delete client_ctx_.per_recv_io_ctx;
-            client_ctx_.per_recv_io_ctx = NULL; // 소멸자에서도 호출되기 때문
+            client_ctx_.per_recv_io_ctx = NULL; // because the destructor calls this too
         }
         client_ctx_.searched_len = 0;
         client_ctx_.files.reset();
@@ -501,7 +501,7 @@ protected :
                 // udp : drop this datagram only
                 BuildErrMsgString(last_err);
             } else if((size_t)sent_len < pending_sent.pending_sent_len) {
-                //TCP : partial sent ---> 남은 부분을 앞으로 이동
+                //TCP : partial sent ---> moves the rest to the front
                 pending_sent.pending_sent_len -= sent_len;
                 client_ctx_.pending_send_size -= sent_len;
                 memmove(pending_sent.pending_sent_data,

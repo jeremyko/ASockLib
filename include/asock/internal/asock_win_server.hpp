@@ -64,7 +64,7 @@ public :
     ///         SetMaxPacketLen(), or if too much data is waiting (see SetMaxPendingSendSize()).
     ///         true does not mean that the peer received it.
     bool SendData(Context* ctx_ptr, const char* data_ptr, size_t len) {
-        // 서버에서만 사용
+        // used only by the server
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER) {
             if (send_data_checker_.IsWarningNecessary(ctx_ptr)) {
                 ReportError(ASOCK_WHERE, SEND_DATA_WARNING);
@@ -817,8 +817,8 @@ private :
     // returns false if it failed (send_buffer is released too), err_msg_ is set.
     bool SendBuffer(Context* ctx_ptr, char* send_buffer, size_t total_len,
                     size_t already_sent = 0) {
-        //ex)multi thread 가 동일한 소켓에 대해 각각 보내는 경우...
-        //buffer 가 각각 필요함(전송 여부 비동기 통지, 중첩)
+        //ex) several threads send to the same socket...
+        //each send needs its own buffer (overlapped, the result is notified asynchronously)
         PER_IO_DATA* per_send_io_data = PopPerIoDataFromCache();
         if (per_send_io_data == nullptr) {
             delete [] send_buffer;
@@ -1053,7 +1053,7 @@ private :
             DWORD dw_flags = 0;
             DWORD dw_recv_bytes = 0;
             SecureZeroMemory((PVOID)& per_io_ctx->overlapped, sizeof(WSAOVERLAPPED));
-            //XXX cumbuffer 에 가능한 만큼만 ...
+            //XXX only as much as fits into cumbuffer ...
             per_io_ctx->wsabuf.buf = ctx->GetBuffer()->GetLinearAppendPtr();
             per_io_ctx->wsabuf.len = (ULONG)free_linear_len ;
             if (ctx->tls != nullptr) {
@@ -1211,7 +1211,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
-    // SendData 에서만 사용함
+    // used only by SendData
     // per_io_data_cache_lock_ must be held. Creates max_event_ * 2 objects.
     bool BuildPerIoDataCache() {
         ASOCK_DBG_LOG("queue_per_io_data_cache_ alloc ");
@@ -1222,7 +1222,7 @@ private :
                 err_msg_ = "per_io_data alloc failed !";
                 return false;
             }
-            // send 에서만 사용되므로 현재 cumbuffer 불필요.
+            // used only for sending, so cumbuffer is not necessary now.
             per_io_data_ptr->wsabuf.buf = NULL;
             per_io_data_ptr->wsabuf.len = 0 ;
             per_io_data_ptr->io_type = EnumIOType::IO_UNKNOWN;
@@ -1237,7 +1237,7 @@ private :
         return true;
     }
     //-------------------------------------------------------------------------
-    // SendData 에서만 사용함
+    // used only by SendData
     // If the cache is empty, new ones are created. returns nullptr if there is not enough memory
     PER_IO_DATA* PopPerIoDataFromCache() {
         PER_IO_DATA* per_io_data_ptr = nullptr;
@@ -1258,7 +1258,7 @@ private :
     }
 
     //-------------------------------------------------------------------------
-    // SendData 에서만 사용함
+    // used only by SendData
     // Releases the data that was sent, and keeps the object for another send.
     void PushPerIoDataToCache(PER_IO_DATA* per_io_data_ptr) {
         std::lock_guard<std::mutex> lock(per_io_data_cache_lock_);
@@ -1271,13 +1271,13 @@ private :
         per_io_data_ptr->total_send_len = 0;
         per_io_data_ptr->complete_recv_len = 0;
         per_io_data_ptr->sent_len = 0;
-        //per_io_data_ptr->cum_buffer.ReSet(); //현재 send 에서만 사용하므로 불필요
+        //per_io_data_ptr->cum_buffer.ReSet(); //not necessary, used only for sending now
         queue_per_io_data_cache_.push(per_io_data_ptr);
         ASOCK_DBG_LOG("queue_per_io_data_cache_ client cache size = " << queue_per_io_data_cache_.size());
     }
 
     //-------------------------------------------------------------------------
-    // SendData 에서만 사용함
+    // used only by SendData
     // Deletes all objects of the cache.
     void ClearPerIoDataCache() {
         //ASOCK_LOG("~~~~ clear: queue_per_io_data_cache_ size =" << queue_per_io_data_cache_.size());
@@ -1388,8 +1388,8 @@ private :
             client_cnt_++;
             ctx_ptr->is_connected = true;
             connections_.Add(ctx_ptr);
-            // XXX iocp 초기화 완료후 사용자의 콜백을 호출해야 함. 
-            // 사용자가 콜백에서 send를 시도할수 있기 때문.
+            // XXX the callback of the user must be called after iocp was initialized,
+            // because the user may send within the callback.
             ASOCK_DBG_LOG("**** accept returns...new client : sock="<<client_sock << " => client total = "<< client_cnt_ );
             { //lock scope
                 std::unique_lock<std::mutex> callback_guard = LockCallback(ctx_ptr);
@@ -1439,15 +1439,15 @@ private :
     }
 
     //-------------------------------------------------------------------------
-    //io 작업 결과에 대해 처리한다. --> multi thread 에 의해 수행된다 !!!
+    //handles the results of the io operations. --> several threads execute this !!!
     void WorkerThreadRoutine(size_t worker_index) {
         CurrentServer() = this;
         while (true) {
             DWORD        bytes_transferred = 0;
             Context*     ctx_ptr = NULL ;
             LPOVERLAPPED lp_overlapped = NULL;
-            // wsarecv 를 호출한 경우,
-            // client 가 보내거나 연결을 종료할때만 GetQueuedCompletionStatus 로 통지된다.
+            // After wsarecv was called,
+            // GetQueuedCompletionStatus returns only if the client sends or closes the connection.
             BOOL is_ok = GetQueuedCompletionStatus(handle_completion_port_,
                                                    &bytes_transferred, 
                                                    (PULONG_PTR) & ctx_ptr, 
@@ -1554,7 +1554,7 @@ private :
         // udp , no partial send
         if (sock_usage_ != SOCK_USAGE_UDP_SERVER &&
             per_io_ctx->sent_len < per_io_ctx->total_send_len) {
-            //남은 부분 전송
+            //sends the rest
             bool is_ok = false;
             { //lock scope
                 std::lock_guard<std::mutex> lock(ctx_ptr->ctx_lock);

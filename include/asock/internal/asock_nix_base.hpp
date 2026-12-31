@@ -391,7 +391,7 @@ private:
             pending_sent.pending_sent_len  = total_len;
             memcpy(pending_sent.pending_sent_data, data_buffer, total_len);
             if(sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-                //udp(server) 인 경우엔, 데이터와 client remote addr 정보를 함께 queue에 저장
+                //udp(server) : the queue keeps the remote address of the client with the data
                 memcpy( &pending_sent.udp_remote_addr, 
                         &ctx_ptr->client_addr,
                           sizeof(pending_sent.udp_remote_addr));
@@ -439,7 +439,7 @@ private:
                     pending_sent.pending_sent_len  = remained_len;
                     memcpy(pending_sent.pending_sent_data,data_position_ptr,remained_len);
                     if ( sock_usage_ == SOCK_USAGE_UDP_SERVER ) {
-                        //udp(server) 인 경우엔, 데이터와 client remote addr 정보를 함께 queue에 저장
+                        //udp(server) : the queue keeps the remote address of the client with the data
                         memcpy( &pending_sent.udp_remote_addr, 
                                 &ctx_ptr->client_addr,
                                   sizeof(pending_sent.udp_remote_addr));
@@ -866,7 +866,7 @@ protected :
             return false;
         }
         // TLS, the socket buffer is full, or an error : SendBuffer handles it.
-        // header 를 앞에 추가한다. 
+        // puts the header in front.
         char* data_buffer = new char[total_len];
         memcpy(data_buffer, (char*)&header, header_len);
         if(len > 0) {
@@ -1004,7 +1004,7 @@ protected :
                         break;
                     }
                 } else {
-                    //TCP : partial sent ---> 남은 부분을 다시 제일 처음으로
+                    //TCP : partial sent ---> the rest becomes the first one again
                     PENDING_SENT partial_pending_sent;
                     size_t alloc_len = pending_sent.pending_sent_len - sent_len;
                     partial_pending_sent.pending_sent_data = new char [alloc_len]; 
@@ -1029,9 +1029,9 @@ protected :
                             SetCloseReason(ctx_ptr, ASOCK_WHERE,
                                            "send error [" + std::string(strerror(err)) + "]");
                         }
-                        return false; //error : 해당 연결만 종료
+                        return false; //error : closes only this connection
                     }
-                    // udp server : 전송 불가한 datagram 하나만 버리고 계속 동작한다
+                    // udp server : drops only the datagram that can not be sent, and goes on
                     ctx_ptr->pending_send_size -=
                         pending_sent.pending_sent_len + PENDING_SEND_ITEM_SIZE;
                     delete [] pending_sent.pending_sent_data;
@@ -1148,8 +1148,8 @@ protected :
                 ctx_ptr->is_packet_len_calculated = false;
                 return true; //need to recv more
             } else if(ctx_ptr->complete_packet_len > ctx_ptr->recv_buffer.GetCumulatedLen()) {
-                // 이미 recv 한 이후 임. 만약 OnCalculateDataLen 에서 버퍼 증가 재할당이 발생했다면,
-                // 한번더 recv 가 수행될것이다.
+                // The data was already received. If OnCalculateDataLen has enlarged the buffer,
+                // recv will be called once more.
                 // ASOCK_DBG_GREEN_LOG("(usg:" << this->sock_usage_ << ")sock:"
                 //     << ctx_ptr->socket << " / need to recv more, buffer cumulated : "
                 //     << ctx_ptr->recv_buffer.GetCumulatedLen() ) ;
@@ -1523,7 +1523,6 @@ protected :
     // returns false if nothing was left to receive
     bool RecvfromData(Context* ctx_ptr) {
 
-        // udp 인 경우에는 미리 최대 수신가능한 크기를 알아서 버퍼를 할당해야함.
         // In case of UDP, you need to know the maximum receivable size in advance and allocate a buffer.
 
         SOCKLEN_T addrlen = sizeof(ctx_ptr->client_addr);
@@ -1680,15 +1679,15 @@ protected :
             delete ctx_ptr;
             queue_ctx_cache_.pop();
         }
-        // server 가 먼저 종료하는 경우, queue_ctx_cache_ 에 없을수 있다
+        // If the server stops first, some contexts may not be in queue_ctx_cache_
         for (auto& p : map_sock_ctx_){
             Context* ctx_ptr = p.second;
             CloseTls(ctx_ptr);
-            close(p.first); // 연결된 client 가 서버 종료를 알수 있도록
+            close(p.first); // so that the connected client notices that the server has stopped
             ClearPendingSend(ctx_ptr);
             delete ctx_ptr;
         }
-        map_sock_ctx_.clear(); // 소멸자에서 다시 호출된다
+        map_sock_ctx_.clear(); // the destructor calls this again
     }
     /// @endcond
 };
