@@ -149,6 +149,6 @@ The functions are described in the headers, and on the site above.
 
 ## Benchmark
 
-**Result: [ASock 2.4.0 and Asio 1.38.2](https://github.com/jeremyko/ASockLib/blob/master/bench/result/asock-2.4.0-asio-1.38.2.md) on Linux and Windows.**
+**Result: [ASock 2.5.0 and Asio 1.38.2](https://github.com/jeremyko/ASockLib/blob/master/bench/result/asock-asio-bench.md) on Linux and Windows.**
 
 See [Performance](docs/guide/performance.md) to run it yourself.

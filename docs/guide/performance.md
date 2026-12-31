@@ -82,14 +82,14 @@ packets, otherwise there is nothing to collect. It is not related to the 64KB li
 The added delay is at most: packets received at once x duration of your callback.
 
 With 64 byte packets, 100 connections and 32 requests in flight, an echo server was
-12.2x (Linux) and 5.4x (Windows) faster. Measure your own case with [bench](https://github.com/jeremyko/ASockLib/blob/master/bench/README.md).
+12.4x (Linux) and 5.8x (Windows) faster. Measure your own case with [bench](https://github.com/jeremyko/ASockLib/blob/master/bench/README.md).
 
 ## Benchmark
 
-**Result: [ASock 2.4.0 and Asio 1.38.2](https://github.com/jeremyko/ASockLib/blob/master/bench/result/asock-2.4.0-asio-1.38.2.md) on Linux and Windows.**
+**Result: [ASock 2.5.0 and Asio 1.38.2](https://github.com/jeremyko/ASockLib/blob/master/bench/result/asock-asio-bench.md) on Linux and Windows.**
 
 The [bench](https://github.com/jeremyko/ASockLib/blob/master/bench/README.md) folder compares ASock with [Asio](https://think-async.com/Asio/)
-using TCP echo servers. It is not built by default, and it is not required to use asock.
+using TCP and UDP echo servers. It is not built by default, and it is not required to use asock.
 That's why `-DJEREMYKO_ASOCK_BUILD_BENCH=ON` is used.
 Asio (`vcpkg install asio`, `apt install libasio-dev` or `brew install asio`) and
 Python 3.7+ are required.
