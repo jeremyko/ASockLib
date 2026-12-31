@@ -76,11 +76,11 @@ std::string ToText(const SocketAddress& address) {
 // A listening socket. Nobody accepts, but clients are connected.
 class Listener {
   public:
-    explicit Listener(const std::string& ip) {
+    explicit Listener(const std::string& ip, int type = SOCK_STREAM) {
         const SocketAddress address = MakeAddress(ip, 0); // the system chooses a port
-        sock_ = socket(address.v4.sin_family, SOCK_STREAM, 0);
+        sock_ = socket(address.v4.sin_family, type, 0);
         is_ok = bind(sock_, (const asock::SOCKADDR*)&address, address.GetLen()) == 0 &&
-                listen(sock_, 5) == 0;
+                (type == SOCK_DGRAM || listen(sock_, 5) == 0);
         SocketAddress bound = address;
         socklen_t len = sizeof(bound);
         getsockname(sock_, (asock::SOCKADDR*)&bound, &len);
@@ -97,8 +97,8 @@ class Listener {
     asock::SOCKET_T sock_;
 };
 
-// A port that nobody uses
-int FreePort() { return Listener("127.0.0.1").port; }
+// A port that nobody uses. UDP needs SOCK_DGRAM : Windows reserves some ports for UDP only.
+int FreePort(int type = SOCK_STREAM) { return Listener("127.0.0.1", type).port; }
 
 bool HasIpv6() { return Listener("::1").is_ok; }
 
@@ -470,7 +470,7 @@ TEST_F(AddressSocketTest, TcpClientConnectsToName) {
 
 TEST_F(AddressSocketTest, UdpClientPrefersIpv4) {
     UdpServer server;
-    const int port = FreePort();
+    const int port = FreePort(SOCK_DGRAM);
     ASSERT_TRUE(server.RunUdpServer("127.0.0.1", port, 1024)) << server.GetLastErrMsg();
     UdpClient client;
     ASSERT_TRUE(client.InitUdpClient("localhost", static_cast<unsigned short>(port), 1024))
@@ -504,7 +504,7 @@ TEST_F(AddressSocketTest, ServersAcceptNoNames) {
     for (const char* ip : {"localhost", "127.0.0.300", "", "[::1]"}) {
         EXPECT_FALSE(tcp.RunTcpServer(ip, FreePort())) << ip;
         EXPECT_EQ(tcp.GetLastErrMsg(), "invalid ip address [" + std::string(ip) + "]");
-        EXPECT_FALSE(udp.RunUdpServer(ip, FreePort(), 1024)) << ip;
+        EXPECT_FALSE(udp.RunUdpServer(ip, FreePort(SOCK_DGRAM), 1024)) << ip;
         EXPECT_EQ(udp.GetLastErrMsg(), "invalid ip address [" + std::string(ip) + "]");
     }
 }
@@ -546,7 +546,7 @@ void CheckTcpServer(const std::string& bind_ip, const std::string& ip) {
 void CheckUdpServer(const std::string& bind_ip, const std::string& ip) {
     SCOPED_TRACE(bind_ip + ", client " + ip);
     UdpServer server;
-    const int port = FreePort();
+    const int port = FreePort(SOCK_DGRAM);
     ASSERT_TRUE(server.RunUdpServer(bind_ip.c_str(), port, 1024)) << server.GetLastErrMsg();
     UdpClient first;
     UdpClient second;
@@ -627,7 +627,7 @@ TEST_F(AddressSocketTest, UdpRemoteAddrIsKept) {
         recv_cnt++;
         return server.SendData(ctx_ptr, data, len);
     });
-    const int port = FreePort();
+    const int port = FreePort(SOCK_DGRAM);
     ASSERT_TRUE(server.RunUdpServer("127.0.0.1", port, 1024)) << server.GetLastErrMsg();
     UdpClient client;
     ASSERT_TRUE(client.InitUdpClient("127.0.0.1", static_cast<unsigned short>(port), 1024))
