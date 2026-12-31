@@ -88,7 +88,6 @@ What you no longer have to write:
 | your own protocol to transfer files | [`SendFileById()`](docs/guide/files.md): files of any size |
 | OpenSSL code for encrypted connections | [`ASockTlsServer`](docs/guide/tls.md): the same callbacks |
 
-- **Learn it once.** TCP, TLS, UDP, Unix domain sockets and WebSocket use the same callbacks.
 - **Talks to programs without ASock.** [Raw mode](docs/guide/raw-mode.md) sends only your bytes:
   HTTP, Redis, or your own protocol. The [WebSocket client](docs/guide/websocket-client.md)
   connects to any WebSocket server.
