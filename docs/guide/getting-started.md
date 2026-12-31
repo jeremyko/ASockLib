@@ -21,7 +21,7 @@ include(FetchContent)
 fetchcontent_declare(
     asock
     GIT_REPOSITORY https://github.com/jeremyko/ASockLib
-    GIT_TAG        d88801089a4336c19bab6b67acabbffb523c5ec5 #2.4.0
+    GIT_TAG        2d25b3b1706c427f9c6def66184b407f9b99ea2e #2.5.0
 )
 fetchcontent_makeavailable(asock)
 ```
