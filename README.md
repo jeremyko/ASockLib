@@ -2,7 +2,8 @@
 
 **A versatile, portable C++ socket library: whole messages by default, raw bytes when you need them.**
 
-Header-only C++11, no dependencies (only TLS needs OpenSSL).
+Header-only C++11: [copy one folder](#add-it-to-your-project) and include it. No library to build,
+no dependencies (only TLS needs OpenSSL).
 
 You write the callback. ASock does the rest: TCP buffering (your callback gets whole messages),
 event loops, threads, slow clients, reconnecting, TLS and WebSocket.
@@ -30,6 +31,47 @@ int main() {
 ```
 
 In the browser, `new WebSocket("ws://127.0.0.1:9990")` is enough to join.
+
+## Add it to your project
+
+**Copy the headers.** Download the
+[latest release](https://github.com/jeremyko/ASockLib/releases/latest) and copy its folder
+`include/asock` into your project:
+
+```
+my_project/
+    main.cpp
+    third_party/
+        asock/
+```
+
+Then compile. That is all:
+
+```
+g++ -std=c++11 main.cpp -I third_party -pthread    # Linux
+clang++ -std=c++11 main.cpp -I third_party         # macOS
+cl /EHsc main.cpp /I third_party                   # Windows (Visual Studio)
+```
+
+**Or let CMake download it:**
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(asock
+    GIT_REPOSITORY https://github.com/jeremyko/ASockLib
+    GIT_TAG        2.5.0
+)
+FetchContent_MakeAvailable(asock)
+
+target_link_libraries(my_app PRIVATE asock::asock)
+# only needed if your project does not set the C++ standard (macOS uses C++98 then)
+target_compile_features(my_app PRIVATE cxx_std_11)
+```
+
+**Or use [vcpkg](https://github.com/microsoft/vcpkg):** `vcpkg install asock`
+
+See [Getting started](docs/guide/getting-started.md) for the details, and
+[Encryption](docs/guide/tls.md) for TLS.
 
 ## Why ASock?
 
@@ -152,17 +194,6 @@ server.SetCbOnRecvedCompletePacket(
 
 The [sample](https://github.com/jeremyko/ASockLib/blob/master/sample/readme.md) folder has complete programs for TCP, TLS, UDP, UDS, files and
 streaming.
-
-## Install
-
-This is a header-only library, so you can just add the folder `include/asock` to your project, or
-use [vcpkg](https://github.com/microsoft/vcpkg):
-
-```
-vcpkg install asock
-```
-
-See [Getting started](docs/guide/getting-started.md) for CMake, with FetchContent or installed.
 
 ## Guide
 
