@@ -59,7 +59,7 @@ Older systems such as Ubuntu 20.04 only have OpenSSL 1.1.1, which is not support
 
 **2. Link `asock::tls`**, it also links OpenSSL
 
-With an installed asock (option 4 of [Getting started](getting-started.md)):
+With an installed asock (option 3 or 4 of [Getting started](getting-started.md)):
 
 ```
 find_package(asock CONFIG REQUIRED COMPONENTS tls)

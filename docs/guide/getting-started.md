@@ -32,6 +32,12 @@ fetchcontent_makeavailable(asock)
 vcpkg install asock
 ```
 
+With TLS, this also installs OpenSSL:
+
+```
+vcpkg install asock[tls]
+```
+
 ## Option 4: Installing locally using CMake
 
 The test code has a [googletest](https://github.com/google/googletest) dependency.
